@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use crate::browsers;
 use crate::instance::{self, Command, ConflictAction};
 
-const HELP: &str = "Swoop 命令行\n\n用法：swoop-cli [--data-dir PATH] [--json] COMMAND\n  --help, -h             显示帮助\n  --version, -V          显示版本\n  status                 输出任务与队列 JSON（不含 URL 和请求头）\n  show                   显示已有桌面窗口\n  resolve ID --action overwrite|rename|skip\n                         处理单个同名冲突\n  conflict-policy [ask|rename|overwrite|skip]\n                         查询或保存同名文件默认策略\n  add URL [--dir PATH] [--name NAME] [--queue ID]\n                         将 HTTP(S)/FTP(S) 链接加入已有实例\n  pause ID               暂停任务\n  resume ID              继续任务\n  queue-start ID         启动队列\n  queue-stop ID          停止队列及其在途任务\n  media-add URL --output FILE [--duration SEC] [--max-height N] [--audio-language TAG] [--speed-limit BPS]\n  media-status [ID]       查询媒体任务（不含源链接/请求头）\n  media-stop ID          停止媒体任务\n  media-limit ID BPS     设置媒体任务限速，0 不限速\n  media-retry ID         继续已停止/失败媒体任务\n  media-resolve ID --action overwrite|rename|skip\n                         处理媒体同名冲突\n  grabber-create URL --dir PATH [--depth N] [--pages N] [--bytes N] [--concurrency N]\n                         创建项目（不开始抓取）\n  grabber-open PATH      打开已有项目\n  grabber-run            运行当前项目\n  grabber-stop           停止当前抓取\n  grabber-status         查询当前项目及最近异步操作\n  browsers list          扫描已安装的浏览器并输出扩展状态\n  browsers install --all|--id ID [--silent] [--ext-dir PATH]\n                         把扩展登记到识别到的浏览器；--silent 时跳过引导类策略\n  browsers uninstall     移除已登记的扩展（注册表 / policies.json）\n  browsers guide --id ID 打开扩展页并定位安装包，引导拖拽安装\n\n所有控制命令均输出 JSON。没有实例时返回非零，不启动 GUI、不写数据库。\nWindows 脚本请使用 swoop-cli.exe；swoop.exe 保留无控制台桌面启动方式。\n";
+const HELP: &str = "Swoop 命令行\n\n用法：swoop-cli [--data-dir PATH] [--json] COMMAND\n  --help, -h             显示帮助\n  --version, -V          显示版本\n  status                 输出任务与队列 JSON（不含 URL 和请求头）\n  show                   显示已有桌面窗口\n  resolve ID --action overwrite|rename|skip\n                         处理单个同名冲突\n  conflict-policy [ask|rename|overwrite|skip]\n                         查询或保存同名文件默认策略\n  add URL [--dir PATH] [--name NAME] [--queue ID] [--sha256 HASH]\n                         将 HTTP(S)/FTP(S) 链接加入已有实例\n  pause ID               暂停任务\n  resume ID              继续任务\n  queue-start ID         启动队列\n  queue-stop ID          停止队列及其在途任务\n  media-add URL --output FILE [--duration SEC] [--max-height N] [--audio-language TAG] [--speed-limit BPS]\n  media-status [ID]       查询媒体任务（不含源链接/请求头）\n  media-stop ID          停止媒体任务\n  media-limit ID BPS     设置媒体任务限速，0 不限速\n  media-retry ID         继续已停止/失败媒体任务\n  media-resolve ID --action overwrite|rename|skip\n                         处理媒体同名冲突\n  grabber-create URL --dir PATH [--depth N] [--pages N] [--bytes N] [--concurrency N]\n                         创建项目（不开始抓取）\n  grabber-open PATH      打开已有项目\n  grabber-run            运行当前项目\n  grabber-stop           停止当前抓取\n  grabber-status         查询当前项目及最近异步操作\n  browsers list          扫描已安装的浏览器并输出扩展状态\n  browsers install --all|--id ID [--silent] [--ext-dir PATH]\n                         把扩展登记到识别到的浏览器；--silent 时跳过引导类策略\n  browsers uninstall     移除已登记的扩展（注册表 / policies.json）\n  browsers guide --id ID 打开扩展页并定位安装包，引导拖拽安装\n\n所有控制命令均输出 JSON。没有实例时返回非零，不启动 GUI、不写数据库。\nWindows 脚本请使用 swoop-cli.exe；swoop.exe 保留无控制台桌面启动方式。\n";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
@@ -102,7 +102,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
         "add" => {
             let url = text(rest.next().ok_or(swoop_i18n::tr!("add 需要 HTTP(S)/FTP(S) 链接"))?)?;
             instance::download_url(&url)?;
-            let (mut directory, mut name, mut queue) = (None, None, None);
+            let (mut directory, mut name, mut queue, mut sha256) = (None, None, None, None);
             while let Some(option) = rest.next() {
                 let option = text(option)?;
                 let value = rest.next().ok_or_else(|| swoop_i18n::trf!("{option} 需要值"))?;
@@ -110,13 +110,13 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                     "--dir" if directory.is_none() => directory = Some(absolute(PathBuf::from(value))?),
                     "--name" if name.is_none() => name = Some(text(value)?),
                     "--queue" if queue.is_none() => queue = Some(id(value)?),
+                    "--sha256" if sha256.is_none() => sha256 = Some(text(value)?),
                     _ => return Err(swoop_i18n::trf!("未知或重复选项：{option}")),
                 }
             }
-            return Ok(Invocation::Request {
-                data: absolute(data)?,
-                command: Command::Add { url, directory, name, queue },
-            });
+            let sha256 = crate::checksum::normalize_sha256(sha256.as_deref().unwrap_or_default())
+                .map_err(|_| swoop_i18n::tr!("SHA-256 需为 64 位十六进制"))?;
+            Command::Add { url, directory, name, queue, sha256 }
         }
         "browsers" => {
             let sub =
@@ -349,6 +349,27 @@ mod tests {
     }
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+    #[test]
+    fn add_forwards_optional_sha256_and_rejects_missing_or_repeated_values() {
+        let url = "https://example.test/file.zip";
+        let checksum = format!(" {}\n{} ", "AB".repeat(16), "CD".repeat(16));
+        let canonical = "ab".repeat(16) + &"cd".repeat(16);
+        for (value, expected) in [(checksum.as_str(), Some(canonical.as_str())), (" \t ", None)] {
+            let Invocation::Request { command, .. } = parse(args(&["add", url, "--sha256", value])).unwrap() else {
+                panic!("add request");
+            };
+            let body = serde_json::to_value(command).unwrap();
+            assert_eq!(body.get("sha256").map(|value| value.as_str().unwrap()), expected);
+        }
+        let Invocation::Request { command, .. } = parse(args(&["add", url])).unwrap() else {
+            panic!("add request");
+        };
+        assert!(serde_json::to_value(command).unwrap().get("sha256").is_none());
+        assert!(parse(args(&["add", url, "--sha256"])).is_err());
+        assert!(parse(args(&["add", url, "--sha256", "", "--sha256", &checksum])).is_err());
+        assert!(parse(args(&["add", url, "--sha256", "ab12"])).is_err());
+        assert!(parse(args(&["add", url, "--sha256", &"zz".repeat(32)])).is_err());
     }
     #[test]
     fn strict_parser_and_absolute_paths() {

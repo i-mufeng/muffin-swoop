@@ -10,7 +10,7 @@ macOS 可使用 `swoop` 的命令参数或包内的 `swoop-cli`；Windows 自动
 swoop-cli --help
 swoop-cli --version
 swoop-cli status
-swoop-cli add https://example.com/archive.zip --dir "$HOME/Downloads" --name archive.zip
+swoop-cli add https://example.com/archive.zip --dir "$HOME/Downloads" --name archive.zip --sha256 "${EXPECTED_SHA256:?}"
 swoop-cli pause 12
 swoop-cli resume 12
 swoop-cli queue-stop 1
@@ -33,6 +33,8 @@ swoop-cli --data-dir '/path/to/isolated data' status
 ```
 
 先正常启动桌面应用。没有运行实例时控制命令明确失败；CLI 不会自动启动 GUI、headless daemon 或打开/创建数据库。启动独立桌面实例使用 `SWOOP_DATA_DIR` 环境变量，CLI 可使用同一变量或 `--data-dir`。相对目录参数相对于 CLI 当前目录解析，传给实例的是绝对路径。`add --queue ID` 可选择已有队列，默认主队列 ID 1。`--dir` 省略时按链接/指定文件名应用桌面当前分类规则，使用默认目录或分类目录；显式 `--dir` 覆盖分类规则；新增任务使用 HTTP(S)/FTP(S) 文件引擎。FTP 使用保存的连接默认值；登录信息需在桌面新建或任务属性中输入，URL 不接受用户名密码。
+
+`add --sha256 HASH` 可指定预期文件指纹，值为 64 位十六进制字符，接受大小写并忽略空白；省略或留空时跳过校验。下载完成后校验文件，不符时任务标记为 `failed` 并保留文件。
 
 ## 输出与退出码
 
@@ -57,7 +59,7 @@ swoop-cli --data-dir '/path/to/isolated data' status
 
 控制请求是 `POST /v1/control`，要求精确的 loopback Host、`Content-Type: application/json` 及 `Authorization: Bearer TOKEN`。所有 `Origin`（包括浏览器扩展）以及 `Sec-Fetch-Site` 请求均拒绝，不提供 CORS。请求体上限 64 KiB，连接限时 5 秒，同时最多 16 条连接。客户端禁用代理和重定向，令牌只发到指定 loopback 端口，不写日志。
 
-请求示例结构：`{"command":"status"}`、`{"command":"pause","id":12}`、`{"command":"add","url":"https://example.com/a.zip","directory":"/absolute/path","name":null,"queue":null}`。控制文件属于本机用户身份凭据，不应复制或共享。
+请求示例结构：`{"command":"status"}`、`{"command":"pause","id":12}`、`{"command":"add","url":"https://example.com/a.zip","directory":"/absolute/path","name":null,"queue":null}`。`add` 可传 `sha256` 字符串，默认省略。控制文件属于本机用户身份凭据，不应复制或共享。
 
 Unix 控制目录权限为 `0700`，控制文件为 `0600`，拒绝其他用户可写的数据目录及控制文件符号链接。Windows 安装受保护 DACL，仅文件所有者拥有访问权限，并对新文件继承；ACL 设置失败则拒绝启动。自定义数据目录应位于当前用户拥有的本地目录；不支持把锁目录放到不能保证操作系统文件锁/ACL语义的共享文件系统。
 
