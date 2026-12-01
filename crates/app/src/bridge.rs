@@ -475,7 +475,7 @@ async fn post_task(shared: &Shared, req: Request<Incoming>) -> Response<Full<Byt
             let dir = shared.dir.lock().unwrap().clone();
             let dir = shared.categories.lock().unwrap().target(&dir, &task.url, Some(&info.file_name));
             // 复用刚才的探测，少请求一次：一次性/限次链接经不起反复请求
-            match shared.engine.add_probed(AddOptions { url: task.url, dir, file_name: None, headers }, info.clone()) {
+            match shared.engine.add_probed(AddOptions { url: task.url, dir, file_name: None, headers, sha256: None }, info.clone()) {
                 Ok(id) => {
                     shared.emit(BridgeEvent::Added { id, file_name: info.file_name.clone() });
                     reply(StatusCode::OK, json!({ "id": id.0, "file_name": info.file_name, "size": info.size }))

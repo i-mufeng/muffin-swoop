@@ -25,7 +25,7 @@ impl ProxyHttpClient {
         if let Some(rule) = &policy.proxy_auth {
             rule.check_capability()?;
         }
-        let mut builder = Client::builder()
+        let mut builder = crate::network::download_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .referer(false)
             .user_agent(user_agent)

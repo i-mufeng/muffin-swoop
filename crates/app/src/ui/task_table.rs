@@ -232,6 +232,7 @@ mod tests {
             active_connections: 0,
             created_at: std::time::SystemTime::UNIX_EPOCH,
             completed_at: None,
+            sha256: None,
         }
     }
     fn frame(

@@ -13,6 +13,7 @@ fn removed_task_must_finish_its_worker_before_idle_guard_can_be_acquired() {
             dir: root.path().into(),
             file_name: Some("file".into()),
             headers: vec![],
+            sha256: None,
         })
         .unwrap();
     engine.tick_queues().unwrap();
@@ -44,6 +45,7 @@ fn idle_guard_blocks_concurrent_admission_and_resumes_without_changing_saved_que
         dir: root.path().into(),
         file_name: Some("file".into()),
         headers: vec![],
+        sha256: None,
     };
     let task = engine.add(options()).unwrap();
     assert!(engine.try_quiesce().is_none());

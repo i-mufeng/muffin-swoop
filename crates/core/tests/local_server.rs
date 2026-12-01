@@ -37,6 +37,8 @@ struct ServerOpts {
     /// 设置后，请求必须带这一行头（小写，如 `cookie: token=1`），否则 403
     require: Option<String>,
     etag: Option<String>,
+    /// 前几个请求回 429 并带 `Retry-After: 2`
+    throttle_first: usize,
 }
 
 fn start_server(body: Arc<Vec<u8>>, support_range: bool, file_name: &str) -> Server {
@@ -46,7 +48,14 @@ fn start_server(body: Arc<Vec<u8>>, support_range: bool, file_name: &str) -> Ser
 fn start_paced_server(body: Arc<Vec<u8>>, support_range: bool, file_name: &str, chunk_delay: Duration) -> Server {
     start_server_with(
         body,
-        ServerOpts { support_range, file_name: file_name.to_string(), chunk_delay, require: None, etag: None },
+        ServerOpts {
+            support_range,
+            file_name: file_name.to_string(),
+            chunk_delay,
+            require: None,
+            etag: None,
+            throttle_first: 0,
+        },
     )
 }
 
@@ -96,7 +105,17 @@ fn handle(
         }
     }
     let authorized = opts.require.as_ref().is_none_or(|r| lines.contains(r));
-    requests.lock().unwrap().push(lines);
+    let seen = {
+        let mut requests = requests.lock().unwrap();
+        requests.push(lines);
+        requests.len()
+    };
+    if seen <= opts.throttle_first {
+        let _ = stream.write_all(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
     if !authorized {
         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
@@ -181,6 +200,96 @@ fn multi_connection_download_matches_source() {
     assert!(got == *body, "内容不一致");
     // 探测 1 次 + 各区段请求
     assert!(server.range_requests.load(Ordering::Relaxed) >= 7);
+}
+
+#[test]
+fn waits_for_retry_after_before_retrying() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let body = Arc::new(make_body(200 * 1024));
+    let server = start_server_with(
+        body.clone(),
+        ServerOpts {
+            support_range: true,
+            file_name: "slow-down.bin".into(),
+            chunk_delay: Duration::from_millis(1),
+            require: None,
+            etag: None,
+            throttle_first: 1,
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(rt.handle().clone(), Config { connections: 1, ..Config::default() });
+    let started = Instant::now();
+    let id = engine
+        .add(AddOptions { url: server.url.clone(), dir: dir.path().to_path_buf(), ..Default::default() })
+        .unwrap();
+
+    assert_eq!(wait_done(&engine, id, Duration::from_secs(30)), TaskStatus::Completed);
+    // 默认退避只有 600 ms；按 Retry-After 应至少等满 2 秒
+    assert!(started.elapsed() >= Duration::from_millis(1900), "只等了 {:?}", started.elapsed());
+    assert!(server.requests.lock().unwrap().len() >= 2);
+    assert_eq!(std::fs::read(dir.path().join("slow-down.bin")).unwrap(), *body);
+}
+
+#[test]
+fn sha256_is_verified_after_download_and_survives_restart() {
+    use sha2::{Digest, Sha256};
+    use swoop_core::{Store, TaskProperties};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let body = Arc::new(make_body(600 * 1024 + 3));
+    let server = start_server(body.clone(), true, "checked.bin");
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("swoop.db");
+    let right = format!("{:X}", Sha256::digest(body.as_slice()));
+    let wrong = "0".repeat(64);
+    let config = Config { connections: 3, min_segment: 64 * 1024, ..Config::default() };
+
+    let engine = Engine::with_store(rt.handle().clone(), config.clone(), Arc::new(Store::open(&db).unwrap()));
+    assert!(matches!(
+        engine.add(AddOptions {
+            url: server.url.clone(),
+            dir: dir.path().into(),
+            sha256: Some("12ab".into()),
+            ..Default::default()
+        }),
+        Err(swoop_core::Error::InvalidChecksum)
+    ));
+    let good = engine
+        .add(AddOptions {
+            url: server.url.clone(),
+            dir: dir.path().join("good"),
+            // 大写、带空白也接受
+            sha256: Some(format!(" {} ", right)),
+            ..Default::default()
+        })
+        .unwrap();
+    let bad = engine
+        .add(AddOptions {
+            url: server.url.clone(),
+            dir: dir.path().join("bad"),
+            sha256: Some(wrong.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(wait_done(&engine, good, Duration::from_secs(30)), TaskStatus::Completed);
+    let TaskStatus::Failed(message) = wait_done(&engine, bad, Duration::from_secs(30)) else {
+        panic!("校验不符应失败")
+    };
+    assert!(message.contains("SHA-256 校验不符"), "{message}");
+    // 不符时文件保留，交给用户判断
+    assert_eq!(std::fs::read(dir.path().join("bad/checked.bin")).unwrap(), *body);
+    assert_eq!(engine.snapshot_one(good).unwrap().sha256, Some(right.to_lowercase()));
+
+    engine.set_task_properties(bad, TaskProperties { sha256: Some(right.clone()), ..Default::default() }).unwrap();
+    assert!(
+        engine.set_task_properties(bad, TaskProperties { sha256: Some("x".into()), ..Default::default() }).is_err()
+    );
+    drop(engine);
+
+    let restarted = Engine::with_store(rt.handle().clone(), config, Arc::new(Store::open(&db).unwrap()));
+    restarted.load(false).unwrap();
+    assert_eq!(restarted.snapshot_one(good).unwrap().sha256, Some(right.to_lowercase()));
+    assert_eq!(restarted.task_properties(bad).unwrap().sha256, Some(right.to_lowercase()));
 }
 
 #[test]
@@ -427,6 +536,7 @@ fn custom_headers_reach_every_request() {
             chunk_delay: Duration::from_millis(2),
             require: Some("cookie: token=1".into()),
             etag: None,
+            throttle_first: 0,
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1027,7 +1137,8 @@ fn task_properties_persist_and_url_changes_clear_credentials_unless_explicitly_r
             ..Default::default()
         })
         .unwrap();
-    let properties = TaskProperties { description: "离线安装包".into(), speed_limit: 512 * 1024 };
+    let properties =
+        TaskProperties { description: "离线安装包".into(), speed_limit: 512 * 1024, ..Default::default() };
     engine.set_task_properties(id, properties.clone()).unwrap();
     engine.update_task_url(id, "http://127.0.0.1:1/old", None).unwrap();
     assert_eq!(store.load_tasks().unwrap()[0].headers.len(), 1, "同URL编辑保留原头");
@@ -1048,7 +1159,12 @@ fn task_properties_persist_and_url_changes_clear_credentials_unless_explicitly_r
     assert_eq!(restarted.task_properties(id).unwrap(), properties);
     assert!(store.load_tasks().unwrap()[0].source_changed);
     assert!(
-        restarted.set_task_properties(id, TaskProperties { description: "长".repeat(4097), speed_limit: 0 }).is_err()
+        restarted
+            .set_task_properties(
+                id,
+                TaskProperties { description: "长".repeat(4097), speed_limit: 0, ..Default::default() }
+            )
+            .is_err()
     );
     assert_eq!(restarted.task_properties(id).unwrap(), properties);
 }
@@ -1073,6 +1189,7 @@ fn refreshed_urls_resume_only_with_matching_strong_etag_and_size_after_restart()
                 chunk_delay: Duration::from_millis(25),
                 require: None,
                 etag: old_etag.map(str::to_owned),
+                throttle_first: 0,
             },
         );
         let new_body = if preserve {
@@ -1093,6 +1210,7 @@ fn refreshed_urls_resume_only_with_matching_strong_etag_and_size_after_restart()
                 chunk_delay: Duration::from_millis(1),
                 require: None,
                 etag: new_etag.map(str::to_owned),
+                throttle_first: 0,
             },
         );
         let dir = tempfile::tempdir().unwrap();
@@ -1145,7 +1263,9 @@ fn task_speed_limit_does_not_throttle_other_tasks_and_changes_wake_existing_wait
     engine.stop_queue(MAIN_QUEUE_ID).unwrap();
     let slow = engine.add(queued_options(&server, dir.path(), "slow.bin")).unwrap();
     let fast = engine.add(queued_options(&server, dir.path(), "fast.bin")).unwrap();
-    engine.set_task_properties(slow, TaskProperties { description: String::new(), speed_limit: 1 }).unwrap();
+    engine
+        .set_task_properties(slow, TaskProperties { description: String::new(), speed_limit: 1, ..Default::default() })
+        .unwrap();
     engine.start_queue(MAIN_QUEUE_ID).unwrap();
     assert_eq!(wait_done(&engine, fast, Duration::from_secs(5)), TaskStatus::Completed);
     assert_eq!(engine.snapshot_one(slow).unwrap().downloaded, 0, "独立慢任务仍在等自己的配额");
@@ -1170,7 +1290,10 @@ fn task_and_global_limiters_both_apply_and_pausing_a_slow_task_is_prompt() {
         (0..2).map(|i| engine.add(queued_options(&server, dir.path(), &format!("{i}.bin"))).unwrap()).collect();
     for id in &ids {
         engine
-            .set_task_properties(*id, TaskProperties { description: String::new(), speed_limit: 384 * 1024 })
+            .set_task_properties(
+                *id,
+                TaskProperties { description: String::new(), speed_limit: 384 * 1024, ..Default::default() },
+            )
             .unwrap();
     }
     let started = Instant::now();
@@ -1180,7 +1303,12 @@ fn task_and_global_limiters_both_apply_and_pausing_a_slow_task_is_prompt() {
     }
     assert!(started.elapsed() >= Duration::from_millis(1600), "两个任务不能突破全局总额");
     let paused = engine.add(queued_options(&server, dir.path(), "paused.bin")).unwrap();
-    engine.set_task_properties(paused, TaskProperties { description: String::new(), speed_limit: 1 }).unwrap();
+    engine
+        .set_task_properties(
+            paused,
+            TaskProperties { description: String::new(), speed_limit: 1, ..Default::default() },
+        )
+        .unwrap();
     wait_until("低速任务开始", || engine.snapshot_one(paused).unwrap().active_connections > 0);
     let started = Instant::now();
     engine.pause(paused).unwrap();

@@ -51,6 +51,8 @@ pub struct TaskSnapshot {
     pub active_connections: usize,
     pub created_at: SystemTime,
     pub completed_at: Option<SystemTime>,
+    /// 用户填写的期望 SHA-256；完成时已据此校验
+    pub sha256: Option<String>,
 }
 
 impl TaskSnapshot {
@@ -74,4 +76,6 @@ impl TaskSnapshot {
 pub struct TaskProperties {
     pub description: String,
     pub speed_limit: u64,
+    /// 期望的 SHA-256；空表示不校验。之后完成的下载才会按新值校验
+    pub sha256: Option<String>,
 }

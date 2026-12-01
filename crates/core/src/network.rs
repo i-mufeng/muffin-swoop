@@ -155,6 +155,12 @@ impl NetworkPolicy {
     }
 }
 
+/// 下载客户端只走 HTTP/1.1：同一 `Client` 上的 HTTP/2 请求会复用一条 TCP 连接，
+/// 多个分段挤在一个拥塞窗口里，多连接下载就退化成单连接。
+pub(crate) fn download_client_builder() -> reqwest::ClientBuilder {
+    Client::builder().http1_only()
+}
+
 #[derive(Clone)]
 pub(crate) struct NetworkRuntime {
     pub policy: NetworkPolicy,
@@ -170,7 +176,7 @@ impl NetworkRuntime {
     }
     pub fn new(policy: NetworkPolicy, user_agent: &str) -> Result<Self> {
         policy.validate()?;
-        let mut builder = Client::builder()
+        let mut builder = download_client_builder()
             .user_agent(user_agent)
             .connect_timeout(Duration::from_secs(policy.connect_timeout_secs))
             .read_timeout(Duration::from_secs(policy.read_timeout_secs))
@@ -203,14 +209,56 @@ pub(crate) fn retryable(error: &Error) -> bool {
             error.is_timeout() || error.is_connect() || error.is_body() || error.is_decode() || error.is_request()
         }
         Error::Http(status) => matches!(status, 408 | 429 | 500..=599),
+        Error::Throttled { .. } => true,
         Error::ShortRead | Error::Incomplete => true,
         _ => false,
     }
 }
 
-pub(crate) async fn wait_retry(policy: &NetworkPolicy, retry: u32, cancel: &CancellationToken) -> Result<()> {
+/// 服务器给的 `Retry-After` 最多等这么久；更长的等待交给用户稍后手动继续。
+const RETRY_AFTER_CAP: Duration = Duration::from_secs(300);
+
+/// 非 2xx 响应转成错误；429/503 带 `Retry-After` 时记下服务器要求的等待时长。
+pub(crate) fn status_error(status: StatusCode, headers: &HeaderMap) -> Error {
+    let code = status.as_u16();
+    if matches!(code, 429 | 503)
+        && let Some(after) = headers
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| parse_retry_after(v, std::time::SystemTime::now()))
+    {
+        return Error::Throttled { status: code, after };
+    }
+    Error::Http(code)
+}
+
+/// RFC 9110 §10.2.3：秒数或 HTTP 日期；已过去的日期视为立即重试。
+fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let at = httpdate::parse_http_date(value).ok()?;
+    Some(at.duration_since(now).unwrap_or_default())
+}
+
+/// 第 `retry` 次重试前的等待：指数退避，服务器要求更久时按 `Retry-After`（不超过上限）。
+pub(crate) fn retry_wait(policy: &NetworkPolicy, retry: u32, error: &Error) -> Duration {
+    let backoff = policy.retry_delay(retry);
+    match error {
+        Error::Throttled { after, .. } => backoff.max((*after).min(RETRY_AFTER_CAP)),
+        _ => backoff,
+    }
+}
+
+pub(crate) async fn wait_retry(
+    policy: &NetworkPolicy,
+    retry: u32,
+    error: &Error,
+    cancel: &CancellationToken,
+) -> Result<()> {
     tokio::select! {
-        _ = tokio::time::sleep(policy.retry_delay(retry)) => Ok(()),
+        _ = tokio::time::sleep(retry_wait(policy, retry, error)) => Ok(()),
         _ = cancel.cancelled() => Err(Error::Cancelled),
     }
 }
@@ -402,6 +450,80 @@ impl NetworkRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert_eq!(parse_retry_after(" 120 ", now), Some(Duration::from_secs(120)));
+        let later = httpdate::fmt_http_date(now + Duration::from_secs(30));
+        assert_eq!(parse_retry_after(&later, now), Some(Duration::from_secs(30)));
+        let earlier = httpdate::fmt_http_date(now - Duration::from_secs(30));
+        assert_eq!(parse_retry_after(&earlier, now), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after("soon", now), None);
+        assert_eq!(parse_retry_after("-5", now), None);
+    }
+
+    #[test]
+    fn throttled_waits_follow_server_but_stay_bounded() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, "7".parse().unwrap());
+        assert!(matches!(
+            status_error(StatusCode::TOO_MANY_REQUESTS, &headers),
+            Error::Throttled { status: 429, after } if after == Duration::from_secs(7)
+        ));
+        assert!(matches!(status_error(StatusCode::FORBIDDEN, &headers), Error::Http(403)));
+        assert!(matches!(status_error(StatusCode::SERVICE_UNAVAILABLE, &HeaderMap::new()), Error::Http(503)));
+
+        let policy = NetworkPolicy::default();
+        let throttled = |secs| Error::Throttled { status: 503, after: Duration::from_secs(secs) };
+        assert_eq!(retry_wait(&policy, 1, &throttled(7)), Duration::from_secs(7));
+        assert_eq!(retry_wait(&policy, 1, &throttled(0)), policy.retry_delay(1), "不低于本地退避");
+        assert_eq!(retry_wait(&policy, 1, &throttled(86_400)), RETRY_AFTER_CAP);
+        assert_eq!(retry_wait(&policy, 3, &Error::Http(503)), policy.retry_delay(3));
+        assert!(retryable(&throttled(1)));
+    }
+
+    /// 服务端优先选 h2；下载客户端若在 ALPN 里提供了 h2，就会协商成 h2。
+    #[tokio::test]
+    async fn download_client_never_negotiates_http2() {
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        use tokio_rustls::rustls::{
+            ServerConfig,
+            crypto::aws_lc_rs,
+            pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+        };
+
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let certs = CertificateDer::pem_file_iter(format!("{fixtures}/tls-test-cert.pem"))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_file(format!("{fixtures}/tls-test-key.pem")).unwrap();
+        let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            tls.shutdown().await.unwrap();
+            alpn
+        });
+
+        let client = download_client_builder().no_proxy().tls_danger_accept_invalid_certs(true).build().unwrap();
+        let response = client.get(format!("https://localhost:{port}/")).send().await.unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_11);
+        assert_eq!(server.await.unwrap().as_deref(), Some(&b"http/1.1"[..]));
+    }
 
     #[test]
     fn redirect_cookies_only_reach_their_own_origin() {

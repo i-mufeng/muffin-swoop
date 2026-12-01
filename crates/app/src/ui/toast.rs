@@ -252,7 +252,7 @@ impl SwoopApp {
         let single = urls.len() == 1;
         for url in urls {
             let dir = self.categories.target(&self.default_dir, &url, None);
-            match self.engine.add(AddOptions { url: url.clone(), dir, file_name: None, headers: Vec::new() }) {
+            match self.engine.add(AddOptions { url: url.clone(), dir, file_name: None, headers: Vec::new(), sha256: None }) {
                 Ok(id) if single => {
                     self.show_progress(ctx, id);
                 }

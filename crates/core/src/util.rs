@@ -149,6 +149,27 @@ pub fn rename_noclobber(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// 续传只能打开已存在的普通文件；不创建零洞文件，也不跟随目标符号链接。
+/// 用户填写的 SHA-256 统一成小写、无空白；空串视为不校验。
+pub(crate) fn normalize_sha256(input: Option<&str>) -> crate::Result<Option<String>> {
+    let Some(input) = input else { return Ok(None) };
+    let value: String = input.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(crate::Error::InvalidChecksum);
+    }
+    Ok(Some(value))
+}
+
+/// 剩余要写的字节数超过卷上可用空间时拒绝开始，避免下到一半才失败。
+pub(crate) fn ensure_space(needed: u64, available: u64) -> crate::Result<()> {
+    if needed > available {
+        return Err(crate::Error::InsufficientSpace { needed, available });
+    }
+    Ok(())
+}
+
 pub fn open_resume_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
@@ -179,6 +200,30 @@ pub fn open_resume_file(path: &Path) -> io::Result<File> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sha256_input_is_normalized_or_rejected() {
+        use super::normalize_sha256;
+        let hex = "AB".repeat(32);
+        assert_eq!(normalize_sha256(None).unwrap(), None);
+        assert_eq!(normalize_sha256(Some("  \n")).unwrap(), None);
+        assert_eq!(normalize_sha256(Some(&format!(" {} {} ", &hex[..10], &hex[10..]))).unwrap(), Some("ab".repeat(32)));
+        assert!(normalize_sha256(Some(&hex[..63])).is_err());
+        assert!(normalize_sha256(Some(&"zz".repeat(32))).is_err());
+    }
+
+    #[test]
+    fn space_check_compares_remaining_bytes() {
+        use super::ensure_space;
+        assert!(ensure_space(0, 0).is_ok());
+        assert!(ensure_space(10, 10).is_ok());
+        let error = ensure_space(3 << 20, (1 << 20) + 5).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::Error::InsufficientSpace { needed, available } if needed == 3 << 20 && available == (1 << 20) + 5
+        ));
+        assert_eq!(error.to_string(), "磁盘空间不足：还需 3 MiB，可用 1 MiB");
+    }
+
     #[test]
     fn long_names_keep_extension() {
         let name = format!("{}.jpg", "壁".repeat(200));

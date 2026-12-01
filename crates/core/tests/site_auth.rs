@@ -107,6 +107,7 @@ async fn basic_digest_and_ntlm_real_challenges_feed_segmented_engine() {
                 dir: dir.path().to_owned(),
                 file_name: Some(name.into()),
                 headers: vec![],
+                sha256: None,
             })
             .unwrap();
         completed(&engine, id).await;

@@ -621,7 +621,7 @@ async fn execute(shared: &ControlState, command: Command) -> Result<Value, Contr
             }
             let id = engine
                 .enqueue(
-                    AddOptions { url, dir: directory, file_name: name, headers: vec![] },
+                    AddOptions { url, dir: directory, file_name: name, headers: vec![], sha256: None },
                     QueueId(queue.unwrap_or(1)),
                 )
                 .map_err(|e| e.to_string())?;

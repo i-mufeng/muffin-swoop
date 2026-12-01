@@ -358,6 +358,12 @@ pub(super) async fn run(
                 downloaded?;
                 publish_part(inner, shared)?;
                 let actual = fingerprint(shared.path(), cancel.clone()).await?;
+                let expected = shared.sha256.lock().unwrap().clone();
+                if let Some(expected) = expected
+                    && expected != actual.sha256
+                {
+                    return Err(Error::ChecksumMismatch { expected, actual: actual.sha256 });
+                }
                 let baseline = SyncBaseline {
                     canonical_path: actual.canonical_path,
                     sha256: actual.sha256,
