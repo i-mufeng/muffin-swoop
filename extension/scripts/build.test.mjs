@@ -13,6 +13,10 @@ describe("Chromium / Firefox 实际构建资源", () => {
       const manifest = JSON.parse(read("manifest.json"));
       expect(manifest.default_locale).toBe("zh_CN");
       expect(manifest.description).toBe("__MSG_extensionDescription__");
+      expect(manifest.content_scripts).toEqual([expect.objectContaining({
+        matches: ["http://*/*", "https://*/*"], js: ["link-click.js"], run_at: "document_start", all_frames: true,
+      })]);
+      expect(existsSync(`${directory}/link-click.js`)).toBe(true);
       for (const locale of ["zh_CN", "en"]) {
         const messages = JSON.parse(read(`_locales/${locale}/messages.json`));
         for (const [, key] of JSON.stringify(manifest).matchAll(/__MSG_(\w+)__/g)) {

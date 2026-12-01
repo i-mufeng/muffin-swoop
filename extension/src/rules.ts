@@ -5,6 +5,8 @@ import type { Settings } from "./settings";
 /** chrome.downloads.DownloadItem 里用到的字段 */
 export interface DownloadLike {
   url: string;
+  finalUrl?: string;
+  filename?: string;
   /** 已知的文件大小；未知时浏览器给 -1 或 0 */
   fileSize: number;
   totalBytes: number;
@@ -28,6 +30,21 @@ export function shouldIntercept(item: DownloadLike, s: Settings): Decision {
   // blob: / data: / file: 等只有浏览器自己能取到
   if (url.protocol !== "http:" && url.protocol !== "https:") return skip(`不接管 ${url.protocol} 链接`);
   if (s.excludedDomains.some((d) => matchesDomain(url.hostname, d))) return skip("域名在排除列表中");
+  if (s.includedExtensions.length || s.excludedExtensions.length) {
+    let name = item.filename?.split(/[\\/]/).pop();
+    if (!name) {
+      let path = url.pathname;
+      if (item.finalUrl) {
+        try { path = new URL(item.finalUrl).pathname; } catch { /* 沿用原始 URL */ }
+      }
+      name = path.split("/").pop() ?? "";
+      try { name = decodeURIComponent(name); } catch { /* 保留原始文件名 */ }
+    }
+    const lower = name.toLowerCase();
+    const matches = (ext: string) => lower.length > ext.length + 1 && lower.endsWith(`.${ext}`);
+    if (s.excludedExtensions.some(matches)) return skip("扩展名在排除列表中");
+    if (s.includedExtensions.length && !s.includedExtensions.some(matches)) return skip("扩展名不在包含列表中");
+  }
   const size = knownSize(item);
   if (s.minSizeMB > 0 && size !== undefined && size < s.minSizeMB * 1024 * 1024) return skip("小于大小阈值");
   return { take: true };
@@ -59,6 +76,30 @@ export function parseDomainList(text: string): string[] {
     if (d && !out.includes(d)) out.push(d);
   }
   return out;
+}
+
+export function parseExtensionList(text: string): string[] {
+  const entries = text.toLowerCase().split(/[\s,，;；]+/).map((entry) => entry.replace(/^\*?\./, ""));
+  return [...new Set(entries.filter((entry) => /^[a-z0-9][a-z0-9_+-]*(\.[a-z0-9][a-z0-9_+-]*)*$/.test(entry)))];
+}
+
+function withoutFragment(url: string): string {
+  return url.split("#", 1)[0]!;
+}
+
+export const BYPASS_LIFETIME = 60_000;
+
+export interface BypassClick { url: string; source: string; at: number; until?: number }
+
+export function matchesBypass(click: BypassClick,
+  item: { url: string; referrer?: string; byExtensionId?: string; startTime?: string }): boolean {
+  if (item.byExtensionId || withoutFragment(click.url) !== withoutFragment(item.url)) return false;
+  const started = Date.parse(item.startTime ?? "");
+  if (started < click.at || (click.until !== undefined && !(started < click.until))) return false;
+  if (!item.referrer) return true;
+  const source = withoutFragment(click.source);
+  const referrer = withoutFragment(item.referrer);
+  return referrer === source || referrer === new URL(source).origin + "/";
 }
 
 export interface PageLink {

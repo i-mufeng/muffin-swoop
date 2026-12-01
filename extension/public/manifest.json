@@ -21,6 +21,12 @@
   "background": {
     "service_worker": "background.js"
   },
+  "content_scripts": [{
+    "matches": ["http://*/*", "https://*/*"],
+    "js": ["link-click.js"],
+    "all_frames": true,
+    "run_at": "document_start"
+  }],
   "action": {
     "default_title": "Swoop",
     "default_popup": "popup.html",

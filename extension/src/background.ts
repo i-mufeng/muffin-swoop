@@ -4,13 +4,14 @@ import { browser, isFirefox } from "./browser";
 // 交接协议（docs/browser-extension.md §3）：先拿住浏览器下载（Chromium 不确定文件名，Firefox 暂停），
 // Swoop 确认接手（200）才取消；其它任何情况都放行浏览器下载，用户无感。
 
-import { ping, sendTask, supportsMedia, type HandoffResult, type TaskBody } from "./api";
+import { connectionIssue, ping, sendTask, type BridgeStatus, type PairedBridge, type HandoffResult, type TaskBody } from "./api";
 import { badgeFor } from "./badge";
+import { clearExpiredClicks, consumeBypass, recordClick } from "./bypass";
 import { cookieHeader } from "./cookies";
 import { knownSize, shouldIntercept, shouldOpenWelcome, manualDownloadBlock } from "./rules";
 import { loadPageBatch, openPageLinks, savePageResult } from "./page-tasks";
 import { contextHeaders, safeReferrer, redirectTarget } from "./request-context";
-import { loadSettings, loadState, saveState, type LastResult } from "./settings";
+import { loadSettings, loadState, pairingToken, saveState, type LastResult } from "./settings";
 import { MediaCatalog } from "./media-catalog";
 import { translate } from "./i18n";
 
@@ -37,13 +38,13 @@ async function refreshBadge(): Promise<void> {
   ]);
 }
 
-async function heartbeat(): Promise<boolean> {
+async function heartbeat(): Promise<BridgeStatus> {
   const settings = await loadSettings();
-  const connected = settings.enabled && (await ping(settings.port));
-  await saveState({ connected });
+  const connection = settings.enabled ? (await ping(settings.port, await pairingToken(settings.port))).status : "offline";
+  await saveState({ connection });
   await refreshBadge();
   await mediaCatalog.cleanup().catch(() => {});
-  return connected;
+  return connection;
 }
 
 // 连续设置事件必须串行更新，避免 removeAll 与另一轮 create 交错。
@@ -72,19 +73,30 @@ browser.runtime.onInstalled.addListener((details) => {
 });
 browser.runtime.onStartup.addListener(setup);
 browser.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === HEARTBEAT_ALARM) void heartbeat();
+  if (alarm.name !== HEARTBEAT_ALARM) return;
+  void heartbeat();
+  void clearExpiredClicks().catch(() => {});
 });
 // 设置页改了端口/开关：立刻重新探测
 browser.storage.onChanged.addListener((changes, area) => {
-  if (area === "sync") void heartbeat();
+  if (area === "sync" || (area === "local" && changes.bridgePairing)) void heartbeat();
   if (area === "sync" && changes.language) {
     void refreshMenus().catch((error: unknown) => console.warn("Swoop context menu refresh failed", error));
   }
 });
 // 仅扩展自己的页面可请求读取 / 提交，内容页面不能伪造来源页。
 browser.runtime.onMessage.addListener((msg: unknown, sender, sendResponse) => {
+  const request = msg as { type?: string; tabId?: number; batchId?: string; url?: string; at?: number } | null;
+  if (request?.type === "bypass-link" || request?.type === "clear-bypass-link") {
+    if (sender.id !== browser.runtime.id || sender.tab?.id === undefined || sender.tab.incognito ||
+        !sender.url || !/^https?:\/\//.test(sender.url) || typeof request.url !== "string" ||
+        !/^https?:\/\//.test(request.url) || typeof request.at !== "number" || !Number.isFinite(request.at)) return false;
+    const click = { url: request.url, source: sender.url, tabId: sender.tab.id, at: Math.min(request.at, Date.now()) };
+    void recordClick(click, request.type === "bypass-link")
+      .then(() => sendResponse(true), () => sendResponse(false));
+    return true;
+  }
   if (!sender.url?.startsWith(browser.runtime.getURL(""))) return false;
-  const request = msg as { type?: string; tabId?: number; batchId?: string; url?: string } | null;
   if (request?.type === "refresh") {
     void heartbeat().then(sendResponse);
     return true;
@@ -128,25 +140,29 @@ async function record(url: string, result: HandoffResult, fellBack: boolean): Pr
   const lastResult: LastResult = result.ok
     ? { ok: true, url, fileName: result.fileName, size: result.size, fellBack: false, at: Date.now() }
     : { ok: false, url, error: result.error, fellBack, at: Date.now() };
-  await saveState({ lastResult, unseenFailure: !result.ok, connected: result.ok || (await loadState()).connected });
+  await saveState({ lastResult, unseenFailure: !result.ok,
+    ...(result.ok ? { connection: "connected" } : result.error === connectionIssue.unpaired ? { connection: "unpaired" } : {}),
+  });
   await refreshBadge();
 }
 
 /** 过滤并确认 Swoop 在线；返回 undefined 表示这次下载不碰。 */
-async function readyToTake(item: chrome.downloads.DownloadItem): Promise<number | undefined> {
+async function readyToTake(item: chrome.downloads.DownloadItem): Promise<PairedBridge | undefined> {
   const settings = await loadSettings();
   if (!shouldIntercept(item, settings).take) return undefined;
+  if (await consumeBypass(item)) return undefined;
   // Swoop 没开就完全不碰这次下载
-  if (!(await ping(settings.port, 800))) {
-    await saveState({ connected: false });
+  const bridge = await ping(settings.port, await pairingToken(settings.port), 800);
+  if (bridge.status !== "connected") {
+    await saveState({ connection: bridge.status });
     await refreshBadge();
     return undefined;
   }
-  return settings.port;
+  return bridge;
 }
 
 /** 提交给 Swoop；接手成功就取消并抹掉浏览器下载，返回 true。 */
-async function handOff(item: chrome.downloads.DownloadItem, port: number): Promise<boolean> {
+async function handOff(item: chrome.downloads.DownloadItem, bridge: PairedBridge): Promise<boolean> {
   // 用原始 URL 而不是 finalUrl：重定向后的签名链接往往很快过期，续传时还得从头走一遍
   const body = await buildTask(item.url, item.referrer, true);
   // 已登录站点常跳到另一个域名再发文件，那个域名的登录 Cookie 也要交给 Swoop
@@ -155,7 +171,7 @@ async function handOff(item: chrome.downloads.DownloadItem, port: number): Promi
   if (target && targetCookie) body.redirect_cookies = [[new URL(target).origin, targetCookie]];
   body.mime = item.mime || undefined;
   body.size = knownSize(item);
-  const result = await sendTask(port, body);
+  const result = await sendTask(bridge, body);
 
   if (result.ok) {
     await browser.downloads.cancel(item.id).catch(() => {});
@@ -169,21 +185,21 @@ async function handOff(item: chrome.downloads.DownloadItem, port: number): Promi
 // 在这里拿住回调交给 Swoop，接手成功就直接取消、不 suggest，Edge / Chrome 的下载面板不会弹出；
 // 失败再 suggest 放行，浏览器照常下载。此阶段下载不会完成，所以不需要 pause。
 async function onDeterminingFilename(item: chrome.downloads.DownloadItem): Promise<boolean> {
-  const port = await readyToTake(item);
-  return port !== undefined && handOff(item, port);
+  const bridge = await readyToTake(item);
+  return bridge !== undefined && handOff(item, bridge);
 }
 
 // Firefox 没有 onDeterminingFilename：下载已开始，先暂停，确认接手再取消，否则恢复。
 async function onDownloadCreated(item: chrome.downloads.DownloadItem): Promise<void> {
-  const port = await readyToTake(item);
-  if (port === undefined) return;
+  const bridge = await readyToTake(item);
+  if (bridge === undefined) return;
   try {
     await browser.downloads.pause(item.id);
   } catch {
     // 小文件可能已经下完，交给浏览器即可
     return;
   }
-  if (!(await handOff(item, port))) await browser.downloads.resume(item.id).catch(() => {});
+  if (!(await handOff(item, bridge))) await browser.downloads.resume(item.id).catch(() => {});
 }
 
 if (browser.downloads.onDeterminingFilename) {
@@ -205,7 +221,12 @@ async function submitManual(url: string, referrer: string | undefined, incognito
   if (/^ftps?:$/.test(new URL(url).protocol) && !/^https?:\/\//i.test(referrer ?? "")) {
     return { ok: false, error: "请在普通网页上使用此功能" };
   }
-  if (!(await ping(settings.port))) return { ok: false, error: "Swoop 未运行，请先启动 Swoop" };
+  const bridge = await ping(settings.port, await pairingToken(settings.port));
+  if (bridge.status !== "connected") {
+    await saveState({ connection: bridge.status });
+    return { ok: false, error: connectionIssue[bridge.status] };
+  }
+  if (hint?.media && !bridge.mediaHandoff) return { ok: false, error: "当前 Swoop 尚不支持媒体接收，请更新后重试" };
   // 隐身下载沿用原有边界：主动提交 URL，但不向桌面应用传递隐身 Cookie。
   const body = await buildTask(url, referrer, !incognito, tabId, referrerPolicy);
   Object.assign(body, hint);
@@ -213,8 +234,8 @@ async function submitManual(url: string, referrer: string | undefined, incognito
   const current = await loadSettings();
   const changed = manualDownloadBlock(url, current);
   if (changed) return { ok: false, error: changed };
-  if (hint?.media && !(await supportsMedia(current.port))) return { ok: false, error: "当前 Swoop 尚不支持媒体接收，请更新后重试" };
-  return sendTask(current.port, body);
+  if (current.port !== bridge.port) return { ok: false, error: "桥接端口已更改，请重试" };
+  return sendTask(bridge, body);
 }
 
 const pageSubmissions = new Map<string, Promise<HandoffResult>>();

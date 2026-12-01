@@ -122,9 +122,12 @@ def main():
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     base = f"http://127.0.0.1:{bridge_port}"
 
-    def request(path, body=None):
+    def request(path, body=None, *, token=None):
         data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(base + path, data, {"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(base + path, data, headers)
         with opener.open(req, timeout=2) as response:
             return json.load(response)
 
@@ -149,7 +152,11 @@ def main():
                         raise
                     time.sleep(0.1)
             assert ping["app"] == "swoop" and ping["media_handoff"] is True
-            response = request("/tasks", {"url": f"http://127.0.0.1:{fixture.server_port}/payload.bin"})
+            assert ping["protocol"] == 2 and ping["paired"] is False
+            with sqlite3.connect(database) as db:
+                token, = db.execute("SELECT value FROM settings WHERE key='bridge_pairing_token'").fetchone()
+            assert request("/ping", token=token)["paired"] is True
+            response = request("/tasks", {"url": f"http://127.0.0.1:{fixture.server_port}/payload.bin"}, token=token)
             task_id = response["id"]
             while True:
                 with sqlite3.connect(database) as db:
@@ -358,7 +365,7 @@ def main():
                 assert old.read_bytes() == b"original media bytes"
                 control("conflict-policy", "ask")
             # Media handoff is a queued UI draft, never an HTTP manifest task.
-            accepted = request("/tasks", {"url": "https://media.example.test/master.m3u8", "media": "hls"})
+            accepted = request("/tasks", {"url": "https://media.example.test/master.m3u8", "media": "hls"}, token=token)
             assert accepted["id"] is None and accepted["file_name"] == "master.mp4"
             with sqlite3.connect(database) as db:
                 assert db.execute("SELECT count(*) FROM tasks").fetchone()[0] == expected_tasks

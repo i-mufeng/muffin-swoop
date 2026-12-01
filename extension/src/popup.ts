@@ -1,3 +1,4 @@
+import { connectionIssue } from "./api";
 import { browser } from "./browser";
 import type { PageReply } from "./page-tasks";
 import { $ } from "./dom";
@@ -16,11 +17,14 @@ function render(settings: Settings, state: RuntimeState): void {
   $<HTMLInputElement>("enabled").checked = settings.enabled;
 
   const dot = $("dot");
-  dot.classList.toggle("on", settings.enabled && state.connected);
+  dot.classList.toggle("on", settings.enabled && state.connection === "connected");
   if (!settings.enabled) {
     $("status").textContent = t("已关闭接管");
     $("status-sub").textContent = t("开启后可提交下载");
-  } else if (state.connected) {
+  } else if (state.connection === "unpaired" || state.connection === "legacy") {
+    $("status").textContent = t("尚未配对");
+    $("status-sub").textContent = t(connectionIssue[state.connection]);
+  } else if (state.connection === "connected") {
     $("status").textContent = t("已连接 Swoop");
     $("status-sub").textContent = `127.0.0.1:${settings.port}`;
   } else {

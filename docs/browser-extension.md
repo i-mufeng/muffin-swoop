@@ -1,6 +1,6 @@
 # 浏览器扩展方案（v0.3）
 
-状态：Chromium 接管、本页链接批量选择、手动 FTP(S) 交接、网页媒体候选检测与 Firefox MV3 独立构建已实现（2026-10-11）。新增功能与 Firefox 已通过自动化和构建检查，真实浏览器验收仍按第 8 节区分。决策记录（2026-10-11）：
+扩展通过本机桥接将下载交给 Swoop。首次使用时，打开桌面「设置 → 集成」，复制「配对令牌」，粘贴到扩展设置并保存。每个浏览器配置文件各配对一次。需要撤销访问时，在桌面同一位置点击「重置令牌」并确认，再为需要保留的浏览器填入新令牌。
 
 | 决策点 | 结论 |
 | --- | --- |
@@ -23,7 +23,6 @@
 - DRM 内容解密、密钥/许可证获取、绕过站点登录或访问限制。
 - 内容脚本劫持页面链接点击。
 - Swoop 未运行时由扩展拉起 Swoop（本地 HTTP 做不到，留给以后的 Native Messaging 可选项）。
-- 按住修饰键绕过拦截（`downloads` API 不暴露按键状态）。
 
 ## 2. 拦截点：只接管浏览器自己判定为下载的请求
 
@@ -37,9 +36,10 @@ Chrome MV3 已经移除普通扩展的阻塞式 `webRequest`，网络层拦截�
 
 ```
 Chromium：onDeterminingFilename(item, suggest)  —— 返回 true，异步拿住回调
-Firefox ：onCreated(item) → downloads.pause(item.id)
-  ├─ 过滤：总开关 / 仅 http(s) / 排除域名 / 大小阈值 / Swoop 在线
-  ├─ POST /tasks {url, headers, referrer, mime, size}
+Firefox ：onCreated(item)
+  ├─ 过滤：总开关 / 仅 http(s) / 域名、扩展名和大小规则 / Alt 点击
+  ├─ GET /ping 确认在线且已配对；Firefox 此时才暂停浏览器下载
+  ├─ POST /tasks 携带配对令牌与 {url, headers, referrer, mime, size}
   │     Swoop 侧：探测（上限 10s）→ 成功 200 / 失败 4xx
   ├─ 200 → downloads.cancel + downloads.erase   （浏览器下载消失，Swoop 接管）
   └─ 4xx / 网络错误 → suggest()（Chromium）/ downloads.resume（Firefox）（浏览器继续，用户无感）
@@ -51,6 +51,8 @@ Chromium 要等文件名确定后才把下载交给下载面板和"另存为"对
 
 - **失败一定可回退**。拿住（Chromium 未 `suggest` / Firefox `pause`）期间浏览器下载还在，只有 Swoop 探测成功才 `cancel`。POST 表单结果、`401`、服务器拒绝 Range 探测等情况都回到浏览器。
 - `blob:` / `data:` 直接放行；Firefox `pause` 失败（小文件已完成）直接放行。
+- 自动接管可配置包含和排除的扩展名，默认均为空。可填 `zip`、`.pdf`、`*.tar.gz` 等，以空格、逗号或换行分隔，忽略大小写。排除优先；填写包含列表后，未匹配的文件（含无扩展名文件）由浏览器下载。优先使用浏览器给出的文件名，缺失时取最终 URL 或原 URL 的路径，不用查询参数猜后缀。手动交接仍可选择这些文件。
+- 在 HTTP(S) 网页中按住 Alt（macOS 为 Option）点击下载链接，该次下载留在浏览器。内容脚本保留原生点击，记录一次有效期 60 秒的选择。匹配时使用下载开始时间、原始 URL（保留查询参数）和浏览器提供的来源，并在匹配后移除记录。同一链接随后被普通点击时，后一次下载按常规处理。下载事件缺少标签 ID 和来源时，不同标签几乎同时下载同一 URL 的情况只能按时间和 URL 匹配。
 - **HTTP(S) 浏览器上下文**：扩展用 `cookies` 权限取该 URL 的 Cookie（含 HttpOnly），连同 `Referer`、浏览器 `User-Agent` 一起传给 Swoop。手动提交匹配原标签的 Cookie store，无法确认容器时不回退到默认会话。隐身手动提交不带 Cookie。自动下载事件没有标签 ID，分区 Cookie 与 Firefox 容器自动接管仍需实测。
 - **手动 FTP(S)**：普通 HTTP(S) 网页的右键链接和本页链接列表可提交 FTP(S) 文件。扩展不查询 Cookie，且不发送 `Referer`、UA 或任何 HTTP 请求头；浏览器下载自动接管与媒体检测仍仅限 HTTP(S)。
 - `Referer` 删除凭据与片段，跨源仅保留来源站点，HTTPS 降级不发送；本页链接还尊重 `noreferrer`、链接属性及页面 meta 中更严格的来源策略（页面响应头策略不在当前提取范围）。UA / Cookie 含控制字符时不发送对应头值。
@@ -62,8 +64,10 @@ Chromium 要等文件名确定后才把下载交给下载面板和"另存为"对
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/ping` | `{ "app": "swoop", "version": "0.1.0", "media_handoff": true }`，Chromium 每 30s、Firefox 每 60s 更新徽标；旧版本可无媒体能力字段 |
-| `POST` | `/tasks` | 请求体见下；200 返回 `{ "id": 12, "file_name": "...", "size": 1234 }`，4xx 返回 `{ "error": "..." }` |
+| `GET` | `/ping` | 200 返回 `{ "app": "swoop", "version": "…", "protocol": 2, "paired": false, "media_handoff": true }`。带有效令牌时 `paired` 为 `true`，桌面记录本次心跳。 |
+| `POST` | `/tasks` | 所有下载（含 FTP 和媒体）均须携带有效令牌。200 返回 `{ "id": 12, "file_name": "...", "size": 1234 }`；失败时 `error` 给出原因。 |
+
+令牌放在 HTTP 请求头 `Authorization: Bearer <令牌>`。公开探测只报告能力和配对状态，响应不含令牌。缺失、错误或已重置的令牌提交任务时返回 401 和 `{ "code": "pairing_required", "error": "…" }`，不解析任务，也不探测下载地址。旧扩展会在最近一次交接结果中看到升级和配对提示。新版扩展连接旧桌面时提示更新桌面端。
 
 ```json
 {
@@ -90,10 +94,10 @@ Chromium 要等文件名确定后才把下载交给下载面板和"另存为"对
 - `Host` 必须是 `127.0.0.1` / `localhost`（防 DNS rebinding）。
 - `Origin` 只允许缺省（本机脚本）和 `chrome-extension://` / `moz-extension://`；`http(s)://` 与 `null`（沙箱 iframe、file 页面）一律拒绝。网页无法伪造 Origin，Chrome 的 Private Network Access 也会拦网页访问 localhost。
 - `POST /tasks` 要求 `Content-Type: application/json`，网页的"简单请求"表单带不了这个类型。
-- 不校验具体扩展 ID：开发者模式下 ID 随路径变化，且本机其它扩展已属可信代码。
+- 扩展把令牌与本机端口一同存入 `storage.local`，不随浏览器账号同步。修改桥接端口后需在扩展设置中为新端口填入令牌。即使请求来自扩展或没有 `Origin`，也须通过令牌校验。令牌独立于桌面 CLI 凭据，不属于任务的 `headers`。
 - 请求体上限 64 KB，单连接超时 15s。
 
-**隐私说明**：Cookie 作为任务 headers 持久化到 `swoop.db`（明文），否则重启后续传登录下载会失败。IDM 同样如此。数据库在用户目录、仅本用户可读。
+**本机数据**：为支持重启后续传，桌面将任务的 Cookie 请求头保存在用户数据目录的 `swoop.db` 中。配对令牌也保存在该库的设置表。能读取数据库或扩展本地存储的程序可以取得令牌。
 
 ## 5. 代码改动
 
@@ -108,8 +112,8 @@ Chromium 要等文件名确定后才把下载交给下载面板和"另存为"对
 
 - 新文件 `bridge.rs`：在 tokio runtime 上起 hyper 服务，持有 `Arc<Engine>` 和一个 `mpsc::Sender<BridgeEvent>`。`BridgeEvent::Received { url, file_name, size, headers }`，`BridgeEvent::Error(String)`。
 - `app.rs`：新增 `poll_bridge()`，与 `poll_clipboard` 并列。静默模式 `engine.add` + 吐司"已接收浏览器任务 xxx"；询问模式调用 `add_dialog.open_with(...)`（需扩展 `AddDialog` 支持预填文件名和 headers）。
-- `settings.rs` 新键：`bridge_enabled`（默认开）、`bridge_port`（默认 51230）、`bridge_mode`（`silent` / `ask`，默认 `silent`）。
-- `ui/settings.rs` 新增一组"浏览器集成"：开关、端口、接收模式、当前状态（最近一次扩展 ping 的时间）。
+- 设置键有 `bridge_enabled`（默认开）、`bridge_port`（默认 51230）、`bridge_mode`（`silent` / `ask`，默认 `silent`）以及本机生成的 `bridge_pairing_token`。
+- 「设置 → 集成」可修改端口与接收模式、查看最近一次已配对扩展的心跳、复制或重置令牌。
 - 端口被占用时吐司报错并关闭集成，不阻塞启动。
 
 ### 5.3 `extension/`
@@ -134,7 +138,7 @@ extension/
     └── rules.test.ts
 ```
 
-- `manifest.json` 权限：`downloads`、`cookies`、`contextMenus`、`storage`、`alarms`、`activeTab`、`scripting`、`webRequest`；`host_permissions`：`<all_urls>`（Cookie / 响应元数据）、`http://127.0.0.1/*`。仅在用户点击入口时执行网页链接提取；媒体监听为非阻塞只读，不申请 `webRequestBlocking`。
+- `manifest.json` 权限：`downloads`、`cookies`、`contextMenus`、`storage`、`alarms`、`activeTab`、`scripting`、`webRequest`；`host_permissions`：`<all_urls>`（Cookie / 响应元数据）、`http://127.0.0.1/*`。HTTP(S) 页面及其 HTTP(S) 子框架加载点击监听器。仅在用户点击批量下载入口时提取网页链接；媒体监听为非阻塞只读，不申请 `webRequestBlocking`。
 - 每次接管前都现 ping 一次（800ms 超时）再决定是否拿住下载，不依赖可能过期的心跳缓存；本机端口未监听时连接被拒是瞬时的。
 - 交给 Swoop 的是 `item.url`（原始链接）而不是 `finalUrl`：重定向后的签名链接常常几分钟就过期，续传时需要从原始链接重新走一遍。
 - 隐身窗口的下载不接管；右键菜单在隐身窗口里可用但不带 Cookie，避免把隐身会话写进 `swoop.db`。
@@ -177,7 +181,7 @@ extension/
 
 | 情况 | 处理 |
 | --- | --- |
-| Swoop 未运行 | 心跳失败 → 立即放行（Chromium `suggest` / Firefox 不 `pause`），浏览器正常下载 |
+| Swoop 未运行、未配对或令牌已重置 | 探测未通过即放行（Chromium `suggest` / Firefox 不 `pause`），浏览器正常下载 |
 | 下载来自 POST 表单 | Swoop 用 GET 探测失败 → 4xx → 浏览器 `resume` |
 | 需要登录 | Cookie 已透传；仍 401 → 回退浏览器 |
 | 服务器不支持 Range | 探测成功（200 + 单连接）→ Swoop 单线程下载 |
@@ -192,7 +196,7 @@ extension/
 ## 7. 分阶段与验收
 
 1. **core：headers 透传**。`cargo test --workspace` 新增用例通过；现有 db 升级后 `headers` 列存在且旧任务可加载。
-2. **app：bridge 服务 + 设置 + 吐司**。`curl -X POST 127.0.0.1:51230/tasks` 能建任务；带 `Origin: https://evil.com` 被拒；设置页能切换模式和端口。
+2. **app：桥接服务和设置**。向 `/tasks` 提交有效下载时，缺少令牌返回 401，网页来源返回 403，配对后交接成功。重置令牌后旧凭据失效，重启桌面后新凭据仍然可用。
 3. **extension：Chromium 版**。开发者模式加载 `extension/dist/`；验收清单：
    - 页内打开 PDF 不触发任何事；在阅读器点保存 → Swoop 接管。
    - 普通 `attachment` 下载 → 浏览器下载栏闪一下后消失，Swoop 吐司出现。

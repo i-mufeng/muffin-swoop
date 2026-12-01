@@ -250,6 +250,13 @@ impl SwoopApp {
         if self.bridge.port() == Some(self.bridge_port) {
             return;
         }
+        if let Err(error) = self.bridge.load_pairing_token(&self.store) {
+            self.bridge.stop();
+            let reason = swoop_i18n::trf!("无法读取或保存配对令牌：{error}");
+            self.toasts.push_error(swoop_i18n::tr!("浏览器集成未启动"), &reason);
+            self.bridge_error = Some(reason);
+            return;
+        }
         match self.bridge.start(self.bridge_port) {
             Ok(_) => self.bridge_error = None,
             Err(e) => {
