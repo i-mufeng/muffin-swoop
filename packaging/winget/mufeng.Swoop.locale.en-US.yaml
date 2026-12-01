@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+
+PackageIdentifier: mufeng.Swoop
+PackageVersion: 0.8.2
+PackageLocale: en-US
+Publisher: mufeng
+PackageName: Swoop
+PackageUrl: https://github.com/i-mufeng/muffin-swoop
+License: MIT
+LicenseUrl: https://github.com/i-mufeng/muffin-swoop/blob/v0.8.2/LICENSE
+ShortDescription: A native multi-connection download manager with browser integration.
+ReleaseNotesUrl: https://github.com/i-mufeng/muffin-swoop/releases/tag/v0.8.2
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

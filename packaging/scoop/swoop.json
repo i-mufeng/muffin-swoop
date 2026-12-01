@@ -1,0 +1,29 @@
+{
+    "version": "0.8.2",
+    "description": "A native multi-connection download manager with browser integration.",
+    "homepage": "https://github.com/i-mufeng/muffin-swoop",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/i-mufeng/muffin-swoop/releases/download/v0.8.2/Swoop-0.8.2-windows-x86_64-release.zip",
+            "hash": "8076bd2a637bd82869b169fdb9a6ba163b18f928fd81aa3ecfdae48859151a21",
+            "extract_dir": "Swoop-0.8.2-windows-x86_64-release"
+        }
+    },
+    "bin": ["swoop.exe", "swoop-cli.exe"],
+    "shortcuts": [
+        ["swoop.exe", "Swoop"]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/i-mufeng/muffin-swoop/releases/download/v$version/Swoop-$version-windows-x86_64-release.zip",
+                "extract_dir": "Swoop-$version-windows-x86_64-release"
+            }
+        },
+        "hash": {
+            "url": "$url.sha256"
+        }
+    }
+}
