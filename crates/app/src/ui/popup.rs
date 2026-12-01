@@ -254,6 +254,7 @@ pub struct PopupHost {
 impl SwoopApp {
     pub(crate) fn wants_popup(&self) -> bool {
         self.add_dialog.open
+            || !self.rpc_dialogs.is_empty()
             || self.add_dialog.shrinking()
             || !self.task_windows.is_empty()
             || !self.cards.is_empty()

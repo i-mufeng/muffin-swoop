@@ -1,16 +1,18 @@
 //! 应用设置：存在 SQLite 的 settings 键值表里，启动时读、变更时写。
 
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 
 use swoop_core::Store;
 
+use crate::aria2_rpc::DEFAULT_PORT as DEFAULT_ARIA2_RPC_PORT;
 use crate::bridge::{BridgeMode, DEFAULT_PORT};
 use crate::notifications::{NotificationSettings, NotificationTiming};
 use crate::theme::Mode;
 use crate::ui::download_card::ProgressPopup;
 use crate::ui::progress::ProgressStyle;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AppSettings {
     pub theme: Mode,
     pub default_dir: PathBuf,
@@ -25,6 +27,9 @@ pub struct AppSettings {
     pub bridge_enabled: bool,
     pub bridge_port: u16,
     pub bridge_mode: BridgeMode,
+    pub aria2_rpc_enabled: bool,
+    pub aria2_rpc_port: u16,
+    pub aria2_rpc_secret: String,
     /// 关闭窗口后驻留菜单栏继续下载（无托盘的平台上忽略）
     pub close_to_tray: bool,
     /// 菜单栏图标旁显示总速度（仅 macOS）
@@ -39,6 +44,10 @@ pub struct AppSettings {
 
 pub fn default_download_dir() -> PathBuf {
     dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads"))).unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub(crate) fn parse_aria2_rpc_port(value: &str) -> Option<u16> {
+    value.trim().parse::<NonZeroU16>().ok().map(NonZeroU16::get)
 }
 
 impl AppSettings {
@@ -56,6 +65,11 @@ impl AppSettings {
             bridge_enabled: flag("bridge_enabled", true),
             bridge_port: get("bridge_port").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_PORT),
             bridge_mode: get("bridge_mode").and_then(|v| BridgeMode::parse(&v)).unwrap_or_default(),
+            aria2_rpc_enabled: flag("aria2_rpc_enabled", false),
+            aria2_rpc_port: get("aria2_rpc_port")
+                .and_then(|v| parse_aria2_rpc_port(&v))
+                .unwrap_or(DEFAULT_ARIA2_RPC_PORT),
+            aria2_rpc_secret: get("aria2_rpc_secret").unwrap_or_default(),
             close_to_tray: flag("close_to_tray", true),
             tray_speed: flag("tray_speed", true),
             notifications: NotificationSettings {
@@ -91,6 +105,9 @@ impl AppSettings {
             ("bridge_enabled", flag_str(self.bridge_enabled)),
             ("bridge_port", self.bridge_port.to_string()),
             ("bridge_mode", self.bridge_mode.as_str().into()),
+            ("aria2_rpc_enabled", flag_str(self.aria2_rpc_enabled)),
+            ("aria2_rpc_port", self.aria2_rpc_port.to_string()),
+            ("aria2_rpc_secret", self.aria2_rpc_secret.clone()),
             ("close_to_tray", flag_str(self.close_to_tray)),
             ("tray_speed", flag_str(self.tray_speed)),
             ("notify_complete", flag_str(self.notifications.on_complete)),
@@ -113,6 +130,39 @@ fn flag_str(b: bool) -> String {
 mod tests {
     use super::*;
     use crate::notifications::{NotificationSettings, NotificationTiming};
+
+    #[test]
+    fn aria2_rpc_defaults_to_disabled_and_rejects_invalid_stored_ports() {
+        let store = Store::in_memory().unwrap();
+        let base = AppSettings::load(&store, PathBuf::from("downloads"));
+        assert!(!base.aria2_rpc_enabled);
+        assert_eq!(base.aria2_rpc_port, 16800);
+        assert!(base.aria2_rpc_secret.is_empty());
+
+        for invalid in ["0", "-1", "65536", "invalid"] {
+            store.set_setting("aria2_rpc_port", invalid).unwrap();
+            assert_eq!(AppSettings::load(&store, PathBuf::from("downloads")).aria2_rpc_port, 16800);
+        }
+    }
+
+    #[test]
+    fn aria2_rpc_preferences_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.db");
+        let store = Store::open(&path).unwrap();
+        let mut settings = AppSettings::load(&store, dir.path().into());
+        settings.aria2_rpc_enabled = true;
+        settings.aria2_rpc_port = 65535;
+        settings.aria2_rpc_secret = " rpc:secret ".into();
+        settings.save(&store).unwrap();
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        let restored = AppSettings::load(&reopened, PathBuf::from("unused"));
+        assert!(restored.aria2_rpc_enabled);
+        assert_eq!(restored.aria2_rpc_port, 65535);
+        assert_eq!(restored.aria2_rpc_secret, " rpc:secret ");
+    }
 
     #[test]
     fn old_settings_receive_notification_and_connection_defaults() {
