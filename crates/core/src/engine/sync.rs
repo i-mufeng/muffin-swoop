@@ -26,6 +26,17 @@ struct Fingerprint {
     metadata: std::fs::Metadata,
 }
 
+impl Fingerprint {
+    fn check_sha256(&self, expected: Option<&str>) -> Result<()> {
+        if let Some(expected) = expected
+            && expected != self.sha256
+        {
+            return Err(Error::ChecksumMismatch { expected: expected.to_owned(), actual: self.sha256.clone() });
+        }
+        Ok(())
+    }
+}
+
 /// 不跟随目标符号链接；父目录重定向后规范路径也必须仍匹配。
 fn regular_path(path: &Path) -> Result<PathBuf> {
     let metadata = std::fs::symlink_metadata(path)?;
@@ -91,12 +102,12 @@ fn matches_fingerprint(actual: &Fingerprint, baseline: &SyncBaseline) -> bool {
     actual.canonical_path == baseline.canonical_path && actual.sha256 == baseline.sha256 && actual.size == baseline.size
 }
 
-async fn verify(path: PathBuf, baseline: &SyncBaseline, cancel: CancellationToken) -> Result<std::fs::Metadata> {
+async fn verify(path: PathBuf, baseline: &SyncBaseline, cancel: CancellationToken) -> Result<Fingerprint> {
     let actual = fingerprint(path, cancel).await?;
     if !matches_fingerprint(&actual, baseline) {
         return Err(Error::UnsafeSync("本地文件已修改或不再属于此任务，已保留原文件".into()));
     }
-    Ok(actual.metadata)
+    Ok(actual)
 }
 
 fn request_fingerprint(shared: &TaskShared) -> String {
@@ -358,12 +369,7 @@ pub(super) async fn run(
                 downloaded?;
                 publish_part(inner, shared)?;
                 let actual = fingerprint(shared.path(), cancel.clone()).await?;
-                let expected = shared.sha256.lock().unwrap().clone();
-                if let Some(expected) = expected
-                    && expected != actual.sha256
-                {
-                    return Err(Error::ChecksumMismatch { expected, actual: actual.sha256 });
-                }
+                actual.check_sha256(shared.sha256.lock().unwrap().as_deref())?;
                 let baseline = SyncBaseline {
                     canonical_path: actual.canonical_path,
                     sha256: actual.sha256,
@@ -388,9 +394,14 @@ pub(super) async fn run(
         let old = baseline.clone();
         let prepared = state.prepared.clone();
         let token = cancel.clone();
-        tokio::task::spawn_blocking(move || recover_publication(&path, &recovery, &old, prepared.as_ref(), &token))
-            .await
-            .map_err(|error| Error::Internal(format!("文件恢复线程失败: {error}")))??;
+        let worker_shared = shared.clone();
+        tokio::task::spawn_blocking(move || {
+            recover_publication(&path, &recovery, &old, prepared.as_ref(), &token, |candidate| {
+                candidate.check_sha256(worker_shared.sha256.lock().unwrap().as_deref())
+            })
+        })
+        .await
+        .map_err(|error| Error::Internal(format!("文件恢复线程失败: {error}")))??;
         shared.sync_state.lock().unwrap().recovery_path = None;
     }
     let baseline = if let Some(prepared) = state.prepared {
@@ -435,7 +446,8 @@ async fn run_sync(
     let mut info = probe_task(&network, shared, cancel).await?;
     if unchanged(shared, baseline, &info) {
         // 网络探测期间本地文件仍可能被编辑或删除，远端未变不代表本地仍有效。
-        verify(shared.path(), baseline, cancel.clone()).await?;
+        let actual = verify(shared.path(), baseline, cancel.clone()).await?;
+        actual.check_sha256(shared.sha256.lock().unwrap().as_deref())?;
         return Ok(false);
     }
     // 同步采用一个完整 GET，避免弱/缺失验证器时把不同版本拼在一起。
@@ -475,7 +487,8 @@ async fn run_sync(
     };
     if new_baseline.sha256 == baseline.sha256 && new_baseline.size == baseline.size {
         // 缺少可信远端验证器时只能下载比对；相同字节仍不替换文件，也不重复完成动作。
-        verify(shared.path(), baseline, cancel.clone()).await?;
+        let existing = verify(shared.path(), baseline, cancel.clone()).await?;
+        existing.check_sha256(shared.sha256.lock().unwrap().as_deref())?;
         new_baseline.completed_at = baseline.completed_at;
         let mut record = record_of(shared);
         record.sync_state.baseline = Some(new_baseline.clone());
@@ -488,7 +501,11 @@ async fn run_sync(
         state.prepared = None;
         return Ok(false);
     }
-    let verified_metadata = verify(shared.path(), baseline, cancel.clone()).await?;
+    if let Err(mismatch) = actual.check_sha256(shared.sha256.lock().unwrap().as_deref()) {
+        let path = keep_for_inspection(temp.into_temp_path(), &baseline.canonical_path)?;
+        return Err(Error::RetainedDownload { mismatch: Box::new(mismatch), path });
+    }
+    let verified = verify(shared.path(), baseline, cancel.clone()).await?;
     let mut prepared_record = record_of(shared);
     prepared_record.sync_state.prepared = Some(new_baseline.clone());
     let recovery = tempfile::Builder::new().prefix(".swoop-recovery-").tempfile_in(&parent)?.into_temp_path();
@@ -513,7 +530,7 @@ async fn run_sync(
             &path,
             &recovery,
             &worker_baseline,
-            &verified_metadata,
+            &verified.metadata,
             &actual,
             &token,
             || {
@@ -521,7 +538,10 @@ async fn run_sync(
                 if status.generation != generation || status.status == TaskStatus::Paused || token.is_cancelled() {
                     Err(Error::Cancelled)
                 } else {
-                    Ok(status)
+                    // 校验原文件期间任务属性仍可编辑；按实际提交时的期望值发布。
+                    let expected = worker_shared.sha256.lock().unwrap();
+                    actual.check_sha256(expected.as_deref())?;
+                    Ok((status, expected))
                 }
             },
         )
@@ -568,6 +588,28 @@ fn recovery_marker(path: &Path) -> Vec<u8> {
     format!("Swoop recovery reservation\n{}\n", path.display()).into_bytes()
 }
 
+fn keep_for_inspection(mut temp: tempfile::TempPath, target: &Path) -> std::io::Result<PathBuf> {
+    let original = target.file_name().unwrap_or_default().to_string_lossy();
+    let name = sanitize_file_name(&format!("{original}.sha256-mismatch"));
+    for n in 0..MAX_NUMBERED {
+        let path = target.with_file_name(numbered_name(&name, n));
+        if path.as_os_str().eq_ignore_ascii_case(target.as_os_str()) {
+            continue;
+        }
+        match temp.persist_noclobber(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) => {
+                temp = error.path;
+                if error.error.kind() != std::io::ErrorKind::AlreadyExists {
+                    break;
+                }
+            }
+        }
+    }
+    // 无法另取可见名称时保留原暂存文件，并报告其实际位置。
+    temp.keep().map_err(|error| error.error)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_checked<G>(
     temporary: tempfile::TempPath,
@@ -600,7 +642,13 @@ fn publish_checked<G>(
         {
             return Err(Error::UnsafeSync("暂存文件在校验后被修改或替换".into()));
         }
-        let _guard = commit_guard()?;
+        let _guard = match commit_guard() {
+            Err(mismatch @ Error::ChecksumMismatch { .. }) => {
+                let path = keep_for_inspection(temporary, &baseline.canonical_path)?;
+                return Err(Error::RetainedDownload { mismatch: Box::new(mismatch), path });
+            }
+            guard => guard?,
+        };
         // 此时新出现的任何外部文件都获胜，不以回滚或发布覆盖它。
         temporary.persist_noclobber(path).map_err(|error| Error::Io(error.error))?;
         Ok(moved.metadata)
@@ -626,6 +674,7 @@ fn recover_publication(
     baseline: &SyncBaseline,
     prepared: Option<&SyncBaseline>,
     cancel: &CancellationToken,
+    check_candidate: impl FnOnce(&Fingerprint) -> Result<()>,
 ) -> Result<()> {
     if recovery.parent() != baseline.canonical_path.parent()
         || !recovery.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".swoop-recovery-"))
@@ -647,10 +696,14 @@ fn recover_publication(
         }
         Ok(_) => {
             let current = fingerprint_sync(path, cancel)?;
-            if !matches_fingerprint(&current, baseline)
-                && !prepared.is_some_and(|candidate| matches_fingerprint(&current, candidate))
-            {
-                return Err(Error::UnsafeSync(format!("目标已被用户修改，恢复文件保留于 {}", recovery.display())));
+            if !matches_fingerprint(&current, baseline) {
+                if !prepared.is_some_and(|candidate| matches_fingerprint(&current, candidate)) {
+                    return Err(Error::UnsafeSync(format!("目标已被用户修改，恢复文件保留于 {}", recovery.display())));
+                }
+                // 旧版本可能发布了校验不符的候选；确认后才能清理原文件的恢复副本。
+                if saved.is_some() {
+                    check_candidate(&current)?;
+                }
             }
             if let Some(saved) = saved {
                 let marker = recovery_marker(recovery);
@@ -820,6 +873,50 @@ mod publication_tests {
     }
 
     #[test]
+    fn checksum_changed_at_commit_restores_original_and_keeps_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = std::fs::canonicalize(dir.path()).unwrap();
+        let path = parent.join("target.bin");
+        std::fs::write(&path, b"original").unwrap();
+        let (old, checked) = baseline(&path);
+        let temp = stage(&parent, b"downloaded");
+        let token = CancellationToken::new();
+        let actual = fingerprint_sync(&temp, &token).unwrap();
+        let saved = recovery(&parent);
+        let result = publish_checked(temp, &path, &saved, &old, &checked.metadata, &actual, &token, || {
+            actual.check_sha256(Some(&old.sha256))
+        });
+        let Err(Error::RetainedDownload { path: copy, .. }) = result else { panic!("{result:?}") };
+        assert_eq!(std::fs::read(copy).unwrap(), b"downloaded");
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+        assert!(!saved.exists());
+    }
+
+    #[test]
+    fn recovery_keeps_original_backup_when_published_candidate_fails_checksum() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(dir.path()).unwrap().join("target.bin");
+        std::fs::write(&path, b"original").unwrap();
+        let (old, _) = baseline(&path);
+        let saved = recovery(path.parent().unwrap());
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::write(&path, b"downloaded").unwrap();
+        let (candidate, _) = baseline(&path);
+        let token = CancellationToken::new();
+        let result = recover_publication(&path, &saved, &old, Some(&candidate), &token, |file| {
+            file.check_sha256(Some(&old.sha256))
+        });
+        assert!(matches!(result, Err(Error::ChecksumMismatch { .. })));
+        assert_eq!(std::fs::read(&saved).unwrap(), b"original");
+        assert_eq!(std::fs::read(&path).unwrap(), b"downloaded");
+        recover_publication(&path, &saved, &old, Some(&candidate), &token, |file| {
+            file.check_sha256(Some(&candidate.sha256))
+        })
+        .unwrap();
+        assert!(!saved.exists());
+    }
+
+    #[test]
     fn durable_recovery_restores_missing_target_and_never_clobbers_late_file() {
         let dir = tempfile::tempdir().unwrap();
         let parent = std::fs::canonicalize(dir.path()).unwrap();
@@ -828,13 +925,13 @@ mod publication_tests {
         let (old, _) = baseline(&path);
         let saved = recovery(&parent);
         std::fs::rename(&path, &saved).unwrap();
-        recover_publication(&path, &saved, &old, None, &CancellationToken::new()).unwrap();
+        recover_publication(&path, &saved, &old, None, &CancellationToken::new(), |_| Ok(())).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
         assert!(!saved.exists());
         let saved = recovery(&parent);
         std::fs::rename(&path, &saved).unwrap();
         std::fs::write(&path, b"late user save").unwrap();
-        assert!(recover_publication(&path, &saved, &old, None, &CancellationToken::new()).is_err());
+        assert!(recover_publication(&path, &saved, &old, None, &CancellationToken::new(), |_| Ok(())).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"late user save");
         assert_eq!(std::fs::read(&saved).unwrap(), b"original");
     }
