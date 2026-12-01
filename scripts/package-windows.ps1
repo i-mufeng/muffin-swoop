@@ -4,6 +4,8 @@
 Build a native Windows Swoop zip and per-user NSIS installer without installation, signing, or upload.
 .DESCRIPTION
 Requires cargo-packager: cargo install cargo-packager --version 0.11.8 --locked
+.PARAMETER SkipExtension
+Omit the bundled browser extension when building without its CRX signing key.
 .EXAMPLE
 pwsh -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -Profile release
 .EXAMPLE
@@ -13,7 +15,8 @@ pwsh -File scripts/package-windows.ps1 -Profile debug -OutputDir "target/desktop
 param(
     [ValidateSet('release', 'debug')]
     [string]$Profile = 'release',
-    [string]$OutputDir = ''
+    [string]$OutputDir = '',
+    [switch]$SkipExtension
 )
 
 Set-StrictMode -Version Latest
@@ -52,7 +55,7 @@ try {
     if ($target -notmatch '^(x86_64|aarch64)-pc-windows-msvc$') {
         throw "Unsupported native target: $target. Use the x64 or ARM64 MSVC toolchain."
     }
-    $arch = $target.Split('-')[0]
+    $arch = if ($target.StartsWith('aarch64-')) { 'arm64' } else { 'x86_64' }
 
     # A static CRT avoids requiring an administrator-installed VC redistributable.
     # An explicit target keeps these flags off host build scripts/proc macros.
@@ -120,7 +123,9 @@ try {
     $extensionCrx = Join-Path $stagedPackage 'swoop-extension.crx'
     $extensionXpi = Join-Path $stagedPackage 'swoop-extension.xpi'
     $extensionInfo = Join-Path $stagedPackage 'swoop-extension-info.json'
-    if (Get-Command npm -ErrorAction SilentlyContinue) {
+    if ($SkipExtension) {
+        Write-Output 'Skipping bundled browser extensions.'
+    } elseif (Get-Command npm -ErrorAction SilentlyContinue) {
         $extVersion = (Get-Content -LiteralPath (Join-Path $repoRoot 'extension/package.json') -Raw | ConvertFrom-Json).version
         Push-Location -LiteralPath (Join-Path $repoRoot 'extension')
         try {
