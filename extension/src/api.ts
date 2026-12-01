@@ -14,6 +14,21 @@ export interface TaskBody {
   media?: "hls" | "dash";
 }
 
+export type BridgeStatus = "connected" | "unpaired" | "legacy" | "offline";
+export interface PairedBridge {
+  status: "connected";
+  port: number;
+  token: string;
+  mediaHandoff: boolean;
+}
+type Probe = PairedBridge | { status: Exclude<BridgeStatus, "connected"> };
+
+export const connectionIssue = {
+  unpaired: "请在扩展设置中粘贴 Swoop 配对令牌",
+  legacy: "请更新 Swoop 桌面端以启用配对",
+  offline: "Swoop 未运行，请先启动 Swoop",
+};
+
 export type HandoffResult = { ok: true; fileName: string; size: number | null } | { ok: false; error: string };
 
 const base = (port: number) => `http://127.0.0.1:${port}`;
@@ -22,42 +37,37 @@ async function fetchWithTimeout(url: string, init: RequestInit, ms: number): Pro
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), ms);
   try {
-    return await fetch(url, { ...init, signal: ctrl.signal });
+    return await fetch(url, { ...init, signal: ctrl.signal, redirect: "error", cache: "no-store", credentials: "omit" });
   } finally {
     clearTimeout(timer);
   }
 }
 
-/** Swoop 是否在线。本机连接被拒是瞬时的，所以每次接管前都可以现问 */
-export async function ping(port: number, ms = 1500): Promise<boolean> {
+/** 已配对才返回可提交的端口与凭据，服务端响应不提供令牌。 */
+export async function ping(port: number, token: string, ms = 1500): Promise<Probe> {
   try {
-    const resp = await fetchWithTimeout(`${base(port)}/ping`, {}, ms);
-    if (!resp.ok) return false;
-    const body = (await resp.json()) as { app?: string };
-    return body.app === "swoop";
+    const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+    const resp = await fetchWithTimeout(`${base(port)}/ping`, { headers }, ms);
+    if (!resp.ok) return { status: "offline" };
+    const body = await resp.json();
+    if (body?.app !== "swoop") return { status: "offline" };
+    if (body.protocol !== 2) return { status: "legacy" };
+    if (!token || body.paired !== true) return { status: "unpaired" };
+    return { status: "connected", port, token, mediaHandoff: body.media_handoff === true };
   } catch {
-    return false;
+    return { status: "offline" };
   }
 }
 
-/** 旧桌面会忽略未知 JSON 字段，先确认能力以免误下载清单文本。 */
-export async function supportsMedia(port: number): Promise<boolean> {
-  try {
-    const response = await fetchWithTimeout(`${base(port)}/ping`, {}, 1500);
-    if (!response.ok) return false;
-    const body = await response.json() as { app?: string; media_handoff?: boolean };
-    return body.app === "swoop" && body.media_handoff === true;
-  } catch { return false; }
-}
-
 /** Swoop 那边先探测（上限 10 秒）再回答，所以超时给足 15 秒 */
-export async function sendTask(port: number, body: TaskBody, ms = 15_000): Promise<HandoffResult> {
+export async function sendTask(bridge: PairedBridge, body: TaskBody, ms = 15_000): Promise<HandoffResult> {
   try {
     const resp = await fetchWithTimeout(
-      `${base(port)}/tasks`,
-      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+      `${base(bridge.port)}/tasks`,
+      { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${bridge.token}` }, body: JSON.stringify(body) },
       ms,
     );
+    if (resp.status === 401) return { ok: false, error: connectionIssue.unpaired };
     const json = (await resp.json().catch(() => ({}))) as { file_name?: string; size?: number | null; error?: string };
     if (resp.ok) {
       if (typeof json.file_name !== "string" || !json.file_name || !(json.size == null || (typeof json.size === "number" && Number.isFinite(json.size) && json.size >= 0))) {

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { badgeFor } from "./badge";
 import { formatCookies } from "./cookies";
 import { ago, bytes } from "./format";
-import { knownSize, matchesDomain, parseDomainList, shouldIntercept, shouldOpenWelcome, type DownloadLike } from "./rules";
+import { knownSize, matchesDomain, matchesBypass, parseDomainList, parseExtensionList, shouldIntercept, shouldOpenWelcome, type DownloadLike } from "./rules";
 import { DEFAULT_SETTINGS, normalizeSettings, type Settings } from "./settings";
 
 const item = (patch: Partial<DownloadLike> = {}): DownloadLike => ({
@@ -47,6 +47,42 @@ describe("shouldIntercept", () => {
     expect(shouldIntercept(item({ fileSize: 500_000 }), s).take).toBe(false);
     expect(shouldIntercept(item({ totalBytes: 2 * 1024 * 1024 }), s).take).toBe(true);
     expect(shouldIntercept(item(), s).take).toBe(true);
+  });
+
+  it("扩展名取浏览器文件名，缺失才取最终 URL 路径；不把查询参数当文件名", () => {
+    const s = settings({ includedExtensions: ["pdf", "tar.gz"] });
+    const link = item({ url: "https://dl.test/start.zip", finalUrl: "https://cdn.test/a%2EPDF?name=x.zip" });
+    expect(shouldIntercept(link, s).take).toBe(true);
+    expect(shouldIntercept({ ...link, filename: "C:\\Downloads\\docs.TAR.GZ" }, s).take).toBe(true);
+    expect(shouldIntercept({ ...link, filename: "/tmp/a.zip" }, s).take).toBe(false);
+    expect(shouldIntercept({ ...link, filename: "README" }, s).take).toBe(false);
+    expect(shouldIntercept(item({ url: "https://dl.test/get?name=a.pdf#b.pdf" }), s).take).toBe(false);
+    expect(shouldIntercept(item({ url: "https://dl.test/%ZZ.zip" }), settings({ excludedExtensions: ["zip"] })).take).toBe(false);
+  });
+
+  it("排除优先于包含；仅配置排除列表时放行其余文件类型给 Swoop", () => {
+    const s = settings({ includedExtensions: ["gz", "zip"], excludedExtensions: ["tar.gz"] });
+    expect(shouldIntercept(item({ filename: "a.TAR.GZ" }), s).take).toBe(false);
+    expect(shouldIntercept(item({ filename: "a.GZ" }), s).take).toBe(true);
+    expect(shouldIntercept(item({ filename: "azip" }), s).take).toBe(false);
+    expect(shouldIntercept(item({ filename: "README" }), settings({ excludedExtensions: ["zip"] })).take).toBe(true);
+  });
+
+  it("设置解析去重，容忍前导点、星号、中英文分隔符和复合扩展名", () => {
+    expect(parseExtensionList("*.ZIP，.zip pdf；.Tar.GZ\n*.7z,../bad,*")).toEqual(["zip", "pdf", "tar.gz", "7z"]);
+    expect(normalizeSettings({ includedExtensions: ["*.ZIP", 1, "bad/path", "zip"] }).includedExtensions).toEqual(["zip"]);
+  });
+
+  it("Alt 匹配保留查询、忽略片段，并区分来源页和其它扩展发起的下载", () => {
+    const click = { url: "https://files.test/get?id=1#download", source: "https://a.test/page#title", at: 1000 };
+    const dl = { url: "https://files.test/get?id=1", referrer: "https://a.test/page" };
+    expect(matchesBypass(click, dl)).toBe(true);
+    expect(matchesBypass(click, { ...dl, referrer: "https://a.test/" })).toBe(true);
+    expect(matchesBypass(click, { ...dl, referrer: "https://a.test/other" })).toBe(false);
+    expect(matchesBypass(click, { ...dl, referrer: "https://b.test/" })).toBe(false);
+    expect(matchesBypass(click, { ...dl, referrer: "" })).toBe(true);
+    expect(matchesBypass(click, { ...dl, url: "https://files.test/get?id=2" })).toBe(false);
+    expect(matchesBypass(click, { ...dl, byExtensionId: "other" })).toBe(false);
   });
 });
 
@@ -96,10 +132,10 @@ describe("helpers", () => {
   });
 
   it("badgeFor：失败优先，其次断开", () => {
-    expect(badgeFor({ connected: true, unseenFailure: false }, true).text).toBe("");
-    expect(badgeFor({ connected: false, unseenFailure: false }, true).text).toBe("•");
-    expect(badgeFor({ connected: true, unseenFailure: true }, true).text).toBe("!");
-    expect(badgeFor({ connected: false, unseenFailure: false }, false).text).toBe("");
+    expect(badgeFor({ connection: "connected", unseenFailure: false }, true).text).toBe("");
+    expect(badgeFor({ connection: "offline", unseenFailure: false }, true).text).toBe("•");
+    expect(badgeFor({ connection: "connected", unseenFailure: true }, true).text).toBe("!");
+    expect(badgeFor({ connection: "offline", unseenFailure: false }, false).text).toBe("");
   });
 
   it("format", () => {
