@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ping, sendTask } from "./api";
 
-const bridge = { status: "connected", port: 51230, token: "paired-token", mediaHandoff: true } as const;
+const bridge = { status: "connected", port: 51230, token: "paired-token", mediaHandoff: true, refreshPending: false } as const;
 
 afterEach(() => vi.unstubAllGlobals());
 describe("桥接响应", () => {

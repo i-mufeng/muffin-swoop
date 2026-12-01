@@ -740,7 +740,6 @@ impl SwoopApp {
         ctx.data_mut(|d| d.insert_temp(tab_id(), Tab::About));
     }
 
-    #[cfg(windows)]
     pub(crate) fn open_settings_integration(&mut self, ctx: &egui::Context) {
         self.show_settings = true;
         ctx.data_mut(|d| d.insert_temp(tab_id(), Tab::Integration));

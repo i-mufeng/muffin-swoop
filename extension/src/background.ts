@@ -4,23 +4,64 @@ import { browser, isFirefox } from "./browser";
 // 交接协议（docs/browser-extension.md §3）：先拿住浏览器下载（Chromium 不确定文件名，Firefox 暂停），
 // Swoop 确认接手（200）才取消；其它任何情况都放行浏览器下载，用户无感。
 
-import { connectionIssue, ping, sendTask, type BridgeStatus, type PairedBridge, type HandoffResult, type TaskBody } from "./api";
+import { connectionIssue, ping, refreshCandidates, sendRefresh, sendTask, type BridgeStatus, type PairedBridge, type HandoffResult, type TaskBody } from "./api";
 import { badgeFor } from "./badge";
 import { clearExpiredClicks, consumeBypass, recordClick } from "./bypass";
 import { cookieHeader } from "./cookies";
-import { knownSize, shouldIntercept, shouldOpenWelcome, manualDownloadBlock } from "./rules";
+import { BYPASS_LIFETIME, downloadResponseSize, knownSize, matchesBypass, matchRefreshCandidate, shouldIntercept, shouldOpenWelcome, manualDownloadBlock, sourcePage, type BypassClick } from "./rules";
 import { loadPageBatch, openPageLinks, savePageResult } from "./page-tasks";
 import { contextHeaders, safeReferrer, redirectTarget } from "./request-context";
 import { loadSettings, loadState, pairingToken, saveState, type LastResult } from "./settings";
 import { MediaCatalog } from "./media-catalog";
 import { translate } from "./i18n";
 
+// Chromium 在 15 秒后自行确定文件名，提前给取消或放行浏览器留出时间。
+const FILENAME_BUDGET_MS = 13_500;
+// 桌面确认窗口 10 秒，另留本机请求、提交和回传时间。
+const REFRESH_MIN_BUDGET_MS = 11_000;
 const HEARTBEAT_ALARM = "swoop-heartbeat";
 const MENU_ID = "swoop-download";
 const PAGE_MENU_ID = "swoop-page-links";
 const mediaCatalog = new MediaCatalog();
 
+// DownloadItem 的跨站 Referer 往往只剩源站。短暂保留真实点击的页面，页面脚本不能指定来源。
+interface SourceClick extends BypassClick {
+  tabId: number;
+  response?: { requestId: string; size?: number; ranges: boolean } | null;
+}
+let recentClicks: SourceClick[] = [];
+async function rememberSource(click: SourceClick): Promise<void> {
+  recentClicks = recentClicks.filter((entry) => entry.at >= Date.now() - BYPASS_LIFETIME).slice(-127);
+  recentClicks.push(click);
+  if (manualDownloadBlock(click.url, await loadSettings())) recentClicks = recentClicks.filter((entry) => entry !== click);
+}
+
+function downloadContext(item: chrome.downloads.DownloadItem, consume = true): { page?: string; size?: number; ranges: boolean; awaitingHeaders: boolean } {
+  const referrer = sourcePage(item.referrer);
+  recentClicks = recentClicks.filter((entry) => entry.at >= Date.now() - BYPASS_LIFETIME);
+  const matches = recentClicks.filter((entry) => matchesBypass(entry, item));
+  if (consume) recentClicks = recentClicks.filter((entry) => !matches.includes(entry));
+  const pages = new Set(matches.map((entry) => entry.source));
+  const page = referrer && referrer !== new URL(referrer).origin + "/" ? referrer : pages.size === 1 ? matches[0]!.source : undefined;
+  const sizes = new Set(matches.map((click) => click.response?.size));
+  const ranges = pages.size === 1 && matches.every((click) => click.response?.ranges);
+  return { page, size: knownSize(item) ?? (pages.size === 1 && sizes.size === 1 ? matches[0]?.response?.size : undefined), ranges,
+    awaitingHeaders: matches.some((click) => click.response === undefined) };
+}
+
 browser.webRequest.onHeadersReceived.addListener((response) => {
+  // Firefox 在 onCreated 时常报告 -1。只取同标签、同次点击和同一重定向链的响应长度。
+  if (!browser.downloads.onDeterminingFilename && response.method === "GET") {
+    const headers = response.responseHeaders ?? [];
+    const size = downloadResponseSize(response.statusCode, headers);
+    const ranges = response.statusCode === 206 || headers.some((h) => h.name.toLowerCase() === "accept-ranges" && h.value?.trim().toLowerCase() === "bytes");
+    for (const click of recentClicks) {
+      if (click.tabId !== response.tabId || click.at < Date.now() - BYPASS_LIFETIME || click.response === null) continue;
+      if (click.url !== response.url && click.response?.requestId !== response.requestId) continue;
+      if (click.response && click.response.requestId !== response.requestId) click.response = null;
+      else click.response = { requestId: response.requestId, size, ranges };
+    }
+  }
   void mediaCatalog.capture(response);
 }, { urls: ["http://*/*", "https://*/*"] }, ["responseHeaders"]);
 browser.tabs.onRemoved.addListener((tabId) => { void mediaCatalog.clearTab(tabId); });
@@ -87,12 +128,17 @@ browser.storage.onChanged.addListener((changes, area) => {
 // 仅扩展自己的页面可请求读取 / 提交，内容页面不能伪造来源页。
 browser.runtime.onMessage.addListener((msg: unknown, sender, sendResponse) => {
   const request = msg as { type?: string; tabId?: number; batchId?: string; url?: string; at?: number } | null;
-  if (request?.type === "bypass-link" || request?.type === "clear-bypass-link") {
+  if (request?.type === "bypass-link" || request?.type === "clear-bypass-link" || request?.type === "link-source") {
     if (sender.id !== browser.runtime.id || sender.tab?.id === undefined || sender.tab.incognito ||
         !sender.url || !/^https?:\/\//.test(sender.url) || typeof request.url !== "string" ||
         !/^https?:\/\//.test(request.url) || typeof request.at !== "number" || !Number.isFinite(request.at)) return false;
-    const click = { url: request.url, source: sender.url, tabId: sender.tab.id, at: Math.min(request.at, Date.now()) };
-    void recordClick(click, request.type === "bypass-link")
+    const source = sourcePage(sender.url);
+    if (!source) return false;
+    const click = { url: request.url, source, tabId: sender.tab.id, at: Math.min(request.at, Date.now()) };
+    const work = [];
+    if (request.type !== "bypass-link") work.push(rememberSource(click));
+    if (request.type !== "link-source") work.push(recordClick(click, request.type === "bypass-link"));
+    void Promise.all(work)
       .then(() => sendResponse(true), () => sendResponse(false));
     return true;
   }
@@ -124,12 +170,13 @@ browser.runtime.onMessage.addListener((msg: unknown, sender, sendResponse) => {
 
 // ---- 交接 ----
 
-async function buildTask(url: string, referrer: string | undefined, withCookies: boolean, tabId?: number, referrerPolicy?: string): Promise<TaskBody> {
+async function buildTask(url: string, referrer: string | undefined, withCookies: boolean,
+  context: { tabId?: number; referrerPolicy?: string; cookieStoreId?: string }): Promise<TaskBody> {
   // FTP 使用独立协议认证；不能把网页会话、Referer 或 UA 交给 FTP 服务。
   const parsed = new URL(url);
   if (/^ftps?:$/.test(parsed.protocol)) return { url: parsed.href, headers: [] };
-  const cookie = withCookies ? await cookieHeader(url, tabId) : undefined;
-  return { url, referrer: safeReferrer(url, referrer, referrerPolicy), headers: contextHeaders(navigator.userAgent, cookie) };
+  const cookie = withCookies ? await cookieHeader(url, context.tabId, context.cookieStoreId) : undefined;
+  return { url, referrer: safeReferrer(url, referrer, context.referrerPolicy), headers: contextHeaders(navigator.userAgent, cookie) };
 }
 
 async function record(url: string, result: HandoffResult, fellBack: boolean): Promise<void> {
@@ -161,17 +208,69 @@ async function readyToTake(item: chrome.downloads.DownloadItem): Promise<PairedB
   return bridge;
 }
 
+async function waitForPartialData(id: number): Promise<chrome.downloads.DownloadItem | undefined> {
+  // Firefox 将 pause 实现为取消传输。第一批字节写入后，浏览器才能从部分文件恢复。
+  let progressed;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const [item] = await browser.downloads.search({ id });
+    if (!item || item.state !== "in_progress") return undefined;
+    if (item.bytesReceived > 0) {
+      progressed = item;
+      // Firefox 可在首次进度事件之后才递送 onHeadersReceived。
+      if (item.canResume || !downloadContext(item, false).awaitingHeaders) return item;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return progressed;
+}
+
+async function submitAutomatic(bridge: PairedBridge, body: TaskBody, deadline?: number, firefox?: { id: number; ranges: boolean }): Promise<HandoffResult> {
+  if (!bridge.refreshPending) return sendTask(bridge, body);
+  const timeoutError = { ok: false, error: "Swoop 响应超时，请先检查任务列表再重试" } as const;
+  try {
+    if (deadline !== undefined && performance.now() >= deadline) return timeoutError;
+    const candidates = await refreshCandidates(bridge);
+    if (!candidates.length) return { ok: false, error: "刷新地址请求已失效" };
+    const match = matchRefreshCandidate(candidates, body.filename, body.size, body.source_page);
+    if (match === "ambiguous") return { ok: false, error: "有多个待刷新的任务符合本次下载，请在 Swoop 中只保留一个待刷新任务" };
+    if (match === "incomplete") return { ok: false, error: "缺少文件名、大小或来源页，无法确认要刷新的任务" };
+    const remaining = deadline === undefined ? 15_000 : deadline - performance.now();
+    if (remaining <= 0 || (match && remaining < REFRESH_MIN_BUDGET_MS)) return timeoutError;
+    if (firefox) {
+      if (match && !firefox.ranges) {
+        return { ok: false, error: "浏览器无法在确认期间暂停并恢复此下载" };
+      }
+      try { await browser.downloads.pause(firefox.id); }
+      catch { return { ok: false, error: "浏览器无法在确认期间暂停并恢复此下载" }; }
+    }
+    const result = match ? await sendRefresh(bridge, body, match, remaining) : await sendTask(bridge, body, remaining);
+    if (firefox && !result.ok) await browser.downloads.resume(firefox.id).catch(() => {});
+    return result;
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : "无法连接 Swoop" };
+  }
+}
+
 /** 提交给 Swoop；接手成功就取消并抹掉浏览器下载，返回 true。 */
-async function handOff(item: chrome.downloads.DownloadItem, bridge: PairedBridge): Promise<boolean> {
+async function handOff(item: chrome.downloads.DownloadItem, bridge: PairedBridge, deadline?: number, holdFirefox = false): Promise<boolean> {
+  if (holdFirefox && (!(item.bytesReceived > 0) || downloadContext(item, false).awaitingHeaders)) {
+    const progressed = await waitForPartialData(item.id);
+    if (!progressed) return false;
+    item = progressed;
+  }
   // 用原始 URL 而不是 finalUrl：重定向后的签名链接往往很快过期，续传时还得从头走一遍
-  const body = await buildTask(item.url, item.referrer, true);
+  const { cookieStoreId } = item as chrome.downloads.DownloadItem & { cookieStoreId?: string };
+  const body = await buildTask(item.url, item.referrer, true, { cookieStoreId });
   // 已登录站点常跳到另一个域名再发文件，那个域名的登录 Cookie 也要交给 Swoop
   const target = redirectTarget(item.url, item.finalUrl);
-  const targetCookie = target ? await cookieHeader(target) : undefined;
+  const targetCookie = target ? await cookieHeader(target, undefined, cookieStoreId) : undefined;
   if (target && targetCookie) body.redirect_cookies = [[new URL(target).origin, targetCookie]];
   body.mime = item.mime || undefined;
-  body.size = knownSize(item);
-  const result = await sendTask(bridge, body);
+  const context = downloadContext(item);
+  body.size = context.size;
+  body.source_page = context.page;
+  body.filename = item.filename?.split(/[\\/]/).pop() || undefined;
+  const result = await submitAutomatic(bridge, body, deadline, holdFirefox ? { id: item.id, ranges: context.ranges || item.canResume } : undefined);
 
   if (result.ok) {
     await browser.downloads.cancel(item.id).catch(() => {});
@@ -185,21 +284,33 @@ async function handOff(item: chrome.downloads.DownloadItem, bridge: PairedBridge
 // 在这里拿住回调交给 Swoop，接手成功就直接取消、不 suggest，Edge / Chrome 的下载面板不会弹出；
 // 失败再 suggest 放行，浏览器照常下载。此阶段下载不会完成，所以不需要 pause。
 async function onDeterminingFilename(item: chrome.downloads.DownloadItem): Promise<boolean> {
+  const deadline = performance.now() + FILENAME_BUDGET_MS;
   const bridge = await readyToTake(item);
-  return bridge !== undefined && handOff(item, bridge);
+  if (!bridge) return false;
+  if (!bridge.refreshPending) return handOff(item, bridge);
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), remaining); });
+  try { return await Promise.race([handOff(item, bridge, deadline), timeout]); }
+  finally { clearTimeout(timer); }
 }
 
 // Firefox 没有 onDeterminingFilename：下载已开始，先暂停，确认接手再取消，否则恢复。
 async function onDownloadCreated(item: chrome.downloads.DownloadItem): Promise<void> {
   const bridge = await readyToTake(item);
   if (bridge === undefined) return;
+  if (bridge.refreshPending) {
+    await handOff(item, bridge, undefined, true);
+    return;
+  }
   try {
     await browser.downloads.pause(item.id);
   } catch {
     // 小文件可能已经下完，交给浏览器即可
     return;
   }
-  if (!(await handOff(item, bridge))) await browser.downloads.resume(item.id).catch(() => {});
+  if (!(await handOff(item, bridge).catch(() => false))) await browser.downloads.resume(item.id).catch(() => {});
 }
 
 if (browser.downloads.onDeterminingFilename) {
@@ -228,7 +339,8 @@ async function submitManual(url: string, referrer: string | undefined, incognito
   }
   if (hint?.media && !bridge.mediaHandoff) return { ok: false, error: "当前 Swoop 尚不支持媒体接收，请更新后重试" };
   // 隐身下载沿用原有边界：主动提交 URL，但不向桌面应用传递隐身 Cookie。
-  const body = await buildTask(url, referrer, !incognito, tabId, referrerPolicy);
+  const body = await buildTask(url, referrer, !incognito, { tabId, referrerPolicy });
+  if (!incognito && /^https?:/i.test(url)) body.source_page = sourcePage(referrer);
   Object.assign(body, hint);
   // Cookie / 探测期间用户也可能关闭接管，发送前再检查一次。
   const current = await loadSettings();

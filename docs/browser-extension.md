@@ -39,8 +39,9 @@ Chromium：onDeterminingFilename(item, suggest)  —— 返回 true，异步拿�
 Firefox ：onCreated(item)
   ├─ 过滤：总开关 / 仅 http(s) / 域名、扩展名和大小规则 / Alt 点击
   ├─ GET /ping 确认在线且已配对；Firefox 此时才暂停浏览器下载
-  ├─ POST /tasks 携带配对令牌与 {url, headers, referrer, mime, size}
-  │     Swoop 侧：探测（上限 10s）→ 成功 200 / 失败 4xx
+  ├─ 有待刷新任务时，GET /refresh 检查匹配项
+  ├─ POST /refresh（命中）或 POST /tasks（常规交接），均需配对令牌
+  │     Swoop 侧：等待刷新确认或探测 → 成功 200 / 失败 4xx
   ├─ 200 → downloads.cancel + downloads.erase   （浏览器下载消失，Swoop 接管）
   └─ 4xx / 网络错误 → suggest()（Chromium）/ downloads.resume（Firefox）（浏览器继续，用户无感）
 ```
@@ -58,21 +59,33 @@ Chromium 要等文件名确定后才把下载交给下载面板和"另存为"对
 - `Referer` 删除凭据与片段，跨源仅保留来源站点，HTTPS 降级不发送；本页链接还尊重 `noreferrer`、链接属性及页面 meta 中更严格的来源策略（页面响应头策略不在当前提取范围）。UA / Cookie 含控制字符时不发送对应头值。
 - 两种接收模式对扩展透明：Swoop 都先探测，成功后"静默"模式直接 `engine.add`（按设置在屏幕右下角弹出下载卡片）。"询问"模式下探测 100ms 内没结束就先弹出新建对话框（显示"正在获取文件信息…"，暂不能开始），探测成功再补上文件名/大小；探测失败或与浏览器的下载对不上时撤下这条链接，交回浏览器下载。扩展只看 200。
 
+### 刷新失效的下载地址
+
+HTTP(S) 下载因服务器返回 403 或 410 失败时，可在任务详情点击「从浏览器刷新地址」。Swoop 打开原来源页，在已配对、已开启接管的浏览器中重新点击同一个下载。桌面收到匹配项后，会显示原地址和新地址供用户确认。来源页、文件名或大小缺失时，可在下载属性中手动更新地址。
+
+扩展用浏览器提供的文件名、总大小和来源页匹配原任务。文件名取末级名称并精确比较，大小须为已知正数且相同，来源页比较规范化后的完整 HTTP(S) URL，保留路径和查询参数，移除片段。符合多个任务时交由浏览器下载，并提示先在 Swoop 中取消多余的等待项。信息不全且仍可能对应某个等待任务时，浏览器继续下载。没有匹配项时按普通接管规则处理。
+
+确认后，Swoop 将新地址和请求头用于原任务并重新排队。存在旧分段时，只有强 ETag 与已知大小都相符且服务器支持 Range 才续传，否则从头下载。遇到拒绝、超时、连接中断或待刷新任务已变化，浏览器继续下载。桌面取消或确认到期后，再次尝试前需重新发起刷新。Chromium 从下载事件开始最多保留 13.5 秒供刷新流程使用，给浏览器处理交接结果留出时间。Firefox 在下载仍在进行且已接收部分数据时，依据浏览器的可恢复状态、206 响应或 `Accept-Ranges: bytes` 判断能否暂停等待确认。无法可靠恢复时，原下载留在浏览器。
+
 ## 4. 本地 HTTP 接口
 
 绑定 `127.0.0.1:51230`（可在设置里改），hyper 实现（reqwest 已依赖 hyper，编译成本近零）。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/ping` | 200 返回 `{ "app": "swoop", "version": "…", "protocol": 2, "paired": false, "media_handoff": true }`。带有效令牌时 `paired` 为 `true`，桌面记录本次心跳。 |
+| `GET` | `/ping` | 200 返回 `{ "app": "swoop", "version": "…", "protocol": 2, "paired": false, "media_handoff": true, "refresh_pending": false }`。有效令牌令 `paired` 为 `true`，桌面记录本次心跳。已配对且至少有一个任务等待刷新时 `refresh_pending` 为 `true`。 |
 | `POST` | `/tasks` | 所有下载（含 FTP 和媒体）均须携带有效令牌。200 返回 `{ "id": 12, "file_name": "...", "size": 1234 }`；失败时 `error` 给出原因。 |
+| `GET` | `/refresh` | 需要有效令牌。200 返回 `{ "candidates": [{ "id": 12, "filename": "file.zip", "size": 1234, "referrer": "https://example.com/page" }] }`。仅包含桌面已登记的待刷新任务，`referrer` 为完整来源页。 |
+| `POST` | `/refresh` | 需要有效令牌。提交与待刷新任务匹配的浏览器下载，请求等待桌面用户确认。更新原任务并重新排队后返回 200 `{ "id": 12 }`。 |
 
 令牌放在 HTTP 请求头 `Authorization: Bearer <令牌>`。公开探测只报告能力和配对状态，响应不含令牌。缺失、错误或已重置的令牌提交任务时返回 401 和 `{ "code": "pairing_required", "error": "…" }`，不解析任务，也不探测下载地址。旧扩展会在最近一次交接结果中看到升级和配对提示。新版扩展连接旧桌面时提示更新桌面端。
 
 ```json
 {
-  "url": "https://example.com/file.zip",
-  "referrer": "https://example.com/page",
+  "url": "https://files.example.com/file.zip",
+  "referrer": "https://example.com/",
+  "source_page": "https://example.com/page",
+  "filename": "file.zip",
   "headers": [["Cookie", "a=1; b=2"], ["User-Agent", "Mozilla/5.0 ..."]],
   "mime": "application/zip",
   "size": 1234,
@@ -80,24 +93,27 @@ Chromium 要等文件名确定后才把下载交给下载面板和"另存为"对
 }
 ```
 
+- `source_page`（可选）：完整的 HTTP(S) 来源页，去掉凭据与片段，仅作为任务元数据保存和匹配。实际 HTTP 请求的 `Referer` 仍由 `referrer` 与浏览器来源策略决定。
 - `redirect_cookies`（可选）：浏览器下载跳转到其他源时（`DownloadItem.finalUrl`），附带那个源的 Cookie。已登录站点常这样跳（download.oracle.com → edelivery.oracle.com）。Swoop 跨域跳转时照旧丢弃原 Cookie，只在请求对应源时带上它自己的 Cookie；任务里以内部头 `x-swoop-redirect-cookie: <origin> <cookie>` 持久化，从不原样发出。
 
 - FTP(S) 仅通过手动入口发送，例如 `{ "url": "ftp://files.example.com/archive.zip", "headers": [] }`，不带 `referrer`。桌面按 FTP 默认配置探测并接收匿名下载；`ftps://` 使用隐式 TLS 且验证证书。需要账号的站点应在桌面新建任务中填写独立 FTP 凭据，不能把用户名或密码放进 URL。扩展不接受 FTP 目录、查询参数、控制字符或 `;type=` 指令；被拒绝的凭据 URL 不写入链接列表，最近结果也会清除用户名和密码。
 - `mime` / `size` 可选，来自 `DownloadItem`。Swoop 用 GET 重探后核对：浏览器下的不是网页、Swoop 却拿到 `text/html`（POST 表单、未登录跳转页），或两边大小都已知但不相等，就返回 422，浏览器继续下。右键菜单不传这两个字段。
-- `suggested_name` 已从协议中去掉：扩展拿到下载时浏览器还没确定文件名，文件名以 Swoop 探测结果（Content-Disposition / URL）为准。
+- `filename`（可选）是浏览器的末级文件名，用于之后的刷新匹配。原任务保存时的默认名称仍由 Swoop 探测结果（Content-Disposition / URL）决定。
 - `media` 可选，且只能为 `"hls"` 或 `"dash"`：网页媒体候选中的清单必须携带此字段，交给桌面媒体窗口由用户继续操作，不能把清单文本作为普通下载完成。成功仍返回有效的 `file_name`、`size`（可空），表示桌面已接收，不代表下载完成。普通音视频不传此字段。媒体窗口如果拒绝凭据头、受保护内容或不支持的输入，扩展逐项显示实际错误；不擅自丢掉 Cookie 后重试。
 - 发出带 `media` 的任务前，扩展必须确认 `/ping` 的 `media_handoff` 严格为 `true`；未声明的旧桌面仅提示更新，不能依靠旧服务忽略未知 JSON 字段的行为。
+
+刷新提交沿用常规下载的 `url`、`referrer`、`headers`、`redirect_cookies` 字段，并要求 `id`、`filename`、`size`、`source_page`。扩展在 `/ping` 明确返回 `refresh_pending: true` 时才读取候选，提交命中项后等待桌面确认。令牌校验失败返回 401，等待确认超时返回 408，用户取消、任务失效、另有确认进行或匹配存在歧义时返回 409，匹配信息或地址无效、更新失败时返回 422。确认成功表示重新入队，浏览器此时才取消自有下载。
 
 **安全边界**
 
 - 只绑定回环地址。
 - `Host` 必须是 `127.0.0.1` / `localhost`（防 DNS rebinding）。
 - `Origin` 只允许缺省（本机脚本）和 `chrome-extension://` / `moz-extension://`；`http(s)://` 与 `null`（沙箱 iframe、file 页面）一律拒绝。网页无法伪造 Origin，Chrome 的 Private Network Access 也会拦网页访问 localhost。
-- `POST /tasks` 要求 `Content-Type: application/json`，网页的"简单请求"表单带不了这个类型。
+- `POST /tasks` 与 `POST /refresh` 要求 `Content-Type: application/json`，网页的"简单请求"表单带不了这个类型。
 - 扩展把令牌与本机端口一同存入 `storage.local`，不随浏览器账号同步。修改桥接端口后需在扩展设置中为新端口填入令牌。即使请求来自扩展或没有 `Origin`，也须通过令牌校验。令牌独立于桌面 CLI 凭据，不属于任务的 `headers`。
-- 请求体上限 64 KB，单连接超时 15s。
+- 请求体上限 64 KB，读取请求头和处理请求各最多 15 秒，刷新提交的确认时间最多 10 秒。
 
-**本机数据**：为支持重启后续传，桌面将任务的 Cookie 请求头保存在用户数据目录的 `swoop.db` 中。配对令牌也保存在该库的设置表。能读取数据库或扩展本地存储的程序可以取得令牌。
+**本机数据**：为支持续传与地址刷新，桌面将任务的 Cookie 请求头和来源页保存在用户数据目录的 `swoop.db` 中。配对令牌也保存在该库的设置表。能读取数据库或扩展本地存储的程序可以取得令牌。
 
 ## 5. 代码改动
 
@@ -129,7 +145,7 @@ extension/
 │   └── icons/
 └── src/
     ├── background.ts     # service worker：下载接管流程、右键菜单、ping 心跳
-    ├── api.ts            # /ping、/tasks 封装
+    ├── api.ts            # /ping、/tasks、/refresh 封装
     ├── rules.ts          # 纯函数：是否拦截（协议、排除域名、阈值）
     ├── cookies.ts        # 取 Cookie 拼 header
     ├── popup.ts          # 总开关、连接状态、最近一次结果

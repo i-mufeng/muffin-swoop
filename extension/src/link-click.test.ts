@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { expect, it, vi } from "vitest";
 
-it("内容脚本只报告真实的 Alt 链接点击和同一链接的后续普通点击，保留网页默认行为", async () => {
+it("内容脚本只报告真实点击，区分来源、Alt 放行和撤销放行，并保留网页默认行为", async () => {
   const sendMessage = vi.fn(async () => {});
   vi.stubGlobal("chrome", { runtime: { sendMessage } });
   await import("./link-click");
@@ -15,12 +15,13 @@ it("内容脚本只报告真实的 Alt 链接点击和同一链接的后续普�
   }
   window.dispatchEvent(new MessageEvent("message", { data: { type: "submit-page-link" } }));
   click(true, false);
-  click(false, true);
+  click(false, false);
   expect(sendMessage).not.toHaveBeenCalled();
   click(true, true);
   expect(sendMessage).toHaveBeenLastCalledWith({ type: "bypass-link", url: "https://example.test/file", at: expect.any(Number) });
   click(false, true);
   expect(sendMessage).toHaveBeenLastCalledWith({ type: "clear-bypass-link", url: "https://example.test/file", at: expect.any(Number) });
   click(false, true);
-  expect(sendMessage).toHaveBeenCalledTimes(2);
+  expect(sendMessage).toHaveBeenLastCalledWith({ type: "link-source", url: "https://example.test/file", at: expect.any(Number) });
+  expect(sendMessage).toHaveBeenCalledTimes(3);
 });

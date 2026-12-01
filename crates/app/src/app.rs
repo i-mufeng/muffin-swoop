@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +34,7 @@ pub struct SwoopApp {
     /// 详情面板最后展示的任务；收起动画期间 selected 已为 None，靠它继续画
     pub detail_last: Option<TaskId>,
     pub add_dialog: AddDialog,
+    pub refresh_prompts: VecDeque<crate::ui::detail::RefreshPrompt>,
     pub show_settings: bool,
     pub default_dir: PathBuf,
     pub limit_enabled: bool,
@@ -178,6 +180,7 @@ impl SwoopApp {
             // 演示模式默认选中第一条，方便截图看到详情面板
             selected: crate::demo::enabled().then_some(crate::demo::SELECTED),
             detail_last: None,
+            refresh_prompts: VecDeque::new(),
             add_dialog,
             show_settings: false,
             default_dir: settings.default_dir,
@@ -368,6 +371,7 @@ impl SwoopApp {
         if self.selected.is_some()
             && !self.add_dialog.open
             && !self.show_settings
+            && self.refresh_prompts.is_empty()
             && !ctx.egui_wants_keyboard_input()
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
@@ -493,9 +497,9 @@ impl SwoopApp {
                         self.toasts.push_info(swoop_i18n::tr!("已接收浏览器下载"), file_name);
                     }
                 }
-                BridgeEvent::AskPending { token, url, headers } => {
+                BridgeEvent::AskPending { token, url, headers, source_page, filename } => {
                     // 新建对话框是独立窗口，主窗口隐藏时也不必调出来
-                    self.add_dialog.begin_from_browser(token, url, headers);
+                    self.add_dialog.begin_from_browser(token, url, headers, source_page, filename);
                 }
                 BridgeEvent::Ask { token, file_name, size } => {
                     self.add_dialog.finish_from_browser(token, &file_name, size);
@@ -503,6 +507,23 @@ impl SwoopApp {
                 BridgeEvent::AskWithdrawn { token, reason } => {
                     if self.add_dialog.withdraw_from_browser(token) {
                         self.toasts.push_info(swoop_i18n::tr!("已交还浏览器下载"), reason);
+                    }
+                }
+                BridgeEvent::RefreshProposed { id, token, url, filename, size, deadline } => {
+                    if self.quitting || self.updates.installing() {
+                        self.bridge.respond_refresh(id, token, false);
+                    } else {
+                        self.refresh_prompts.push_back(crate::ui::detail::RefreshPrompt {
+                            id, token, url, filename, size, deadline,
+                        });
+                        self.completion.countdown.cancel();
+                        self.show_window(ctx);
+                    }
+                }
+                BridgeEvent::RefreshFinished { id, token, result } => {
+                    self.refresh_prompts.retain(|prompt| (prompt.id, prompt.token) != (id, token));
+                    if let Some(Err(error)) = result {
+                        self.toasts.push_error(swoop_i18n::tr!("刷新地址失败"), error);
                     }
                 }
                 BridgeEvent::Media { source } => {
@@ -629,6 +650,7 @@ impl SwoopApp {
             && !self.completion.busy()
             && !self.startup.busy()
             && self.file_conflict.is_none()
+            && self.refresh_prompts.is_empty()
             && !self.site_auth_editor.as_ref().is_some_and(|editor| editor.busy())
             && !self.network_editor.as_ref().is_some_and(|editor| editor.busy())
             && !self.task_transfer.busy()
@@ -946,6 +968,7 @@ impl eframe::App for SwoopApp {
         self.grabber_ui(&ctx);
         self.completion_ui(&ctx);
         self.file_conflict_ui(&ctx);
+        self.link_refresh_ui(&ctx);
         self.toasts_ui(&ctx);
         self.popups_ui(&ctx);
         #[cfg(windows)]

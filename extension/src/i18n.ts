@@ -154,7 +154,11 @@ export const ENGLISH: Readonly<Record<string, string>> = {
   "Swoop 返回了无效结果，请先检查任务列表再重试": "Swoop returned an invalid result. Check its task list before retrying.",
   "Swoop 返回 HTTP {status}": "Swoop returned HTTP {status}",
   "Swoop 响应超时，请先检查任务列表再重试": "Swoop timed out. Check its task list before retrying.",
+  "浏览器无法在确认期间暂停并恢复此下载": "The browser cannot safely pause and resume this download while awaiting confirmation.",
+  "刷新地址请求已失效": "The URL refresh request has expired.",
   "无法连接 Swoop": "Could not connect to Swoop.",
+  "有多个待刷新的任务符合本次下载，请在 Swoop 中只保留一个待刷新任务": "Multiple tasks match this download. Leave only one task awaiting a refreshed URL in Swoop.",
+  "缺少文件名、大小或来源页，无法确认要刷新的任务": "The filename, size, or source page is missing. Swoop could not identify the task to refresh.",
 };
 
 export function normalizeLanguage(value: unknown): Language {

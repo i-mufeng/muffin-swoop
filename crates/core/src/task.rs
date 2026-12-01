@@ -20,9 +20,35 @@ pub enum TaskStatus {
 }
 
 impl TaskStatus {
+    /// 兼容已有数据库中保存的 HTTP 错误，只匹配完整状态码。
+    pub fn is_expired_link(&self) -> bool {
+        matches!(self, Self::Failed(reason)
+            if *reason == crate::Error::Http(403).to_string() || *reason == crate::Error::Http(410).to_string())
+    }
+
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Queued | Self::Probing | Self::Downloading)
     }
+}
+
+/// 浏览器看到的来源页、远端文件名和字节数。来源页仅用于匹配，不随 HTTP 请求发送。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserDownload {
+    pub source_page: Option<String>,
+    pub file_name: Option<String>,
+    pub size: Option<u64>,
+}
+
+/// 用户开始刷新时的任务信息；每次重新运行或修改地址后，旧凭据失效。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkRefreshTarget {
+    pub(crate) id: TaskId,
+    pub(crate) generation: u64,
+    pub url: String,
+    pub file_name: String,
+    pub size: Option<u64>,
+    pub referrer: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]

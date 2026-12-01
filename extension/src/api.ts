@@ -1,9 +1,12 @@
-// Swoop 本地服务的两个接口：GET /ping 与 POST /tasks。协议见 docs/browser-extension.md。
+// Swoop 本地桥接协议见 docs/browser-extension.md。
+import type { RefreshCandidate } from "./rules";
 
 export interface TaskBody {
   /** 自动接管仅 HTTP(S)；手动入口也支持 FTP(S)，此时 headers 为空且不传 referrer。 */
   url: string;
   referrer?: string;
+  source_page?: string;
+  filename?: string;
   headers: [string, string][];
   /** 浏览器看到的 MIME 与大小，Swoop 用来核对重新探测的是不是同一个文件 */
   mime?: string;
@@ -20,6 +23,7 @@ export interface PairedBridge {
   port: number;
   token: string;
   mediaHandoff: boolean;
+  refreshPending: boolean;
 }
 type Probe = PairedBridge | { status: Exclude<BridgeStatus, "connected"> };
 
@@ -53,23 +57,48 @@ export async function ping(port: number, token: string, ms = 1500): Promise<Prob
     if (body?.app !== "swoop") return { status: "offline" };
     if (body.protocol !== 2) return { status: "legacy" };
     if (!token || body.paired !== true) return { status: "unpaired" };
-    return { status: "connected", port, token, mediaHandoff: body.media_handoff === true };
+    return { status: "connected", port, token, mediaHandoff: body.media_handoff === true, refreshPending: body.refresh_pending === true };
   } catch {
     return { status: "offline" };
   }
 }
 
+export async function refreshCandidates(bridge: PairedBridge): Promise<RefreshCandidate[]> {
+  const resp = await fetchWithTimeout(`${base(bridge.port)}/refresh`, { headers: { Authorization: `Bearer ${bridge.token}` } }, 1500);
+  if (resp.status === 401) throw new Error(connectionIssue.unpaired);
+  if (!resp.ok) throw new Error(`Swoop 返回 HTTP ${resp.status}`);
+  const { candidates } = await resp.json();
+  if (!Array.isArray(candidates) || !candidates.every((c) => c && Number.isSafeInteger(c.id) && c.id >= 0 &&
+      typeof c.filename === "string" && c.filename && Number.isSafeInteger(c.size) && c.size > 0 && typeof c.referrer === "string" && c.referrer)) {
+    throw new Error("Swoop 返回了无效结果，请先检查任务列表再重试");
+  }
+  return candidates;
+}
+
 /** Swoop 那边先探测（上限 10 秒）再回答，所以超时给足 15 秒 */
 export async function sendTask(bridge: PairedBridge, body: TaskBody, ms = 15_000): Promise<HandoffResult> {
+  return postDownload(bridge, body, ms);
+}
+
+/** 用户在桌面确认且原任务已更新，才允许浏览器取消这次下载。 */
+export function sendRefresh(bridge: PairedBridge, body: TaskBody, match: RefreshCandidate, ms: number): Promise<HandoffResult> {
+  return postDownload(bridge, body, ms, match);
+}
+
+async function postDownload(bridge: PairedBridge, body: TaskBody, ms: number, match?: RefreshCandidate): Promise<HandoffResult> {
   try {
     const resp = await fetchWithTimeout(
-      `${base(bridge.port)}/tasks`,
-      { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${bridge.token}` }, body: JSON.stringify(body) },
+      `${base(bridge.port)}/${match ? "refresh" : "tasks"}`,
+      { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${bridge.token}` },
+        body: JSON.stringify(match ? { ...body, id: match.id, filename: match.filename } : body) },
       ms,
     );
     if (resp.status === 401) return { ok: false, error: connectionIssue.unpaired };
-    const json = (await resp.json().catch(() => ({}))) as { file_name?: string; size?: number | null; error?: string };
+    const json = (await resp.json().catch(() => ({}))) as { id?: number; file_name?: string; size?: number | null; error?: string };
     if (resp.ok) {
+      if (match) return resp.status === 200 && json.id === match.id
+        ? { ok: true, fileName: match.filename, size: match.size }
+        : { ok: false, error: "Swoop 返回了无效结果，请先检查任务列表再重试" };
       if (typeof json.file_name !== "string" || !json.file_name || !(json.size == null || (typeof json.size === "number" && Number.isFinite(json.size) && json.size >= 0))) {
         return { ok: false, error: "Swoop 返回了无效结果，请先检查任务列表再重试" };
       }

@@ -55,6 +55,42 @@ export function knownSize(item: Pick<DownloadLike, "fileSize" | "totalBytes">): 
   return n > 0 ? n : undefined;
 }
 
+export function downloadResponseSize(status: number, headers: readonly { name: string; value?: string }[]): number | undefined {
+  const header = (name: string) => headers.find((h) => h.name.toLowerCase() === name)?.value?.trim();
+  const encoding = header("content-encoding");
+  if (encoding && encoding.toLowerCase() !== "identity") return undefined;
+  const length = status === 206 ? /^bytes \d+-\d+\/(\d+)$/i.exec(header("content-range") ?? "")?.[1]
+    : status === 200 ? header("content-length") : undefined;
+  if (!length || !/^\d+$/.test(length)) return undefined;
+  const size = Number(length);
+  return Number.isSafeInteger(size) && size > 0 ? size : undefined;
+}
+
+/** 任务来源仅供本机匹配，不用于生成 HTTP Referer。 */
+export function sourcePage(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const page = new URL(raw);
+    if (!/^https?:$/.test(page.protocol)) return undefined;
+    page.username = page.password = page.hash = "";
+    return page.href;
+  } catch { return undefined; }
+}
+
+export interface RefreshCandidate { id: number; filename: string; size: number; referrer: string }
+
+export function matchRefreshCandidate(candidates: readonly RefreshCandidate[], filename?: string, size?: number, page?: string):
+  RefreshCandidate | "ambiguous" | "incomplete" | undefined {
+  const basename = filename?.split(/[\\/]/).pop();
+  const source = sourcePage(page);
+  const known = size !== undefined && Number.isSafeInteger(size) && size > 0;
+  const matches = candidates.filter((candidate) =>
+    (!basename || candidate.filename === basename) && (!known || candidate.size === size) && (!source || sourcePage(candidate.referrer) === source));
+  if (!matches.length) return undefined;
+  if (!basename || !known || !source) return "incomplete";
+  return matches.length > 1 ? "ambiguous" : matches[0];
+}
+
 /** `example.com` 同时匹配自身和所有子域名 */
 export function matchesDomain(host: string, pattern: string): boolean {
   const h = host.toLowerCase();

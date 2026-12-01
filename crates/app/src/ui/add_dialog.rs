@@ -3,10 +3,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use egui::{Align, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Vec2, ViewportCommand};
-use swoop_core::{AddOptions, TaskId};
+use swoop_core::{AddOptions, BrowserDownload, TaskId};
 
 use super::{ghost_button, primary_button};
 use crate::app::SwoopApp;
+
+struct BrowserDraft {
+    file_name: Option<String>,
+    headers: Vec<(String, String)>,
+    source: BrowserDownload,
+}
 
 pub struct AddDialog {
     pub open: bool,
@@ -15,8 +21,7 @@ pub struct AddDialog {
     pub error: Option<String>,
     want_focus: bool,
     /// 浏览器交来的链接各自携带的请求头（Cookie 等），只对完全相同的 URL 生效，不会带给手输的其它链接
-    browser_headers: HashMap<String, Vec<(String, String)>>,
-    browser_names: HashMap<String, String>,
+    browser_downloads: HashMap<String, BrowserDraft>,
     /// 来自浏览器时在标题下显示的一行说明
     browser_note: Option<String>,
     /// 浏览器交来、Swoop 还在探测的链接：桥接令牌 →（原样链接，预览里的键）；探测完之前不能开始下载
@@ -71,8 +76,7 @@ impl AddDialog {
             dir: dir.display().to_string(),
             error: None,
             want_focus: false,
-            browser_headers: HashMap::new(),
-            browser_names: HashMap::new(),
+            browser_downloads: HashMap::new(),
             browser_note: None,
             browser_pending: HashMap::new(),
             shown_since: None,
@@ -88,12 +92,23 @@ impl AddDialog {
     }
 
     /// 询问模式：浏览器交来下载，Swoop 开始探测前就弹出对话框，预填链接并记住它的请求头
-    pub fn begin_from_browser(&mut self, token: u64, url: String, headers: Vec<(String, String)>) {
+    pub fn begin_from_browser(
+        &mut self,
+        token: u64,
+        url: String,
+        headers: Vec<(String, String)>,
+        source_page: Option<String>,
+        filename: Option<String>,
+    ) {
         self.queue = swoop_core::MAIN_QUEUE_ID;
         self.browser_note = Some(swoop_i18n::tr!("来自浏览器 · 正在获取文件信息…").into());
         let key =
             crate::batch::parse(&url, 1).ok().and_then(|urls| urls.into_iter().next()).unwrap_or_else(|| url.clone());
-        self.browser_headers.insert(key.clone(), headers);
+        self.browser_downloads.insert(key.clone(), BrowserDraft {
+            file_name: None,
+            headers,
+            source: BrowserDownload { source_page, file_name: filename, size: None },
+        });
         self.open_with(Some(url.clone()));
         self.browser_pending.insert(token, (url, key));
         self.shown_since.get_or_insert_with(Instant::now);
@@ -102,16 +117,19 @@ impl AddDialog {
     /// 探测成功：补上文件名和大小。对话框已被关掉（令牌不在了）就什么都不做
     pub fn finish_from_browser(&mut self, token: u64, file_name: &str, size: Option<u64>) {
         let Some((_, key)) = self.browser_pending.remove(&token) else { return };
+        if let Some(draft) = self.browser_downloads.get_mut(&key) {
+            draft.source.file_name.get_or_insert_with(|| file_name.to_owned());
+            draft.file_name = Some(file_name.to_owned());
+            draft.source.size = size;
+        }
         let size = size.map(|s| format!(" · {}", super::format::bytes(s))).unwrap_or_default();
         self.browser_note = Some(swoop_i18n::trf!("来自浏览器：{file_name}{size}"));
-        self.browser_names.insert(key, file_name.to_string());
     }
 
     /// 探测失败、浏览器自己下：撤下这条链接，草稿里没别的链接就关窗。返回是否撤下了
     pub fn withdraw_from_browser(&mut self, token: u64) -> bool {
         let Some((url, key)) = self.browser_pending.remove(&token) else { return false };
-        self.browser_headers.remove(&key);
-        self.browser_names.remove(&key);
+        self.browser_downloads.remove(&key);
         self.text = self.text.lines().filter(|line| line.trim() != url.trim()).collect::<Vec<_>>().join("\n");
         self.preview = None;
         if self.text.trim().is_empty() {
@@ -129,8 +147,7 @@ impl AddDialog {
         self.text.clear();
         self.preview = None;
         self.error = None;
-        self.browser_headers.clear();
-        self.browser_names.clear();
+        self.browser_downloads.clear();
         self.browser_note = None;
         self.browser_pending.clear();
         self.shown_since = None;
@@ -495,14 +512,18 @@ impl SwoopApp {
         let mut retry = Vec::new();
         let mut started = Vec::new();
         for url in urls {
-            let headers = self.add_dialog.browser_headers.get(&url).cloned().unwrap_or_default();
-            let file_name = self.add_dialog.browser_names.get(&url).cloned();
+            let browser = self.add_dialog.browser_downloads.get(&url);
+            let headers = browser.map(|draft| draft.headers.clone()).unwrap_or_default();
+            let file_name = browser.and_then(|draft| draft.file_name.clone());
             let target_dir = self.categories.target(&dir, &url, file_name.as_deref());
             let options = AddOptions { url: url.clone(), dir: target_dir, file_name, headers, sha256: None };
             let result = if crate::ftp_settings::is_ftp(&url) {
                 self.add_dialog.ftp.prepare(&url).and_then(|(ftp, credentials)| {
                     self.engine.enqueue_ftp(options, self.add_dialog.queue, ftp, credentials).map_err(|e| e.to_string())
                 })
+            } else if let Some(draft) = browser {
+                self.engine.enqueue_browser_download(options, self.add_dialog.queue, draft.source.clone(), None)
+                    .map_err(|e| e.to_string())
             } else {
                 self.engine.enqueue(options, self.add_dialog.queue).map_err(|e| e.to_string())
             };
@@ -654,6 +675,23 @@ mod tests {
         assert_eq!(mid.size(), (from.size() + super::super::download_card::SIZE) / 2.0);
         let end = shrink_rect(from, to, 1.2);
         assert_eq!(end, Rect::from_min_size(to, super::super::download_card::SIZE));
+    }
+
+    #[test]
+    fn browser_identity_follows_only_its_original_draft_url() {
+        let url = "https://cdn.example.test/book.zip";
+        let source = "https://example.test/books/42";
+        let mut draft = AddDialog::new(Path::new("."));
+        draft.begin_from_browser(1, url.into(), vec![], Some(source.into()), Some("annex.zip".into()));
+        draft.finish_from_browser(1, "book.zip", Some(120));
+        let identity = &draft.browser_downloads[url].source;
+        assert_eq!(identity.source_page.as_deref(), Some(source));
+        assert_eq!(identity.file_name.as_deref(), Some("annex.zip"));
+        assert_eq!(draft.browser_downloads[url].file_name.as_deref(), Some("book.zip"));
+        assert_eq!(identity.size, Some(120));
+        assert!(!draft.browser_downloads.contains_key("https://cdn.example.test/other.zip"));
+        draft.close();
+        assert!(draft.browser_downloads.is_empty());
     }
 
     #[test]

@@ -16,10 +16,10 @@ export function formatCookies(list: readonly CookieLike[]): string | undefined {
     .join("; ");
 }
 
-export async function cookieHeader(url: string, tabId?: number): Promise<string | undefined> {
+export async function cookieHeader(url: string, tabId?: number, downloadStoreId?: string): Promise<string | undefined> {
   try {
     const stores = tabId === undefined ? [] : await browser.cookies.getAllCookieStores();
-    const storeId = stores.find((store) => store.tabIds.includes(tabId!))?.id;
+    const storeId = downloadStoreId || stores.find((store) => store.tabIds.includes(tabId!))?.id;
     // 未找到原标签的容器时不混用默认会话。
     if (tabId !== undefined && !storeId) return undefined;
     return formatCookies(await browser.cookies.getAll({ url, ...(storeId ? { storeId } : {}) }));

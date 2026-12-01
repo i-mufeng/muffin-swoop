@@ -52,6 +52,7 @@ const chromeMock = {
   downloads: {
     onCreated: { addListener: vi.fn((handler) => { created = handler; }) } as { addListener: ReturnType<typeof vi.fn> },
     onDeterminingFilename: { addListener: vi.fn((handler) => { determining = handler; }) } as { addListener: ReturnType<typeof vi.fn> } | undefined,
+    search: vi.fn(async (): Promise<chrome.downloads.DownloadItem[]> => []),
     pause: vi.fn(async () => {}), resume: vi.fn(async () => {}), cancel: vi.fn(async () => {}), erase: vi.fn(async () => []),
   },
 };
@@ -166,7 +167,7 @@ describe("后台入口与桥接", () => {
     const posts = () => vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST");
     expect(posts()).toHaveLength(1);
     expect(JSON.parse(posts()[0]![1]!.body as string)).toEqual({
-      url: taskUrl, referrer: "https://example.com/", headers: [["User-Agent", "Browser/1"], ["Cookie", "session=test"]],
+      url: taskUrl, referrer: "https://example.com/", source_page: pageUrl.split("#")[0], headers: [["User-Agent", "Browser/1"], ["Cookie", "session=test"]],
     });
     await request(payload);
     const { loadPageBatch } = await import("./page-tasks");
@@ -291,6 +292,119 @@ describe("后台入口与桥接", () => {
 });
 
 describe("浏览器下载接管", () => {
+  const candidate = { id: 12, filename: "Report.zip", size: 42, referrer: pageUrl.split("#")[0] };
+  function refreshBridge(candidates: unknown, post: Response) {
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer test-token");
+      if (String(url).endsWith("/ping")) return Response.json({ app: "swoop", protocol: 2, paired: true, refresh_pending: true });
+      if (String(url).endsWith("/refresh") && init?.method !== "POST") return Response.json({ candidates });
+      return post;
+    });
+  }
+  it("真实普通点击补全跨站来源并仅刷新原任务，保留安全 Referer 和新会话头", async () => {
+    refreshBridge([candidate], Response.json({ id: 12 }));
+    await new Promise<void>((resolve) => {
+      message({ type: "link-source", url: taskUrl, at: Date.now() }, { id: "swoop", url: pageUrl, tab }, () => resolve());
+    });
+    const suggest = vi.fn();
+    determining({ ...download, filename: "/tmp/Report.zip", referrer: "https://example.com/", finalUrl: "https://redirect.test/signed" }, suggest);
+    await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7));
+    expect(suggest).not.toHaveBeenCalled();
+    expect(posts()).toHaveLength(1);
+    const [endpoint, req] = posts()[0]!;
+    expect(String(endpoint)).toMatch(/\/refresh$/);
+    expect(JSON.parse(req!.body as string)).toEqual({
+      url: taskUrl, mime: "application/zip", size: 42, source_page: candidate.referrer, referrer: "https://example.com/",
+      id: 12, filename: "Report.zip", headers: [["User-Agent", "Browser/1"], ["Cookie", "session=test"]],
+      redirect_cookies: [["https://redirect.test", "session=test"]],
+    });
+  });
+  it.each([409, 408, 401, 200])("刷新失败或响应任务 ID 错误时放行浏览器，绝不重试建单 (%i)", async (status) => {
+    refreshBridge([candidate], Response.json({ id: 99, error: "rejected" }, { status }));
+    const suggest = vi.fn();
+    determining({ ...download, filename: candidate.filename }, suggest);
+    await vi.waitFor(() => expect(suggest).toHaveBeenCalledOnce());
+    expect(posts().map(([url]) => new URL(String(url)).pathname)).toEqual(["/refresh"]);
+    expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
+  });
+  it("候选不唯一或返回格式损坏时不向任一任务提交", async () => {
+    for (const list of [[candidate, { ...candidate, id: 48 }], [], { invalid: true }]) {
+      refreshBridge(list, Response.json({ id: 12 }));
+      const suggest = vi.fn();
+      determining({ ...download, filename: candidate.filename }, suggest);
+      await vi.waitFor(() => expect(suggest).toHaveBeenCalledOnce());
+    }
+    expect(posts()).toHaveLength(0);
+  });
+  it("其它来源页的普通下载仍照常提交", async () => {
+    refreshBridge([candidate], Response.json({ id: 21, file_name: candidate.filename, size: 42 }));
+    determining({ ...download, filename: candidate.filename, referrer: "https://example.com/other" }, vi.fn());
+    await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7));
+    expect(posts().map(([url]) => new URL(String(url)).pathname)).toEqual(["/tasks"]);
+  });
+  it("寻找候选耗尽文件名回调的时限时，放行浏览器且不提交", async () => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      vi.mocked(fetch).mockImplementation(async (url) => {
+        if (String(url).endsWith("/ping")) return Response.json({ app: "swoop", protocol: 2, paired: true, refresh_pending: true });
+        now.mockReturnValue(14_000);
+        return Response.json({ candidates: [candidate] });
+      });
+      const suggest = vi.fn();
+      determining({ ...download, filename: candidate.filename }, suggest);
+      await vi.waitFor(() => expect(suggest).toHaveBeenCalledOnce());
+      expect(posts()).toHaveLength(0);
+    } finally { now.mockRestore(); }
+  });
+  it("Firefox 只从真实点击的同一请求链补足文件大小，拒绝后恢复同一浏览器下载", async () => {
+    chromeMock.downloads.onDeterminingFilename = undefined;
+    vi.resetModules();
+    await import("./background");
+    refreshBridge([candidate], Response.json({ error: "取消" }, { status: 409 }));
+    await new Promise<void>((resolve) => {
+      message({ type: "link-source", url: taskUrl, at: Date.now() }, { id: "swoop", url: pageUrl, tab }, () => resolve());
+    });
+    const headers = { method: "GET", requestId: "redirect", tabId: 1 };
+    const finalUrl = "https://redirect.test/opaque";
+    capture({ ...headers, url: taskUrl, statusCode: 302, responseHeaders: [] });
+    capture({ ...headers, url: finalUrl, statusCode: 200, responseHeaders: [{ name: "Content-Length", value: "42" }, { name: "Accept-Ranges", value: "bytes" }] });
+    capture({ ...headers, tabId: 9, url: taskUrl, statusCode: 200, responseHeaders: [{ name: "Content-Length", value: "123" }] });
+    const item = { ...download, cookieStoreId: "firefox-container-2", filename: candidate.filename, finalUrl, totalBytes: -1, fileSize: -1 } as chrome.downloads.DownloadItem;
+    chromeMock.downloads.search.mockResolvedValueOnce([{ ...item, state: "in_progress", bytesReceived: 1 }]);
+    created(item);
+    await vi.waitFor(() => expect(chromeMock.downloads.resume).toHaveBeenCalledWith(7));
+    expect(posts().map(([url]) => new URL(String(url)).pathname)).toEqual(["/refresh"]);
+    expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ storeId: "firefox-container-2", url: taskUrl });
+    expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ storeId: "firefox-container-2", url: finalUrl });
+  });
+  it("Firefox 对可能匹配但无法安全续传的下载保持原请求", async () => {
+    chromeMock.downloads.onDeterminingFilename = undefined;
+    vi.resetModules();
+    await import("./background");
+    refreshBridge([candidate], Response.json({ id: candidate.id }));
+    created({ ...download, filename: candidate.filename, bytesReceived: 1 });
+    await vi.waitFor(() => expect(session.lastResult).toMatchObject({ ok: false, fellBack: true }));
+    expect(chromeMock.downloads.pause).not.toHaveBeenCalled();
+    expect(posts()).toHaveLength(0);
+  });
+  it("Firefox 首段已到、响应事件后到时仍能确认匹配", async () => {
+    chromeMock.downloads.onDeterminingFilename = undefined;
+    vi.resetModules();
+    await import("./background");
+    refreshBridge([candidate], Response.json({ id: candidate.id }));
+    await new Promise<void>((resolve) => {
+      message({ type: "link-source", url: taskUrl, at: Date.now() }, { id: "swoop", url: pageUrl, tab }, () => resolve());
+    });
+    const item: chrome.downloads.DownloadItem = { ...download, filename: candidate.filename, state: "in_progress", bytesReceived: 1 };
+    chromeMock.downloads.search.mockResolvedValueOnce([item]).mockImplementationOnce(async () => {
+      capture({ method: "GET", requestId: "delayed", tabId: 1, url: taskUrl, statusCode: 206,
+        responseHeaders: [{ name: "Content-Range", value: "bytes 0-10/42" }] });
+      return [item];
+    });
+    created(item);
+    await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7));
+    expect(posts().map(([url]) => new URL(String(url)).pathname)).toEqual(["/refresh"]);
+  });
   const altClick = (url: string) => new Promise<void>((resolve) => {
     if (!message({ type: "bypass-link", url, at: Date.now() }, { id: "swoop", url: pageUrl, tab }, () => resolve())) resolve();
   });
