@@ -81,7 +81,18 @@ pub enum SubtitleFormat {
     MovText,
     SubRip,
     Ass,
+    /// TTML/IMSC documents or `stpp` samples, converted to WebVTT by this library.
+    Ttml,
+    /// `wvtt` samples in fragmented MP4, converted to WebVTT by this library.
+    Mp4WebVtt,
     Unsupported,
+}
+impl SubtitleFormat {
+    /// The track is collected and rewritten as one WebVTT document before
+    /// FFmpeg runs, instead of being demuxed by FFmpeg from the manifest.
+    pub fn is_converted(self) -> bool {
+        matches!(self, Self::Ttml | Self::Mp4WebVtt)
+    }
 }
 
 #[derive(Clone)]
@@ -112,6 +123,11 @@ pub(crate) struct Plan {
     pub subtitle: Option<SubtitleFormat>,
     pub subtitle_language: Option<String>,
     pub subtitle_input: Option<usize>,
+    /// A selected track FFmpeg cannot demux from the manifest. The download
+    /// converts it and appends the result as `text_input`.
+    pub converted: Option<SubtitleTrack>,
+    /// Index of the converted WebVTT document among `inputs`.
+    pub text_input: Option<usize>,
 }
 
 fn dash_map(kind: &str, id: &str) -> Result<String, MediaError> {
@@ -189,6 +205,8 @@ pub(crate) fn plan(source: &MediaSource, info: &MediaInfo, selection: &MediaSele
             subtitle: None,
             subtitle_language: None,
             subtitle_input: None,
+            converted: None,
+            text_input: None,
         });
     }
     let video = selected_video(info, &selection.video)?;
@@ -242,6 +260,7 @@ pub(crate) fn plan(source: &MediaSource, info: &MediaInfo, selection: &MediaSele
     let mut subtitle = None;
     let mut subtitle_language = None;
     let mut subtitle_input = None;
+    let mut converted = None;
     if let SubtitleSelection::Track(id) = &selection.subtitle {
         let matches =
             info.subtitle_tracks_for(&selection.video)?.into_iter().filter(|track| &track.id == id).collect::<Vec<_>>();
@@ -252,7 +271,19 @@ pub(crate) fn plan(source: &MediaSource, info: &MediaInfo, selection: &MediaSele
         if track.format == SubtitleFormat::Unsupported {
             return Err(MediaError::UnsupportedSubtitle);
         }
+        // The same identifier must not name two tracks, whoever reads them.
+        if info.subtitle_tracks.iter().filter(|other| other.id == track.id).count() != 1 {
+            return Err(MediaError::InvalidSelection);
+        }
         match &track.locator {
+            _ if track.format.is_converted() => {
+                // Converted text is collected up front against the first
+                // segment's time origin, which a live window does not keep.
+                if info.is_live {
+                    return Err(MediaError::LiveSubtitlesUnsupported);
+                }
+                converted = Some(track.clone());
+            }
             SubtitleLocator::Dash(id) => {
                 if info.subtitle_tracks.iter().filter(|other| other.id == track.id).count() != 1 {
                     return Err(MediaError::InvalidSelection);
@@ -285,7 +316,7 @@ pub(crate) fn plan(source: &MediaSource, info: &MediaInfo, selection: &MediaSele
         subtitle = Some(track.format);
         subtitle_language = track.language.clone();
     }
-    Ok(Plan { inputs, maps, subtitle, subtitle_language, subtitle_input })
+    Ok(Plan { inputs, maps, subtitle, subtitle_language, subtitle_input, converted, text_input: None })
 }
 
 #[cfg(test)]
@@ -429,5 +460,42 @@ mod tests {
         info.subtitle_tracks.clear();
         assert!(matches!(plan(&source, &info, &selection), Err(MediaError::InvalidSelection)));
         assert!(metadata_map(2, "s", "comment", "unsafe:name").is_err());
+    }
+
+    #[test]
+    fn converted_subtitles_are_planned_without_an_ffmpeg_manifest_input_and_never_for_live() {
+        let mut info = info();
+        info.kind = MediaKind::Dash;
+        for (id, format) in [("ttml", SubtitleFormat::Ttml), ("boxed", SubtitleFormat::Mp4WebVtt)] {
+            info.subtitle_tracks.push(SubtitleTrack {
+                id: id.into(),
+                name: id.into(),
+                language: Some("zho".into()),
+                codecs: None,
+                format,
+                group: None,
+                locator: SubtitleLocator::Dash(id.into()),
+            });
+        }
+        let source = MediaSource::new("https://example.org/stream.mpd");
+        for (id, format) in [("ttml", SubtitleFormat::Ttml), ("boxed", SubtitleFormat::Mp4WebVtt)] {
+            let selection = MediaSelection {
+                audio: AudioSelection::None,
+                subtitle: SubtitleSelection::Track(id.into()),
+                ..Default::default()
+            };
+            let planned = plan(&source, &info, &selection).unwrap();
+            assert_eq!(planned.inputs.len(), 1, "the converted document is appended by the download");
+            assert!(planned.maps.iter().all(|map| !map.contains(":s:")), "{:?}", planned.maps);
+            assert_eq!((planned.subtitle, planned.subtitle_input, planned.text_input), (Some(format), None, None));
+            assert_eq!(planned.converted.as_ref().map(|track| track.id.as_str()), Some(id));
+            assert_eq!(planned.subtitle_language.as_deref(), Some("zho"));
+            info.is_live = true;
+            assert!(matches!(plan(&source, &info, &selection), Err(MediaError::LiveSubtitlesUnsupported)));
+            info.is_live = false;
+        }
+        info.subtitle_tracks.push(info.subtitle_tracks[0].clone());
+        let selection = MediaSelection { subtitle: SubtitleSelection::Track("ttml".into()), ..Default::default() };
+        assert!(matches!(plan(&source, &info, &selection), Err(MediaError::InvalidSelection)));
     }
 }

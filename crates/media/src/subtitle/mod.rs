@@ -1,5 +1,5 @@
-//! Explicit, bounded text conversion. Temporary files contain subtitle text,
-//! never source addresses or credentials; remote XML cannot reference files.
+//! Explicit, bounded text conversion. The converted document contains subtitle
+//! text, never source addresses or credentials; remote XML cannot reference files.
 mod bmff;
 mod dash;
 mod hls;
@@ -9,7 +9,7 @@ mod xml;
 use crate::{MediaError, MediaSessionAuth, network::NetworkTransport, network_url, selection::SubtitleLocator, SubtitleTrack};
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -107,33 +107,53 @@ impl Fetcher<'_> {
         Ok((bytes, url))
     }
 }
-pub(crate) struct Prepared { pub path: tempfile::TempPath, pub language: Option<String> }
-pub(crate) use hls::Anchor;
-pub(crate) async fn hls_anchor(transport: &NetworkTransport, headers: &HeaderMap, auth: &MediaSessionAuth, config: &SubtitleConfig, video: &str, cancel: &CancellationToken) -> Result<Anchor, MediaError> {
-    let mut fetcher = Fetcher { transport, headers, auth, cancel, config, total: 0, resources: 0 };
-    hls::anchor(&mut fetcher, video).await
+/// TTML text is plain; WebVTT cue payloads are markup.
+pub(super) fn escape_plain(cues: &mut [Cue]) {
+    for cue in cues { cue.text = cue.text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"); }
 }
+/// One WebVTT document on the output timeline: zero is the first sample of the
+/// selected video input, which is where FFmpeg starts the remuxed file.
+pub(crate) struct Converted { pub text: String, pub language: Option<String> }
+/// Collects a point-in-time track. `source` is the DASH manifest; `video` is
+/// the selected HLS video playlist, whose first segment fixes the time origin.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn collect(
     transport: &NetworkTransport, headers: &HeaderMap, auth: &MediaSessionAuth, config: &SubtitleConfig,
-    track: &SubtitleTrack, source: &str, anchor: Option<&Anchor>, duration: Option<Duration>, live: bool, parent: &Path, cancel: &CancellationToken,
-) -> Result<Prepared, MediaError> {
+    track: &SubtitleTrack, source: &str, video: &str, duration: Option<Duration>, cancel: &CancellationToken,
+) -> Result<Converted, MediaError> {
     if !config.convert_text { return Err(MediaError::UnsupportedSubtitle); }
-    let mut fetcher = Fetcher { transport, headers, auth, cancel, config, total: anchor.map_or(0, |anchor| anchor.total_bytes), resources: anchor.map_or(0, |anchor| anchor.resources) };
+    let mut fetcher = Fetcher { transport, headers, auth, cancel, config, total: 0, resources: 0 };
     let (cues, language) = match &track.locator {
-        SubtitleLocator::Dash(id) => dash::collect(&mut fetcher, source, id, duration, live).await?,
-        SubtitleLocator::Hls { uri, .. } => hls::collect(&mut fetcher, uri, anchor.ok_or(MediaError::InvalidSubtitle)?.seconds, duration, live).await?,
+        SubtitleLocator::Dash(id) => dash::collect(&mut fetcher, source, id, duration).await?,
+        SubtitleLocator::Hls { uri, .. } => {
+            let anchor = hls::anchor(&mut fetcher, video).await?;
+            hls::collect(&mut fetcher, uri, anchor).await?
+        }
     };
-    let cues: BTreeSet<_> = cues.into_iter().filter(|cue| cue.end_ms > cue.start_ms).collect();
+    let sorted: BTreeSet<_> = cues.into_iter().filter(|cue| cue.end_ms > cue.start_ms).collect();
+    // A cue that spans a segment boundary arrives as adjacent pieces.
+    let mut cues: Vec<Cue> = Vec::new();
+    for cue in sorted {
+        match cues.iter_mut().rev().take(16).find(|previous| previous.end_ms == cue.start_ms && previous.text == cue.text) {
+            Some(previous) => previous.end_ms = cue.end_ms,
+            None => cues.push(cue),
+        }
+    }
     if cues.is_empty() { return Err(MediaError::InvalidSubtitle); }
     if cues.len() > config.max_cues { return Err(MediaError::SubtitleLimit); }
     let mut text = String::from("WEBVTT\n\n");
     let timestamp = |ms: u64| format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
     for cue in cues {
-        text.push_str(&format!("{} --> {}\n{}\n\n", timestamp(cue.start_ms), timestamp(cue.end_ms), cue.text));
+        // A blank line or an arrow inside the payload would end or restart the cue.
+        let payload = cue.text.replace('\r', "").replace("-->", "--&gt;");
+        let payload = payload.lines().filter(|line| !line.trim().is_empty()).collect::<Vec<_>>().join("\n");
+        if payload.is_empty() { continue; }
+        text.push_str(&format!("{} --> {}\n{payload}\n\n", timestamp(cue.start_ms), timestamp(cue.end_ms)));
         if text.len() > config.max_total_bytes { return Err(MediaError::SubtitleLimit); }
     }
-    let path = tempfile::Builder::new().prefix(".swoop-media-").suffix(".vtt").tempfile_in(parent)?.into_temp_path();
-    tokio::fs::write(&path, text).await?;
-    Ok(Prepared { path, language: track.language.clone().or(language) })
+    Ok(Converted { text, language: track.language.clone().or(language) })
 }
+#[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
+mod tests;

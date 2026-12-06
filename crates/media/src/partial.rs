@@ -6,9 +6,10 @@ use reqwest::{
     header::{self, HeaderMap},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -19,7 +20,7 @@ pub(crate) struct Lease {
     _file: File,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Partial {
     version: u8,
     pub etag: String,
@@ -35,8 +36,20 @@ pub(crate) struct Partial {
     created: u64,
     #[serde(skip)]
     pub bytes: Vec<u8>,
+    /// Running hash of `bytes[..hashed]`, so each checkpoint hashes and
+    /// writes only what arrived since the previous one.
+    #[serde(skip)]
+    hasher: Sha256,
+    #[serde(skip)]
+    hashed: usize,
+    #[serde(skip)]
+    persisted: usize,
 }
 impl Partial {
+    /// Bytes already committed to disk under this resource's lease.
+    pub fn persisted(&self) -> usize {
+        self.persisted
+    }
     pub fn new(url: &Url, status: StatusCode, headers: &HeaderMap, limit: usize) -> Option<Self> {
         let etag = headers.get(header::ETAG)?.to_str().ok()?.to_owned();
         if !valid_etag(&etag) || !storable(headers) {
@@ -68,6 +81,9 @@ impl Partial {
             digest: digest(&[]),
             created: now(),
             bytes: Vec::new(),
+            hasher: Sha256::new(),
+            hashed: 0,
+            persisted: 0,
         })
     }
     pub fn length(&self) -> usize {
@@ -215,27 +231,55 @@ impl Cache {
             return None;
         }
         File::open(data).ok()?.take(entry.size as u64).read_to_end(&mut entry.bytes).ok()?;
-        if digest(&entry.bytes) != entry.digest {
+        entry.hasher.update(&entry.bytes);
+        if format!("{:x}", entry.hasher.clone().finalize()) != entry.digest {
             return None;
         }
+        entry.hashed = entry.bytes.len();
+        entry.persisted = entry.bytes.len();
         Some(entry)
     }
+    /// Commits the bytes received since the previous checkpoint. Only the new
+    /// tail is hashed and appended; on error the last committed prefix (size
+    /// and digest in the metadata) stays authoritative.
     pub async fn checkpoint(
         self: &Arc<Self>,
         key: String,
-        mut entry: Partial,
+        entry: &mut Partial,
         lease: Arc<Lease>,
     ) -> Result<(), MediaError> {
-        entry.size = entry.bytes.len();
-        entry.digest = digest(&entry.bytes);
+        let size = entry.bytes.len();
+        entry.hasher.update(&entry.bytes[entry.hashed..]);
+        entry.hashed = size;
+        if size == 0 || size >= entry.length() || entry.length() > self.resource_limit {
+            return Ok(());
+        }
+        let offset = entry.persisted;
+        let tail = entry.bytes[offset..].to_vec();
+        // The on-disk record carries no body; `bytes` is skipped by serde.
+        let record = Partial {
+            version: entry.version,
+            etag: entry.etag.clone(),
+            final_url_digest: entry.final_url_digest.clone(),
+            start: entry.start,
+            end: entry.end,
+            total: entry.total,
+            status: entry.status,
+            content_type: entry.content_type.clone(),
+            content_range: entry.content_range.clone(),
+            size,
+            digest: format!("{:x}", entry.hasher.clone().finalize()),
+            created: entry.created,
+            bytes: Vec::new(),
+            hasher: Sha256::new(),
+            hashed: 0,
+            persisted: 0,
+        };
         let cache = self.clone();
         tokio::task::spawn_blocking(move || {
             let _lease = lease;
             let _writer = cache.writer.lock().unwrap();
             let _budget = cache.budget_lock()?;
-            if entry.size == 0 || entry.size >= entry.length() || entry.length() > cache.resource_limit {
-                return Ok(());
-            }
             let data = cache.directory.join(format!("{key}.part"));
             let meta = cache.directory.join(format!("{key}.partial.json"));
             for path in [&data, &meta] {
@@ -243,23 +287,31 @@ impl Cache {
                     return Err(MediaError::UnsafeDestination);
                 }
             }
-            if !cache.make_room(&key, "part", entry.size as u64)? {
+            if !cache.make_room(&key, "part", size as u64)? {
                 return Err(MediaError::GatewayFailed);
             }
             // Data first, then metadata. A crash can leave additional suffix bytes;
             // the last committed prefix size and digest remain authoritative.
             let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&data)?;
-            file.write_all(&entry.bytes)?;
-            file.set_len(entry.size as u64)?;
+            if file.metadata()?.len() < offset as u64 {
+                // The committed prefix this tail extends is gone.
+                return Err(MediaError::GatewayFailed);
+            }
+            file.seek(SeekFrom::Start(offset as u64))?;
+            file.write_all(&tail)?;
+            file.set_len(size as u64)?;
             file.sync_data()?;
             let mut temp = tempfile::NamedTempFile::new_in(&cache.directory)?;
-            temp.write_all(&serde_json::to_vec(&entry).map_err(|_| MediaError::InvalidConfig)?)?;
+            temp.write_all(&serde_json::to_vec(&record).map_err(|_| MediaError::InvalidConfig)?)?;
             temp.as_file().sync_all()?;
             temp.persist(meta).map_err(|error| MediaError::Io(error.error))?;
             Ok(())
         })
         .await
-        .map_err(|_| MediaError::GatewayFailed)?
+        .map_err(|_| MediaError::GatewayFailed)??;
+        entry.size = size;
+        entry.persisted = size;
+        Ok(())
     }
     pub(super) fn make_room(&self, key: &str, extension: &str, incoming: u64) -> Result<bool, MediaError> {
         let replacing = self.directory.join(format!("{key}.{extension}"));
@@ -311,7 +363,11 @@ impl Cache {
                 continue;
             }
             let (data, meta) = if partial { ("part", "partial.json") } else { ("bin", "json") };
-            std::fs::remove_file(self.directory.join(format!("{candidate}.{data}")))?;
+            // A scanner or indexer can hold an entry open (notably on Windows).
+            // Leave it for a later pass and try the next candidate.
+            if std::fs::remove_file(self.directory.join(format!("{candidate}.{data}"))).is_err() {
+                continue;
+            }
             let _ = std::fs::remove_file(self.directory.join(format!("{candidate}.{meta}")));
             size = size.saturating_sub(length);
         }
@@ -357,14 +413,47 @@ mod tests {
         let cancel = CancellationToken::new();
         let (a, b) = ("a".repeat(64), "b".repeat(64));
         let first = cache.lease(&a, &cancel).await.unwrap();
-        cache.checkpoint(a.clone(), prefix(), first.clone()).await.unwrap();
+        cache.checkpoint(a.clone(), &mut prefix(), first.clone()).await.unwrap();
         let second = cache.lease(&b, &cancel).await.unwrap();
-        assert!(cache.checkpoint(b.clone(), prefix(), second.clone()).await.is_err());
+        assert!(cache.checkpoint(b.clone(), &mut prefix(), second.clone()).await.is_err());
         assert!(cache.read_partial(a.clone(), first.clone()).await.is_some());
         assert!(cache.read(a.clone()).await.is_none(), "a prefix must never be a completed hit");
         drop(first);
-        cache.checkpoint(b.clone(), prefix(), second).await.unwrap();
+        cache.checkpoint(b.clone(), &mut prefix(), second).await.unwrap();
         assert!(!cache.directory.join(format!("{a}.part")).exists());
+    }
+    #[tokio::test]
+    async fn checkpoints_append_only_the_new_tail_and_stay_verifiable() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path().into(), 16, 1));
+        let key = "c".repeat(64);
+        let lease = cache.lease(&key, &CancellationToken::new()).await.unwrap();
+        let data = cache.directory.join(format!("{key}.part"));
+        let mut entry = prefix();
+        cache.checkpoint(key.clone(), &mut entry, lease.clone()).await.unwrap();
+        assert_eq!(entry.persisted(), 2048);
+        // Overwrite the committed region behind the cache's back. A checkpoint
+        // that rewrote the whole prefix would silently repair it; an appending
+        // one leaves it alone and the digest check rejects the entry later.
+        let mut file = OpenOptions::new().write(true).open(&data).unwrap();
+        file.write_all(&[0; 16]).unwrap();
+        drop(file);
+        entry.bytes.extend_from_slice(&[9; 1024]);
+        cache.checkpoint(key.clone(), &mut entry, lease.clone()).await.unwrap();
+        let stored = std::fs::read(&data).unwrap();
+        assert_eq!(stored.len(), 3072);
+        assert_eq!(&stored[..16], &[0; 16]);
+        assert_eq!(&stored[2048..], &[9; 1024]);
+        assert!(cache.read_partial(key.clone(), lease.clone()).await.is_none());
+        // An untouched file resumes with the complete, verified prefix and
+        // keeps appending from where the restored entry ends.
+        std::fs::write(&data, &entry.bytes).unwrap();
+        let mut restored = cache.read_partial(key.clone(), lease.clone()).await.unwrap();
+        assert_eq!(restored.bytes, entry.bytes);
+        assert_eq!(restored.persisted(), 3072);
+        restored.bytes.extend_from_slice(&[5; 512]);
+        cache.checkpoint(key.clone(), &mut restored, lease.clone()).await.unwrap();
+        assert_eq!(cache.read_partial(key, lease).await.unwrap().bytes, restored.bytes);
     }
     #[tokio::test]
     async fn locks_coordinate_cache_instances_and_cancel_waiters() {
@@ -388,7 +477,7 @@ mod tests {
         let cache = Arc::new(Cache::new(dir.path().into(), 16, 1));
         let key = "a".repeat(64);
         let lease = cache.lease(&key, &CancellationToken::new()).await.unwrap();
-        cache.checkpoint(key.clone(), prefix(), lease.clone()).await.unwrap();
+        cache.checkpoint(key.clone(), &mut prefix(), lease.clone()).await.unwrap();
         let mut next = prefix();
         next.bytes.extend_from_slice(&[8; 512]);
         // An ordinary directory at the metadata destination reproduces a write
@@ -397,7 +486,7 @@ mod tests {
         let backup = std::fs::read(&meta).unwrap();
         std::fs::remove_file(&meta).unwrap();
         std::fs::create_dir(&meta).unwrap();
-        assert!(cache.checkpoint(key.clone(), next, lease.clone()).await.is_err());
+        assert!(cache.checkpoint(key.clone(), &mut next, lease.clone()).await.is_err());
         std::fs::remove_dir(&meta).unwrap();
         std::fs::write(&meta, backup).unwrap();
         assert_eq!(cache.read_partial(key.clone(), lease).await.unwrap().bytes, prefix().bytes);

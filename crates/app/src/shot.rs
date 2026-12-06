@@ -33,6 +33,7 @@ pub const VIEWS: &[&str] = &[
     "site-auth",
     "updates",
     "media",
+    "media:settings",
     "grabber",
     "add",
     "add-ftp",
@@ -126,6 +127,10 @@ fn open_view(app: &mut SwoopApp, ctx: &egui::Context, view: &str) -> bool {
             app.open_settings_about(ctx);
         }
         "media" => app.media_window.open = true,
+        "media:settings" => {
+            app.media_window.open = true;
+            app.media_window.open_settings(ctx, &app.media_tasks.preferences);
+        }
         "grabber" => app.grabber.open = true,
         "add" => app.add_dialog.open_with(None),
         // 带 FTP 登录与连接设置的新建下载

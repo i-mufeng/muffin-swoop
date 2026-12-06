@@ -1,12 +1,10 @@
-use super::{Cue, Fetcher, bmff};
+use super::{Cue, Fetcher, bmff, ttml};
 use crate::{MediaError, manifest, network_url};
-use std::{collections::HashMap, time::Duration};
 use url::Url;
 
-pub(crate) struct Anchor { pub url: String, pub manifest: String, pub seconds: f64, pub total_bytes: usize, pub resources: usize }
 #[derive(Clone)]
 struct Segment { url: Url, range: Option<(u64, u64)> }
-struct Playlist { segments: Vec<(u64, Segment)>, init: Option<Segment>, ended: bool }
+struct Playlist { segments: Vec<Segment>, init: Option<Segment>, ended: bool }
 fn resolve(base: &Url, value: &str) -> Result<Url, MediaError> { network_url(base.join(value).map_err(|_| MediaError::InvalidUrl)?.as_str()) }
 fn byte_range(raw: &str, previous: u64) -> Result<(u64, u64), MediaError> {
     let (count, offset) = raw.split_once('@').unwrap_or((raw, ""));
@@ -17,14 +15,12 @@ fn byte_range(raw: &str, previous: u64) -> Result<(u64, u64), MediaError> {
 }
 fn playlist(text: &str, base: &Url) -> Result<Playlist, MediaError> {
     manifest::parse_hls(text, base)?;
-    let mut sequence: u64 = 0;
     let mut segments = vec![];
     let mut init = None;
     let mut range = None;
     let mut previous_end = 0;
     let mut previous_url: Option<Url> = None;
     for line in text.lines().map(str::trim) {
-        if let Some(raw) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") { sequence = raw.parse().map_err(|_| MediaError::InvalidSubtitle)?; }
         if line.starts_with("#EXT-X-KEY:") || line.starts_with("#EXT-X-DISCONTINUITY") || line.starts_with("#EXT-X-STREAM-INF:") { return Err(MediaError::UnsupportedSubtitle); }
         if let Some(raw) = line.strip_prefix("#EXT-X-BYTERANGE:") { range = Some((byte_range(raw, previous_end)?, !raw.contains('@'))); }
         if let Some(raw) = line.strip_prefix("#EXT-X-MAP:") {
@@ -39,8 +35,7 @@ fn playlist(text: &str, base: &Url) -> Result<Playlist, MediaError> {
             let range = range.take().map(|(range, _)| range);
             previous_end = range.map_or(0, |(_, end)| end + 1);
             previous_url = Some(url.clone());
-            segments.push((sequence, Segment { url, range }));
-            sequence = sequence.checked_add(1).ok_or(MediaError::SubtitleLimit)?;
+            segments.push(Segment { url, range });
         }
     }
     Ok(Playlist { segments, init, ended: text.lines().any(|line| line.trim() == "#EXT-X-ENDLIST") })
@@ -61,17 +56,19 @@ fn ts_timestamp(bytes: &[u8]) -> Result<f64, MediaError> {
     }
     audio.ok_or(MediaError::UnsupportedSubtitle)
 }
-pub(super) async fn anchor(fetcher: &mut Fetcher<'_>, video: &str) -> Result<Anchor, MediaError> {
+/// First presentation time of the selected video playlist: FFmpeg rebases that
+/// input to zero, so cue times are made relative to it.
+pub(super) async fn anchor(fetcher: &mut Fetcher<'_>, video: &str) -> Result<f64, MediaError> {
     let (bytes, base) = fetcher.get(network_url(video)?, None).await?;
-    let manifest = std::str::from_utf8(&bytes).map_err(|_| MediaError::InvalidSubtitle)?.to_owned();
-    let list = playlist(&manifest, &base)?;
-    let (_, first) = list.segments.first().ok_or(MediaError::InvalidSubtitle)?;
+    let list = playlist(std::str::from_utf8(&bytes).map_err(|_| MediaError::InvalidSubtitle)?, &base)?;
+    // Without an end the first listed segment is not where recording starts.
+    if !list.ended { return Err(MediaError::LiveSubtitlesUnsupported); }
+    let first = list.segments.first().ok_or(MediaError::InvalidSubtitle)?;
     let (bytes, _) = fetcher.get(first.url.clone(), first.range).await?;
-    let seconds = if let Some(init) = list.init {
+    if let Some(init) = list.init {
         let (init, _) = fetcher.get(init.url, init.range).await?;
-        bmff::media_timestamp(&init, &bytes)?
-    } else { ts_timestamp(&bytes)? };
-    Ok(Anchor { url: video.into(), manifest, seconds, total_bytes: fetcher.total, resources: fetcher.resources })
+        bmff::media_timestamp(&init, &bytes)
+    } else { ts_timestamp(&bytes) }
 }
 fn timestamp(raw: &str) -> Result<f64, MediaError> {
     let fields = raw.split(':').collect::<Vec<_>>();
@@ -112,47 +109,34 @@ fn webvtt(bytes: &[u8], anchor: f64) -> Result<Vec<Cue>, MediaError> {
     }
     Ok(cues)
 }
-pub(super) async fn collect(fetcher: &mut Fetcher<'_>, uri: &str, anchor: f64, duration: Option<Duration>, live: bool) -> Result<(Vec<Cue>, Option<String>), MediaError> {
-    let deadline = tokio::time::Instant::now() + duration.unwrap_or_default() + Duration::from_secs(3);
-    let mut seen: HashMap<u64, String> = HashMap::new();
-    let mut track = None;
-    let mut init_url = None;
+pub(super) async fn collect(fetcher: &mut Fetcher<'_>, uri: &str, anchor: f64) -> Result<(Vec<Cue>, Option<String>), MediaError> {
+    let (bytes, base) = fetcher.get(network_url(uri)?, None).await?;
+    let list = playlist(std::str::from_utf8(&bytes).map_err(|_| MediaError::InvalidSubtitle)?, &base)?;
+    if !list.ended { return Err(MediaError::LiveSubtitlesUnsupported); }
+    if list.segments.len() > fetcher.config.max_segments { return Err(MediaError::SubtitleLimit); }
+    let track = if let Some(init) = list.init {
+        let (bytes, _) = fetcher.get(init.url, init.range).await?;
+        Some(bmff::init(&bytes)?)
+    } else { None };
+    let mut language = track.as_ref().and_then(|track| track.language.clone());
     let mut cues = vec![];
-    let mut language = None;
-    loop {
-        let (bytes, base) = fetcher.get(network_url(uri)?, None).await?;
-        let list = playlist(std::str::from_utf8(&bytes).map_err(|_| MediaError::InvalidSubtitle)?, &base)?;
-        if let Some(first) = list.segments.first()
-            && seen.keys().max().is_some_and(|last| first.0 > last.saturating_add(1))
-        { return Err(MediaError::InvalidSubtitle); }
-        if let Some(init) = list.init {
-            if init_url.as_ref().is_some_and(|url| url != &init.url) { return Err(MediaError::UnsupportedSubtitle); }
-            if track.is_none() {
-                let (bytes, _) = fetcher.get(init.url.clone(), init.range).await?;
-                let parsed = bmff::init(&bytes)?;
-                if parsed.codec != *b"wvtt" { return Err(MediaError::UnsupportedSubtitle); }
-                language = parsed.language.clone();
-                track = Some(parsed);
-                init_url = Some(init.url);
+    for resource in list.segments {
+        let (bytes, _) = fetcher.get(resource.url, resource.range).await?;
+        let new_cues = if let Some(track) = &track {
+            let mut output = vec![];
+            for sample in bmff::samples(&bytes, track, fetcher.config.max_cues)? {
+                if track.codec == *b"wvtt" { output.extend(bmff::webvtt(&sample)?); }
+                else {
+                    let (parsed, lang) = ttml::parse_sample(&sample, fetcher.config)?;
+                    language = language.or(lang);
+                    output.extend(parsed);
+                }
             }
-        }
-        for (number, resource) in list.segments {
-            let identity = format!("{}:{:?}", resource.url, resource.range);
-            if let Some(previous) = seen.get(&number) { if previous != &identity { return Err(MediaError::InvalidSubtitle); } continue; }
-            if seen.len() >= fetcher.config.max_segments { return Err(MediaError::SubtitleLimit); }
-            let (bytes, _) = fetcher.get(resource.url, resource.range).await?;
-            let new_cues = if let Some(track) = &track {
-                let mut output = vec![];
-                for sample in bmff::samples(&bytes, track, fetcher.config.max_cues)? { output.extend(bmff::webvtt(&sample)?); }
-                for cue in &mut output { cue.shift(-anchor)?; }
-                output
-            } else { webvtt(&bytes, anchor)? };
-            cues.extend(new_cues);
-            if cues.len() > fetcher.config.max_cues { return Err(MediaError::SubtitleLimit); }
-            seen.insert(number, identity);
-        }
-        if list.ended || !live || tokio::time::Instant::now() >= deadline { break; }
-        tokio::select! { biased; _ = fetcher.cancel.cancelled() => return Err(MediaError::Cancelled), _ = tokio::time::sleep(fetcher.transport.live_manifest_refresh) => {} }
+            for cue in &mut output { cue.shift(-anchor)?; }
+            output
+        } else { webvtt(&bytes, anchor)? };
+        cues.extend(new_cues);
+        if cues.len() > fetcher.config.max_cues { return Err(MediaError::SubtitleLimit); }
     }
     Ok((cues, language))
 }

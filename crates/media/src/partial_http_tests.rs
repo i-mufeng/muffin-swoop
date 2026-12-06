@@ -120,7 +120,7 @@ impl Origin {
         let transport = NetworkTransport::new(&network, config.network_timeout).unwrap();
         let mut inputs = vec![format!("{}/vod.m3u8", self.url)];
         let gateway =
-            Gateway::start(transport, config, HeaderMap::new(), auth, &mut inputs, None, CancellationToken::new())
+            Gateway::start(transport, config, HeaderMap::new(), auth, &mut inputs, Default::default(), None, CancellationToken::new())
                 .await
                 .unwrap();
         let text = client().get(&inputs[0]).send().await.unwrap().text().await.unwrap();
@@ -135,13 +135,65 @@ async fn fetch(url: &str, range: Option<&str>) -> reqwest::Response {
     let request = if let Some(range) = range { request.header("range", range) } else { request };
     request.send().await.unwrap()
 }
+/// Bodies are forwarded while they are cached, so the response head precedes
+/// the upstream failure and a truncated segment surfaces as a failed body read.
+async fn truncated(url: &str, range: Option<&str>, status: StatusCode) {
+    let response = fetch(url, range).await;
+    assert_eq!(response.status(), status);
+    assert!(response.bytes().await.is_err());
+}
+
+#[tokio::test]
+async fn cached_segments_reach_the_consumer_before_the_upstream_body_completes() {
+    // The origin sends 2048 bytes and then stalls with the body unfinished.
+    let origin = Origin::start(Mode::Stall).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut gateway, url) = origin.gateway(dir.path(), true).await;
+    let wait = std::time::Duration::from_secs(5);
+    let mut response = tokio::time::timeout(wait, fetch(&url, None))
+        .await
+        .expect("the response head must not wait for the complete segment");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.content_length(), Some(origin.bytes.len() as u64));
+    let mut received = Vec::new();
+    while received.len() < 2048 {
+        received.extend_from_slice(&tokio::time::timeout(wait, response.chunk()).await.unwrap().unwrap().unwrap());
+    }
+    assert_eq!(received, &origin.bytes[..2048]);
+    drop(response);
+    gateway.shutdown().await;
+    assert!(!gateway.failed(), "a consumer that stops reading is not an upstream failure");
+}
+
+#[tokio::test]
+async fn unwritable_cache_entries_degrade_to_an_uncached_response() {
+    let origin = Origin::start(Mode::Normal).await;
+    // The fixture truncates its first media response; spend it outside the gateway.
+    let _ = client().get(format!("{}/media.ts", origin.url)).send().await.unwrap().bytes().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut gateway, url) = origin.gateway(dir.path(), true).await;
+    let key = crate::cache::Cache::key_scoped(
+        &Url::parse(&format!("{}/media.ts", origin.url)).unwrap(),
+        &HeaderMap::new(),
+        &gateway.shared.transport.cache_scope(&Default::default()),
+    );
+    // A directory where the checkpoint metadata belongs makes every checkpoint fail.
+    let blocked = dir.path().join("swoop-media-cache-v1").join(format!("{key}.partial.json"));
+    std::fs::create_dir_all(&blocked).unwrap();
+    let response = fetch(&url, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.bytes().await.unwrap(), origin.bytes);
+    assert!(!gateway.failed(), "the cache is optional; the network response is still complete");
+    gateway.shutdown().await;
+    assert!(blocked.is_dir());
+}
 
 #[tokio::test]
 async fn partial_restart_resumes_with_if_range_and_keeps_completed_cache() {
     let origin = Origin::start(Mode::Normal).await;
     let dir = tempfile::tempdir().unwrap();
     let (mut first, url) = origin.gateway(dir.path(), true).await;
-    assert_eq!(fetch(&url, None).await.status(), StatusCode::BAD_GATEWAY);
+    truncated(&url, None, StatusCode::OK).await;
     assert!(first.failed());
     first.shutdown().await;
     let (mut second, url) = origin.gateway(dir.path(), true).await;
@@ -171,7 +223,7 @@ async fn resumed_byterange_uses_absolute_offset_and_original_response_span() {
     let origin = Origin::start(Mode::Normal).await;
     let dir = tempfile::tempdir().unwrap();
     let (mut first, url) = origin.gateway(dir.path(), true).await;
-    assert_eq!(fetch(&url, Some("bytes=1000-8999")).await.status(), StatusCode::BAD_GATEWAY);
+    truncated(&url, Some("bytes=1000-8999"), StatusCode::PARTIAL_CONTENT).await;
     first.shutdown().await;
     let (mut second, url) = origin.gateway(dir.path(), true).await;
     let response = fetch(&url, Some("bytes=1000-8999")).await;
@@ -190,7 +242,7 @@ async fn ignored_range_416_or_changed_validator_length_range_and_redirect_restar
         let origin = Origin::start(mode).await;
         let dir = tempfile::tempdir().unwrap();
         let (mut first, url) = origin.gateway(dir.path(), true).await;
-        assert_eq!(fetch(&url, None).await.status(), StatusCode::BAD_GATEWAY);
+        truncated(&url, None, StatusCode::OK).await;
         first.shutdown().await;
         let (mut second, url) = origin.gateway(dir.path(), true).await;
         let response = fetch(&url, None).await;
@@ -251,13 +303,7 @@ async fn disabled_weak_no_store_and_corrupt_prefixes_never_resume() {
         let origin = Origin::start(mode).await;
         let dir = tempfile::tempdir().unwrap();
         let (mut first, url) = origin.gateway(dir.path(), enabled).await;
-        let response = fetch(&url, None).await;
-        // Non-cacheable streams fail in the response body rather than before headers.
-        if response.status() == StatusCode::OK {
-            assert!(response.bytes().await.is_err());
-        } else {
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        }
+        truncated(&url, None, StatusCode::OK).await;
         first.shutdown().await;
         if corrupt {
             for file in std::fs::read_dir(dir.path().join("swoop-media-cache-v1")).unwrap().filter_map(Result::ok) {
@@ -386,7 +432,7 @@ async fn concurrent_gateways_serialize_resume_and_completed_validation() {
     let origin = Origin::start(Mode::Normal).await;
     let dir = tempfile::tempdir().unwrap();
     let (mut first, url) = origin.gateway(dir.path(), true).await;
-    assert_eq!(fetch(&url, None).await.status(), StatusCode::BAD_GATEWAY);
+    truncated(&url, None, StatusCode::OK).await;
     first.shutdown().await;
     let (mut second, a) = origin.gateway(dir.path(), true).await;
     let (mut third, b) = origin.gateway(dir.path(), true).await;
@@ -413,7 +459,7 @@ async fn authenticated_clones_resume_but_new_sessions_do_not_reuse_other_credent
     };
     let session = auth("token-A");
     let (mut first, url) = origin.gateway_auth(dir.path(), true, session.clone()).await;
-    assert_eq!(fetch(&url, None).await.status(), StatusCode::BAD_GATEWAY);
+    truncated(&url, None, StatusCode::OK).await;
     first.shutdown().await;
     let (mut second, url) = origin.gateway_auth(dir.path(), true, session).await;
     assert_eq!(fetch(&url, None).await.bytes().await.unwrap(), origin.bytes);
@@ -442,7 +488,7 @@ async fn pinned_live_manifest_is_consumed_by_one_get_then_refreshes_normally() {
     let config = Arc::new(MediaConfig::default());
     let transport = NetworkTransport::new(&Default::default(),config.network_timeout).unwrap();
     let upstream = format!("{}/vod.m3u8",origin.url); let mut inputs = vec![upstream.clone()];
-    let mut gateway = Gateway::start(transport,config,HeaderMap::new(),Default::default(),&mut inputs,None,CancellationToken::new()).await.unwrap();
+    let mut gateway = Gateway::start(transport,config,HeaderMap::new(),Default::default(),&mut inputs,Default::default(),None,CancellationToken::new()).await.unwrap();
     gateway.pin_hls_manifest(&upstream,"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:1,\nmedia.ts\n").unwrap();
     assert_eq!(client().head(&inputs[0]).send().await.unwrap().status(),StatusCode::OK);
     let pinned = fetch(&inputs[0],None).await.text().await.unwrap();

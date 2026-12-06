@@ -121,6 +121,7 @@ async fn serve(request: Request<Incoming>, shared: Arc<Shared>) -> Result<Respon
         || request.uri().path() != shared.path
         || request.uri().query().is_some()
         || request.headers().get(header::HOST).and_then(|v| v.to_str().ok()) != Some(shared.host.as_str())
+        || request.headers().contains_key(header::ORIGIN)
     {
         return Ok(empty(StatusCode::NOT_FOUND));
     }
@@ -165,4 +166,218 @@ async fn serve(request: Request<Incoming>, shared: Arc<Shared>) -> Result<Respon
         }
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serves `body` to every request and records the request heads.
+    async fn origin(body: Vec<u8>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (seen, body) = (seen.clone(), body.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut byte = [0];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        request.push(byte[0]);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let missing = request.starts_with("GET /missing ");
+                    seen.lock().unwrap().push(request);
+                    let status = if missing { "404 Not Found" } else { "200 OK" };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/x-mms-framed\r\nPragma: features=\"broadcast\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        (address, requests)
+    }
+    async fn relay(address: &str, path: &str, limit_bps: u64, headers: HeaderMap) -> MmshGateway {
+        let transport =
+            NetworkTransport::new(&Default::default(), Duration::from_secs(5)).unwrap().for_task(limit_bps);
+        let source = Url::parse(&format!("mmsh://{address}{path}")).unwrap();
+        MmshGateway::start(transport, source, headers, Default::default(), CancellationToken::new()).await.unwrap()
+    }
+    fn local(gateway: &MmshGateway) -> String {
+        gateway.input_url().replacen("mmsh://", "http://", 1)
+    }
+
+    #[tokio::test]
+    async fn relays_player_negotiation_and_source_headers_through_the_limited_transport() {
+        let body: Vec<u8> = (0..96 * 1024).map(|index| (index % 251) as u8).collect();
+        let (address, requests) = origin(body.clone()).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::REFERER, "https://example.org/".parse().unwrap());
+        headers.insert(header::USER_AGENT, "Browser/1.0".parse().unwrap());
+        // 96 KiB at 64 KiB/s: the body cannot arrive in much less than a second.
+        let mut gateway = relay(&address, "/stream?id=7", 64 * 1024, headers).await;
+        assert!(gateway.input_url().starts_with("mmsh://127.0.0.1:"));
+        assert!(!gateway.input_url().contains(&address) && !gateway.input_url().contains("id=7"));
+        let started = std::time::Instant::now();
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(local(&gateway))
+            .header(header::USER_AGENT, "NSPlayer/4.1.0.3856")
+            .header(header::PRAGMA, "no-cache,rate=1.000000,stream-time=0")
+            .header(header::PRAGMA, "xPlayStrm=1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::PRAGMA], "features=\"broadcast\"");
+        assert_eq!(response.bytes().await.unwrap(), body);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(900), "speed limit ignored: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        let seen = requests.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(seen.starts_with("get /stream?id=7 "));
+        // The player's protocol fields win; other source headers are kept.
+        assert!(seen.contains("user-agent: nsplayer/4.1.0.3856\r\n") && !seen.contains("browser/1.0"));
+        assert!(seen.contains("pragma: no-cache,rate=1.000000,stream-time=0\r\n"));
+        assert!(seen.contains("pragma: xplaystrm=1\r\n"));
+        assert!(seen.contains("referer: https://example.org/\r\n"));
+        assert!(!gateway.failed());
+        gateway.shutdown().await;
+    }
+
+    /// A forward proxy that demands Basic credentials and answers every
+    /// authorised request itself, so the origin host never has to resolve.
+    async fn authenticating_proxy(body: Vec<u8>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (seen, body) = (seen.clone(), body.clone());
+                tokio::spawn(async move {
+                    loop {
+                        let mut request = Vec::new();
+                        let mut byte = [0];
+                        while !request.ends_with(b"\r\n\r\n") {
+                            if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            request.push(byte[0]);
+                        }
+                        let request = String::from_utf8(request).unwrap();
+                        // user:Password
+                        let authorised =
+                            request.to_ascii_lowercase().contains("proxy-authorization: basic dxnlcjpqyxnzd29yza==\r\n");
+                        seen.lock().unwrap().push(request);
+                        if !authorised {
+                            let _ = socket.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"relay\"\r\nContent-Length: 0\r\n\r\n").await;
+                            continue;
+                        }
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-mms-framed\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                        return;
+                    }
+                });
+            }
+        });
+        (address, requests)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_reaches_the_origin_through_the_configured_proxy_with_its_credentials() {
+        use swoop_core::{AuthSecret, CredentialStorage, ProxyAuthRule, ProxyAuthScheme};
+        let body: Vec<u8> = (0..4096).map(|index| (index % 251) as u8).collect();
+        let (proxy, requests) = authenticating_proxy(body.clone()).await;
+        let endpoint = format!("http://{proxy}");
+        let rule =
+            ProxyAuthRule::new(&endpoint, ProxyAuthScheme::Basic, "user".into(), CredentialStorage::Session).unwrap();
+        let config = crate::MediaNetworkConfig {
+            proxy: Some(crate::MediaProxyConfig { url: endpoint, bypass: vec![] }),
+            proxy_auth: Some(rule.clone()),
+            request_retries: 0,
+            ..Default::default()
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let source = Url::parse("mmsh://media.invalid/live?id=7").unwrap();
+        for (password, accepted) in [("Password", true), ("wrong", false)] {
+            let credentials =
+                crate::MediaProxyCredentials::session(rule.clone(), AuthSecret::new(password.into()).unwrap()).unwrap();
+            let transport =
+                NetworkTransport::new_with_proxy(&config, Duration::from_secs(5), Some(credentials)).unwrap();
+            let mut gateway = MmshGateway::start(
+                transport,
+                source.clone(),
+                HeaderMap::new(),
+                Default::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let response = client
+                .get(local(&gateway))
+                .header(header::USER_AGENT, "NSPlayer/4.1.0.3856")
+                .header(header::PRAGMA, "xPlayStrm=1")
+                .send()
+                .await
+                .unwrap();
+            if accepted {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.bytes().await.unwrap(), body);
+                assert!(!gateway.failed());
+            } else {
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+                assert!(gateway.failed(), "a rejected proxy login must fail the recording");
+            }
+            gateway.shutdown().await;
+        }
+        let seen = requests.lock().unwrap();
+        let relayed = seen.iter().find(|request| request.to_ascii_lowercase().contains("dxnlcjpqyxnzd29yza==")).unwrap();
+        // The proxy receives the absolute origin address and the player's fields.
+        assert!(relayed.starts_with("GET http://media.invalid/live?id=7 "), "{relayed}");
+        assert!(relayed.to_ascii_lowercase().contains("pragma: xplaystrm=1\r\n"), "{relayed}");
+        // FFmpeg's loopback request never carried proxy credentials itself.
+        assert!(seen.iter().all(|request| request.starts_with("GET http://media.invalid/")));
+    }
+
+    #[tokio::test]
+    async fn only_the_capability_path_is_served_and_upstream_errors_mark_the_relay_failed() {
+        let (address, requests) = origin(vec![1, 2, 3]).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut gateway = relay(&address, "/stream", 0, HeaderMap::new()).await;
+        let url = local(&gateway);
+        for request in [
+            client.get(format!("{url}?extra=1")),
+            client.get(url.replace("/stream", "/other")),
+            client.get(&url).header(header::ORIGIN, "https://evil.example"),
+            client.get(&url).header(header::HOST, "evil.example"),
+            client.post(&url),
+        ] {
+            assert_eq!(request.send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        }
+        assert!(requests.lock().unwrap().is_empty() && !gateway.failed());
+        assert_eq!(client.get(&url).send().await.unwrap().bytes().await.unwrap(), vec![1, 2, 3]);
+        gateway.shutdown().await;
+        let mut gateway = relay(&address, "/missing", 0, HeaderMap::new()).await;
+        assert_eq!(client.get(local(&gateway)).send().await.unwrap().status(), StatusCode::BAD_GATEWAY);
+        assert!(gateway.failed());
+        gateway.shutdown().await;
+    }
 }

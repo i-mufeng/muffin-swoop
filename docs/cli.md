@@ -87,7 +87,7 @@ HTTP(S)/FTP(S) 和媒体 worker 共用输出路径占用锁，正在写入的路
 
 ## 媒体与站点抓取
 
-`media-add URL --output FILE` 创建媒体下载记录，输出必须是 `.mp4` 或 `.mkv`。同名时默认先等待确认；未冲突或明确选择后进入下载。可选 `--duration SEC` 限制直播录制秒数、`--max-height N` 限制视频高度（1–8640）、`--audio-language TAG` 设置首选音轨语言；未指定时使用桌面媒体默认配置及 FFmpeg 路径。只有合法 HTTP(S) 链接可用，URL 不得内嵌用户名密码，CLI 不接受请求头。
+`media-add URL --output FILE` 创建媒体下载记录，输出必须是 `.mp4` 或 `.mkv`。同名时默认先等待确认；未冲突或明确选择后进入下载。可选 `--duration SEC` 限制直播录制秒数、`--max-height N` 限制视频高度（1–8640）、`--audio-language TAG` 设置首选音轨语言；未指定时使用桌面媒体默认配置及 FFmpeg 路径。链接须为 HTTP(S)，或满足下文「MMS 录制」条件的 MMS 地址；URL 不得内嵌用户名密码，CLI 不接受请求头。覆盖已有文件时，Windows 上目标被其他程序占用会在开始前失败，不等下载完成。
 
 创建响应为 `{"ok":true,"data":{"accepted":true,"id":1}}`，表示任务记录已保存并进入现有媒体控制器，媒体是否可下载、FFmpeg 是否可用及最终完成情况仍需查询。`media-status [ID]` 返回 `tasks`（ID、输出路径、状态、字节数、媒体时长）以及 `persistence_error`。状态为 `waiting/waiting_for_confirmation/authentication_required/downloading/cancelling/paused/completed/failed`；`authentication_required` 表示需在桌面重新输入会话登录信息，凭据不随历史保存。`persistence_error:true` 表示最近一次历史保存失败，即使文件已完成也不能认为历史落库成功。进度不逐帧落库。`media-stop ID` 只接收运行中的任务，停止后需等状态变为 `paused`；`media-retry ID` 只接受已停止或失败的任务，从头重新下载。不存在的 ID、无效状态、目标被其他任务占用、队列或记录保存失败返回非零；默认询问产生的同名记录则返回 accepted，并等待单次决定。取消后的覆盖授权不会保留，重新下载仍按当前默认策略处理。
 
@@ -122,10 +122,10 @@ macOS 使用 `~/Library/LaunchAgents/com.muffin.swoop.plist` 和用户 `launchct
 
 ## MMS 录制
 
-`media-add` 也接受 `mms://`、`mmsh://`、`mmst://`；必须显式提供 `--duration`（秒）和 `.mkv` 输出。`mms://` 使用媒体设置中保存的 HTTP/TCP 传输选择，默认 HTTP。地址不能内嵌账号密码；目前 MMS 不接受代理或会话认证，不能把失败误当作自动直连。
+`media-add` 也接受 `mms://`、`mmsh://`、`mmst://`；必须显式提供 `--duration`（秒）和 `.mkv` 输出。`mms://` 使用媒体设置中保存的 HTTP/TCP 传输选择，默认 HTTP。地址不能内嵌账号密码，MMS 不接受会话认证。MMSH（含默认映射的 `mms://`）经本机中转录制，媒体设置中的代理、代理账号认证、任务限速和全局限速都生效；`mmst://` 由 FFmpeg 直连，限速不生效，配置了代理时明确拒绝，不会改为直连。
 
 ```sh
 swoop-cli media-add mms://example.test/live --output /absolute/path/recording.mkv --duration 60
 ```
 
-媒体重试会重新转封装；启用缓存时仅复用通过来源验证的完整分片，不把残缺分片或已有输出文件直接追加为成功。
+媒体重试会重新转封装；启用缓存时复用通过来源验证的完整分片，未完成的分片在来源支持 `Range`/`If-Range` 且校验值未变时从已保存的前缀续传；已有输出文件不会被直接追加为成功。

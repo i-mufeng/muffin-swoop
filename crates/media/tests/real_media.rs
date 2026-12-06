@@ -19,6 +19,9 @@ use swoop_media::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[path = "../src/subtitle/fixture.rs"]
+mod text_fixture;
+
 type Requests = Arc<Mutex<Vec<(String, Vec<String>)>>>;
 type Replacement = Arc<Mutex<Option<(String, String)>>>;
 
@@ -504,6 +507,95 @@ impl Fixture {
             .replace("zho.vtt", "zho-captions.mp4");
         fs::write(self.dir.path().join("mov-text.mpd"), mov_text).unwrap();
     }
+    /// The same two cues per language as `add_subtitles`, in the formats FFmpeg
+    /// cannot demux from a manifest: TTML documents, `stpp` and `wvtt` samples.
+    fn add_converted_subtitles(&self) {
+        self.add_quality_tracks();
+        let write = |name: String, bytes: Vec<u8>| fs::write(self.dir.path().join(name), bytes).unwrap();
+        for (language, first, second) in
+            [("eng", "English first", "English second"), ("zho", "中文字幕第一句", "中文字幕第二句")]
+        {
+            let cues = [("00:00:00.200", "00:00:01.200", first), ("00:00:01.500", "00:00:02.800", second)];
+            write(format!("{language}.ttml"), text_fixture::ttml(language, &cues).into_bytes());
+            write(format!("{language}-stpp-init.mp4"), text_fixture::init(b"stpp", 1000, language));
+            for (number, cue) in cues.iter().enumerate() {
+                let document = text_fixture::ttml(language, std::slice::from_ref(cue)).into_bytes();
+                write(
+                    format!("{language}-stpp-{}.m4s", number + 1),
+                    text_fixture::fragment(number as u64 * 1500, &[(1500, document)]),
+                );
+            }
+            write(format!("{language}-wvtt-init.mp4"), text_fixture::init(b"wvtt", 1000, language));
+            write(
+                format!("{language}-wvtt-1.m4s"),
+                text_fixture::fragment(
+                    0,
+                    &[
+                        (200, text_fixture::vtt_gap()),
+                        (1000, text_fixture::vtt_cue(first)),
+                        (300, text_fixture::vtt_gap()),
+                    ],
+                ),
+            );
+            write(
+                format!("{language}-wvtt-2.m4s"),
+                text_fixture::fragment(1500, &[(1300, text_fixture::vtt_cue(second)), (200, text_fixture::vtt_gap())]),
+            );
+            for codec in ["stpp", "wvtt"] {
+                write(
+                    format!("{language}-{codec}.m3u8"),
+                    format!(
+                        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"{language}-{codec}-init.mp4\"\n#EXTINF:1.5,\n{language}-{codec}-1.m4s\n#EXTINF:1.5,\n{language}-{codec}-2.m4s\n#EXT-X-ENDLIST\n"
+                    )
+                    .into_bytes(),
+                );
+            }
+        }
+        let mpd = fs::read_to_string(self.dir.path().join("qualities.mpd")).unwrap();
+        let master = fs::read_to_string(self.dir.path().join("qualities.m3u8")).unwrap();
+        for (name, attributes, addressing) in [
+            ("ttml", "mimeType=\"application/ttml+xml\"", "<BaseURL>LANG.ttml</BaseURL>"),
+            (
+                "stpp",
+                "mimeType=\"application/mp4\" codecs=\"stpp.ttml.im1t\"",
+                "<SegmentTemplate timescale=\"1000\" startNumber=\"1\" initialization=\"LANG-stpp-init.mp4\" media=\"LANG-stpp-$Number$.m4s\"><SegmentTimeline><S t=\"0\" d=\"1500\" r=\"1\"/></SegmentTimeline></SegmentTemplate>",
+            ),
+            (
+                "wvtt",
+                "mimeType=\"application/mp4\" codecs=\"wvtt\"",
+                "<SegmentList timescale=\"1000\"><Initialization sourceURL=\"LANG-wvtt-init.mp4\"/><SegmentURL media=\"LANG-wvtt-1.m4s\"/><SegmentURL media=\"LANG-wvtt-2.m4s\"/></SegmentList>",
+            ),
+        ] {
+            let sets: String = ["eng", "zho"]
+                .into_iter()
+                .map(|language| {
+                    format!(
+                        "<AdaptationSet id=\"sub-{language}\" contentType=\"text\" {attributes} lang=\"{language}\"><Representation id=\"caption-{language}\" bandwidth=\"256\">{}</Representation></AdaptationSet>",
+                        addressing.replace("LANG", language)
+                    )
+                })
+                .collect();
+            write(format!("converted-{name}.mpd"), mpd.replace("</Period>", &format!("{sets}</Period>")).into_bytes());
+            if name == "ttml" {
+                continue;
+            }
+            let renditions: String = [("eng", "English captions"), ("zho", "Chinese captions")]
+                .into_iter()
+                .map(|(language, label)| {
+                    format!("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{label}\",LANGUAGE=\"{language}\",URI=\"{language}-{name}.m3u8\"\n")
+                })
+                .collect();
+            let codecs = if name == "stpp" { "mp4a.40.2,stpp.ttml.im1t\"" } else { "mp4a.40.2\"" };
+            write(
+                format!("converted-{name}.m3u8"),
+                master
+                    .replace("#EXTM3U\n", &format!("#EXTM3U\n{renditions}"))
+                    .replace("mp4a.40.2\"", codecs)
+                    .replace("AUDIO=\"audio\"\n", "AUDIO=\"audio\",SUBTITLES=\"subs\"\n")
+                    .into_bytes(),
+            );
+        }
+    }
 }
 
 fn probe_subtitles(path: &Path, codec: Option<&str>) {
@@ -580,6 +672,53 @@ async fn selected_hls_and_dash_subtitles_match_language_timing_and_container() {
 }
 
 #[tokio::test]
+#[ignore = "requires real FFmpeg/FFprobe; TTML/IMSC and boxed WebVTT are converted before FFmpeg muxes them"]
+async fn converted_ttml_stpp_and_boxed_webvtt_subtitles_match_language_timing_and_container() {
+    use swoop_media::SubtitleFormat;
+    let fixture = Fixture::new();
+    fixture.add_converted_subtitles();
+    let downloader = fixture.downloader();
+    for (manifest, format) in [
+        ("converted-ttml.mpd", SubtitleFormat::Ttml),
+        ("converted-stpp.mpd", SubtitleFormat::Ttml),
+        ("converted-wvtt.mpd", SubtitleFormat::Mp4WebVtt),
+        ("converted-stpp.m3u8", SubtitleFormat::Ttml),
+        ("converted-wvtt.m3u8", SubtitleFormat::Mp4WebVtt),
+    ] {
+        let info = downloader
+            .inspect(&fixture.request(manifest, "unused.mp4").source, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(info.subtitle_tracks.len(), 2, "{manifest}: {info:?}");
+        assert!(info.subtitle_tracks.iter().all(|track| track.format == format), "{manifest}: {info:?}");
+        let chinese = info.subtitle_tracks.iter().find(|track| track.language.as_deref() == Some("zho")).unwrap();
+        for (extension, codec) in [("mp4", "mov_text"), ("mkv", "subrip")] {
+            let mut request = fixture.request(manifest, &format!("converted-{manifest}.{extension}"));
+            request.selection.audio = AudioSelection::PreferredLanguage("en".into());
+            request.selection.subtitle = SubtitleSelection::Track(chinese.id.clone());
+            let output = request.destination.clone();
+            let result = downloader.download(request, CancellationToken::new(), |_| {}).await;
+            assert!(result.is_ok(), "{manifest}/{extension}: {result:?}");
+            probe_selected(&output, 180, Some((1, "44100")));
+            probe_subtitles(&output, Some(codec));
+        }
+    }
+    // A missing text segment fails the download instead of dropping its cues.
+    fs::remove_file(fixture.dir.path().join("zho-stpp-2.m4s")).unwrap();
+    for manifest in ["converted-stpp.mpd", "converted-stpp.m3u8"] {
+        let mut request = fixture.request(manifest, &format!("missing-{manifest}.mp4"));
+        let info = downloader.inspect(&request.source, &CancellationToken::new()).await.unwrap();
+        let chinese = info.subtitle_tracks.iter().find(|track| track.language.as_deref() == Some("zho")).unwrap();
+        request.selection.subtitle = SubtitleSelection::Track(chinese.id.clone());
+        let output = request.destination.clone();
+        let result = downloader.download(request, CancellationToken::new(), |_| {}).await;
+        assert!(matches!(result, Err(MediaError::HttpStatus(404))), "{manifest}: {result:?}");
+        assert!(!output.exists());
+    }
+    fixture.assert_clean();
+}
+
+#[tokio::test]
 #[ignore = "requires real subtitle-capable FFmpeg; validates failure publication boundaries"]
 async fn unavailable_empty_and_missing_subtitles_never_complete() {
     let fixture = Fixture::new();
@@ -608,7 +747,8 @@ async fn unavailable_empty_and_missing_subtitles_never_complete() {
     let result = downloader
         .download(request, CancellationToken::new(), |event| completed |= matches!(event, MediaEvent::Completed { .. }))
         .await;
-    assert!(matches!(result, Err(MediaError::FfmpegFailed(_)) | Err(MediaError::FfmpegDiagnostic)), "{result:?}");
+    // The gateway sees the 404 itself; FFmpeg's reaction no longer decides.
+    assert!(matches!(result, Err(MediaError::GatewayFailed)), "{result:?}");
     assert!(!completed && !destination.exists());
     fs::write(fixture.dir.path().join("zho-sub.m3u8"), playlist).unwrap();
     for file in ["zho-0.vtt", "zho-1.vtt", "zho.vtt"] {
@@ -794,7 +934,7 @@ async fn explicit_overwrite_preserves_original_on_cancel_error_and_user_changes(
     let mut broken = fixture.request("broken.m3u8", "overwrite.mp4");
     broken.overwrite = true;
     let result = downloader.download(broken, CancellationToken::new(), |_| {}).await;
-    assert!(matches!(result, Err(MediaError::FfmpegDiagnostic) | Err(MediaError::FfmpegFailed(_))), "{result:?}");
+    assert!(matches!(result, Err(MediaError::GatewayFailed)), "{result:?}");
     assert_eq!(fs::read(&destination).unwrap(), b"original file");
 
     fixture.server.delay.store(400, Ordering::SeqCst);
@@ -820,10 +960,52 @@ async fn explicit_overwrite_preserves_original_on_cancel_error_and_user_changes(
 async fn downloads_real_hls_master_aes128_and_dash_with_progress() {
     let fixture = Fixture::new();
     let downloader = fixture.downloader();
+    let dir = fixture.dir.path();
+    // The same media decorated the way public packagers do: passive and
+    // low-latency HLS tags with EXT-X-DEFINE variables, and Unified Streaming
+    // style Representation ids.
+    let decorated = fs::read_to_string(dir.join("clear.m3u8"))
+        .unwrap()
+        .replace("\r\n", "\n")
+        .replacen(
+            "#EXTM3U\n",
+            concat!(
+                "#EXTM3U\n#EXT-X-DEFINE:NAME=\"stem\",VALUE=\"clear\"\n#EXT-X-ALLOW-CACHE:YES\n",
+                "#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=1.0\n#EXT-X-PART-INF:PART-TARGET=0.5\n",
+                "#EXT-X-DATERANGE:ID=\"ad\",START-DATE=\"2026-01-01T00:00:00Z\",DURATION=1\n",
+            ),
+            1,
+        )
+        .replace(
+            "\nclear-",
+            "\n#EXT-X-BITRATE:1200\n#EXT-X-PART:DURATION=0.5,URI=\"part-never-fetched.ts\"\n{$stem}-",
+        )
+        .replace("#EXT-X-ENDLIST", "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"hint-never-fetched.ts\"\n#EXT-X-ENDLIST");
+    assert!(decorated.contains("\n{$stem}-000.ts\n") && decorated.contains("PRELOAD-HINT"));
+    fs::write(dir.join("decorated.m3u8"), decorated).unwrap();
+    let mut unified = fs::read_to_string(dir.join("stream.mpd")).unwrap();
+    for (id, name) in [("0", "video=400000"), ("1", "audio_eng=128000")] {
+        unified =
+            unified.replace(&format!("<Representation id=\"{id}\""), &format!("<Representation id=\"{name}\""));
+        for entry in fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            for separator in [".", "-"] {
+                let stream = format!("stream{id}{separator}");
+                if (file.starts_with("init-") || file.starts_with("chunk-")) && file.contains(&stream) {
+                    fs::copy(entry.path(), dir.join(file.replace(&stream, &format!("stream{name}{separator}"))))
+                        .unwrap();
+                }
+            }
+        }
+    }
+    assert!(unified.contains("id=\"video=400000\"") && unified.contains("$RepresentationID$"));
+    fs::write(dir.join("unified.mpd"), unified).unwrap();
     for (manifest, output, kind, aes) in [
         ("master.m3u8", "中文 HLS.mp4", MediaKind::Hls, false),
         ("encrypted.m3u8", "AES.mp4", MediaKind::Hls, true),
         ("stream.mpd", "DASH.mkv", MediaKind::Dash, false),
+        ("decorated.m3u8", "decorated HLS.mp4", MediaKind::Hls, false),
+        ("unified.mpd", "unified DASH.mkv", MediaKind::Dash, false),
     ] {
         let request = fixture.request(manifest, output);
         let mut progress_count = 0;
@@ -841,10 +1023,14 @@ async fn downloads_real_hls_master_aes128_and_dash_with_progress() {
         assert!(result.bytes > 0 && completed && progress_count > 0);
         probe(&result.destination);
     }
-    for (_, headers) in fixture.server.requests.lock().unwrap().iter() {
+    let requests = fixture.server.requests.lock().unwrap();
+    for (path, headers) in requests.iter() {
         assert!(headers.iter().any(|header| header.eq_ignore_ascii_case("referer: https://example.org/")));
         assert!(!headers.iter().any(|header| header.contains("secret")));
+        assert!(!path.contains("never-fetched"), "{path}");
     }
+    assert!(requests.iter().any(|(path, _)| path.contains("streamvideo=400000-")));
+    drop(requests);
     fixture.assert_clean();
 }
 
@@ -935,13 +1121,15 @@ async fn no_clobber_and_changed_remote_manifest_cannot_read_local_file() {
     let request = fixture.request(attack, "blocked-local.mp4");
     let destination = request.destination.clone();
     let error = downloader.download(request, CancellationToken::new(), |_| {}).await.unwrap_err();
-    assert!(matches!(error, MediaError::FfmpegFailed(_)), "{error}");
+    // The gateway validates the playlist it serves; FFmpeg never sees the local URL.
+    assert!(matches!(error, MediaError::InvalidUrl), "{error}");
     assert!(!format!("{error:?}").contains("do-not-log"));
     assert!(!destination.exists());
     fixture.assert_clean();
 
     // FFmpeg may skip missing HLS segments and still return exit status 0.
-    // The library must never publish such an incomplete download as completed.
+    // The gateway records the upstream 404, so such an incomplete download is
+    // never published as completed.
     fs::remove_file(fixture.dir.path().join("clear-001.ts")).unwrap();
     let request = fixture.request("clear.m3u8", "missing-segment.mp4");
     let destination = request.destination.clone();
@@ -952,7 +1140,7 @@ async fn no_clobber_and_changed_remote_manifest_cannot_read_local_file() {
         })
         .await
         .unwrap_err();
-    assert!(matches!(error, MediaError::FfmpegDiagnostic | MediaError::FfmpegFailed(_)));
+    assert!(matches!(error, MediaError::GatewayFailed), "{error}");
     assert!(!completed && !destination.exists());
     fixture.assert_clean();
 }
@@ -1215,8 +1403,13 @@ async fn authenticated_live_hls_refreshes_manifests_and_records_bounded_output()
     fs::write(fixture.dir.path().join("live.m3u8"), initial).unwrap();
     let path = fixture.dir.path().join("live.m3u8");
     let live = full.replace("#EXT-X-ENDLIST\n", "");
+    // Publish the rest only after FFmpeg has opened the one-second snapshot
+    // (inspection, gateway start, FFmpeg), however long process start-up takes.
+    let seen = fixture.server.requests.clone();
     let updater = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1300)).await;
+        while seen.lock().unwrap().iter().filter(|(path, _)| path == "/live.m3u8").count() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         fs::write(path, live).unwrap();
     });
     *fixture.server.authorization.lock().unwrap() = Some("Bearer live-session".into());
@@ -1376,8 +1569,14 @@ async fn mmsh_legacy_stream_records_to_mkv_and_preserves_existing_file_on_failur
             if request.is_empty() {
                 continue;
             }
-            assert!(request.contains("NSPlayer"));
-            assert!(request.contains("Pragma:"));
+            // The relay forwards FFmpeg's negotiation fields and the source's
+            // own request headers; header names are case-insensitive.
+            let request = request.to_ascii_lowercase();
+            assert!(request.contains("nsplayer"));
+            assert!(request.contains("\r\npragma:"));
+            if request.starts_with("get /stream ") {
+                assert!(request.contains("\r\nreferer: https://example.org/\r\n"), "{request}");
+            }
             worker_requests.fetch_add(1, Ordering::Relaxed);
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/x-mms-framed\r\nPragma: features=\"broadcast\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1388,8 +1587,10 @@ async fn mmsh_legacy_stream_records_to_mkv_and_preserves_existing_file_on_failur
     });
     let downloader = fixture.downloader();
     let destination = fixture.dir.path().join("legacy.mkv");
+    let mut source = MediaSource::new(format!("mms://{address}/stream"));
+    source.headers = vec![("Referer".into(), "https://example.org/watch?v=1".into())];
     let request = MediaRequest {
-        source: MediaSource::new(format!("mms://{address}/stream")),
+        source,
         destination: destination.clone(),
         duration_limit: Some(Duration::from_secs(2)),
         selection: Default::default(),

@@ -7,14 +7,14 @@
 
 mod cache;
 mod dash_gateway;
+mod discover;
 mod gateway;
 mod manifest;
+mod mmsh_gateway;
 mod network;
 mod publication;
 mod selection;
 mod session_auth;
-// TTML/IMSC/wvtt 转换尚未接入下载流程；目前只用到 DASH 清单过滤与配置。
-#[allow(dead_code)]
 mod subtitle;
 mod limiter;
 
@@ -29,6 +29,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+pub use discover::discover_ffmpeg;
 pub use manifest::{MediaInfo, MediaKind};
 pub use network::{MediaNetworkConfig, MediaProxyConfig, MediaProxyCredentials};
 pub use subtitle::SubtitleConfig;
@@ -151,6 +152,9 @@ pub struct MediaResult {
     pub destination: PathBuf,
     pub bytes: u64,
     pub info: MediaInfo,
+    /// The overwritten file, when it could not or must not be deleted after
+    /// the new output was installed. The download itself succeeded.
+    pub retained_backup: Option<PathBuf>,
 }
 
 /// Errors intentionally exclude request URLs, header values and FFmpeg stderr.
@@ -168,7 +172,7 @@ pub enum MediaError {
     UnsupportedGatewayMedia,
     #[error("媒体网关请求失败，未生成完成文件")]
     GatewayFailed,
-    #[error("MMS 仅支持直连且需关闭会话登录；不静默绕过代理配置")]
+    #[error("MMST 无法经过代理，MMS 也不支持会话登录；请改用 MMSH 或关闭对应设置")]
     MmsNetworkUnsupported,
     #[error("MMS 录制请使用 MKV 文件并设置时长")]
     MmsRequiresMkvDuration,
@@ -206,6 +210,8 @@ pub enum MediaError {
     DestinationExists,
     #[error("目标文件在下载期间发生变化，请重新确认")]
     DestinationChanged,
+    #[error("目标文件被其他程序占用或不可替换，未开始下载")]
+    DestinationBusy,
     #[error("原文件已保留在恢复路径：{0}")]
     RecoveryRequired(PathBuf),
     #[error("目标不是普通文件，不能覆盖目录或符号链接")]
@@ -232,30 +238,28 @@ pub enum MediaError {
 pub struct MediaDownloader {
     config: Arc<MediaConfig>,
     transport: network::NetworkTransport,
-    gateway_enabled: bool,
     slots: Arc<Semaphore>,
     capabilities: Arc<tokio::sync::OnceCell<MediaCapabilities>>,
 }
 
 impl MediaDownloader {
     pub fn new(config: MediaConfig) -> Result<Self, MediaError> {
-        Self::build(config, MediaNetworkConfig::default(), true, None)
+        Self::build(config, MediaNetworkConfig::default(), None)
     }
 
     /// Use one controlled transport for HLS and DASH, including bounded live recordings.
     /// Unsupported addressing fails explicitly; there is no direct-network fallback.
     pub fn new_with_network(config: MediaConfig, network: MediaNetworkConfig) -> Result<Self, MediaError> {
-        Self::build(config, network, true, None)
+        Self::build(config, network, None)
     }
 
     pub fn new_with_network_and_proxy(config: MediaConfig, network: MediaNetworkConfig, credentials: Option<MediaProxyCredentials>) -> Result<Self, MediaError> {
-        Self::build(config, network, true, credentials)
+        Self::build(config, network, credentials)
     }
 
     pub fn for_task(&self, limit_bps: u64) -> Result<Self, MediaError> {
         let mut downloader = self.clone();
         downloader.transport = self.transport.for_task(limit_bps);
-        downloader.gateway_enabled = true;
         Ok(downloader)
     }
 
@@ -263,7 +267,7 @@ impl MediaDownloader {
         self.transport.set_task_speed_limit(limit_bps);
     }
 
-    fn build(config: MediaConfig, network: MediaNetworkConfig, gateway_enabled: bool, credentials: Option<MediaProxyCredentials>) -> Result<Self, MediaError> {
+    fn build(config: MediaConfig, network: MediaNetworkConfig, credentials: Option<MediaProxyCredentials>) -> Result<Self, MediaError> {
         if !(1..=32).contains(&config.max_concurrent)
             || config.network_timeout.is_zero()
             || config.network_timeout > Duration::from_secs(3600)
@@ -280,7 +284,6 @@ impl MediaDownloader {
             slots: Arc::new(Semaphore::new(config.max_concurrent)),
             capabilities: Arc::new(tokio::sync::OnceCell::new()),
             transport,
-            gateway_enabled,
             config: Arc::new(config),
         })
     }
@@ -342,30 +345,57 @@ impl MediaDownloader {
         auth: &MediaSessionAuth,
         cancel: &CancellationToken,
     ) -> Result<MediaInfo, MediaError> {
+        Ok(self.inspect_source(source, auth, cancel).await?.info)
+    }
+
+    async fn inspect_source(
+        &self,
+        source: &MediaSource,
+        auth: &MediaSessionAuth,
+        cancel: &CancellationToken,
+    ) -> Result<manifest::Inspection, MediaError> {
         let url = source_url(&source.url)?;
         let headers = safe_headers(&source.headers)?;
         if is_mms(&url) {
-            if self.transport.has_proxy || !auth.is_empty() {
+            // MMSH is relayed through the controlled transport, so a proxy and
+            // its credentials apply. MMST is raw TCP opened by FFmpeg itself and
+            // would bypass the proxy; origin logins are not defined for MMS.
+            if !auth.is_empty() || (self.transport.has_proxy && self.mms_input(url)?.scheme() == "mmst") {
                 return Err(MediaError::MmsNetworkUnsupported);
             }
-            return Ok(MediaInfo {
-                kind: MediaKind::Mms,
-                is_live: true,
-                is_master: false,
-                duration: None,
-                variant_count: 0,
-                uses_aes128: false,
-                variants: vec![],
-                audio_tracks: vec![],
-                subtitle_tracks: vec![],
+            return Ok(manifest::Inspection {
+                info: MediaInfo {
+                    kind: MediaKind::Mms,
+                    is_live: true,
+                    is_master: false,
+                    duration: None,
+                    variant_count: 0,
+                    uses_aes128: false,
+                    variants: vec![],
+                    audio_tracks: vec![],
+                    subtitle_tracks: vec![],
+                },
+                imports: Default::default(),
             });
         }
-        let info = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(MediaError::Cancelled),
             result = manifest::inspect(&self.transport, &self.config, url, headers, auth, cancel) => result,
-        }?;
-        Ok(info)
+        }
+    }
+
+    /// Resolves a legacy `mms://` address to the configured transport; explicit
+    /// `mmsh://` and `mmst://` addresses keep their meaning.
+    fn mms_input(&self, mut url: Url) -> Result<Url, MediaError> {
+        if url.scheme() == "mms" {
+            url.set_scheme(match self.config.mms_transport {
+                MmsTransport::Http => "mmsh",
+                MmsTransport::Tcp => "mmst",
+            })
+            .map_err(|_| MediaError::InvalidUrl)?;
+        }
+        Ok(url)
     }
 
     /// The callback must return quickly. Cancel and await this future to ensure
@@ -406,18 +436,11 @@ impl MediaDownloader {
         };
         let publication =
             publication::Publication::prepare(request.destination.clone(), request.overwrite, cancel.clone()).await?;
-        let info = self.inspect_with_auth(&request.source, &auth, &cancel).await?;
+        let manifest::Inspection { info, imports } = self.inspect_source(&request.source, &auth, &cancel).await?;
         let mut plan = selection::plan(&request.source, &info, &request.selection)?;
         let capabilities = self.capabilities(&cancel).await?;
         if info.kind == MediaKind::Mms {
-            let mut url = source_url(&request.source.url)?;
-            if url.scheme() == "mms" {
-                url.set_scheme(match self.config.mms_transport {
-                    MmsTransport::Http => "mmsh",
-                    MmsTransport::Tcp => "mmst",
-                })
-                .map_err(|_| MediaError::InvalidUrl)?;
-            }
+            let url = self.mms_input(source_url(&request.source.url)?)?;
             if !capabilities.asf
                 || (url.scheme() == "mmsh" && !capabilities.mmsh)
                 || (url.scheme() == "mmst" && !capabilities.mmst)
@@ -438,15 +461,16 @@ impl MediaDownloader {
             }
             _ => {}
         }
-        // Nested HTTPS resources may appear even under a plain HTTP manifest.
-        // Require secure protocol defaults rather than silently accepting an old
-        // FFmpeg build that skips certificate verification on those requests.
-        if !capabilities.verifies_tls_by_default {
-            return Err(MediaError::FfmpegUnsupported("默认 TLS 证书验证"));
-        }
+        // FFmpeg never performs TLS: HLS/DASH inputs and every nested resource
+        // are loopback HTTP served by the gateway, MMS has no TLS transport, and
+        // the protocol whitelist excludes https/tls. Its TLS defaults are
+        // therefore not a requirement, whatever the FFmpeg version.
         if let Some(subtitle) = plan.subtitle {
             match subtitle {
-                SubtitleFormat::WebVtt if !capabilities.webvtt_decode => {
+                // Converted tracks reach FFmpeg as a WebVTT document.
+                SubtitleFormat::WebVtt | SubtitleFormat::Ttml | SubtitleFormat::Mp4WebVtt
+                    if !capabilities.webvtt_decode =>
+                {
                     return Err(MediaError::FfmpegUnsupported("WebVTT 字幕解码/解复用器"));
                 }
                 SubtitleFormat::MovText if !capabilities.mov_text_decode => {
@@ -471,27 +495,64 @@ impl MediaDownloader {
         if info.is_live && request.duration_limit.is_none() {
             return Err(MediaError::LiveRequiresDuration);
         }
-        let parent = publication.parent();
-        let temporary =
-            tempfile::Builder::new().prefix(".swoop-media-").suffix(".part").tempfile_in(parent)?.into_temp_path();
-        let mut gateway = if info.kind != MediaKind::Mms && (self.gateway_enabled || !auth.is_empty() || info.is_live) {
-            Some(
-                gateway::Gateway::start(
-                    self.transport.clone(),
-                    self.config.clone(),
-                    headers.clone(),
-                    auth,
-                    &mut plan.inputs,
-                    request.duration_limit.filter(|_| info.is_live),
-                    cancel.child_token(),
+        let temporary = publication.stage()?;
+        // TTML/IMSC and boxed WebVTT are read from the origin here, through the
+        // same transport, and handed to FFmpeg as one WebVTT document.
+        let converted = match plan.converted.take() {
+            Some(track) => Some(
+                subtitle::collect(
+                    &self.transport,
+                    &headers,
+                    &auth,
+                    &self.config.subtitles,
+                    &track,
+                    &request.source.url,
+                    &plan.inputs[0],
+                    request.duration_limit,
+                    &cancel,
                 )
                 .await?,
-            )
-        } else {
-            None
+            ),
+            None => None,
         };
-        let command_headers = if gateway.is_some() { HeaderMap::new() } else { headers };
-        let mut command = self.command(&request, &command_headers, &info, &plan, format, &temporary);
+        // FFmpeg only ever opens loopback capability URLs, so request headers,
+        // credentials, proxies and rate limits stay in the controlled transport.
+        // MMST is raw TCP: it has no HTTP request headers and cannot be relayed,
+        // so FFmpeg connects to it directly and unthrottled.
+        let mut gateway = None;
+        let mut mmsh = None;
+        if info.kind != MediaKind::Mms {
+            let started = gateway::Gateway::start(
+                self.transport.clone(),
+                self.config.clone(),
+                headers,
+                auth,
+                &mut plan.inputs,
+                imports,
+                request.duration_limit.filter(|_| info.is_live),
+                cancel.child_token(),
+            )
+            .await?;
+            if let Some(converted) = converted {
+                plan.inputs.push(started.serve_text(converted.text));
+                let index = plan.inputs.len() - 1;
+                plan.maps.push(format!("{index}:s:0"));
+                plan.text_input = Some(index);
+                plan.subtitle_language = plan.subtitle_language.take().or(converted.language);
+            }
+            gateway = Some(started);
+        } else if let Some(source) = plan.inputs.first().and_then(|input| Url::parse(input).ok())
+            && source.scheme() == "mmsh"
+        {
+            let relay =
+                mmsh_gateway::MmshGateway::start(self.transport.clone(), source, headers, auth, cancel.child_token())
+                    .await?;
+            plan.inputs = vec![relay.input_url().to_owned()];
+            mmsh = Some(relay);
+        } else if self.transport.has_limits() {
+            tracing::warn!("MMST is not relayed; speed limits do not apply to this recording");
+        }
+        let mut command = self.command(&request, &info, &plan, format, temporary.path());
         let mut progress = MediaProgress::default();
         let outcome = async {
         let mut child = command.spawn().map_err(|_| MediaError::FfmpegUnavailable)?;
@@ -564,11 +625,17 @@ impl MediaDownloader {
         }
         Ok(())
         }.await;
+        let mut relay_failed = false;
         if let Some(gateway) = &mut gateway {
             gateway.shutdown().await;
-            if gateway.failed() && !matches!(outcome, Err(MediaError::Cancelled)) {
-                return Err(MediaError::GatewayFailed);
-            }
+            relay_failed = gateway.failed();
+        }
+        if let Some(relay) = &mut mmsh {
+            relay.shutdown().await;
+            relay_failed = relay.failed();
+        }
+        if relay_failed && !matches!(outcome, Err(MediaError::Cancelled)) {
+            return Err(MediaError::GatewayFailed);
         }
         outcome?;
         if info.is_live
@@ -578,7 +645,7 @@ impl MediaDownloader {
         {
             return Err(MediaError::IncompleteRecording);
         }
-        let output = tokio::fs::OpenOptions::new().read(true).write(true).open(&temporary).await?;
+        let output = tokio::fs::OpenOptions::new().read(true).write(true).open(temporary.path()).await?;
         let bytes = output.metadata().await?.len();
         if bytes == 0 {
             return Err(MediaError::EmptyOutput);
@@ -588,15 +655,14 @@ impl MediaDownloader {
         if cancel.is_cancelled() {
             return Err(MediaError::Cancelled);
         }
-        publication.publish(temporary, cancel.clone()).await?;
+        let retained_backup = publication.publish(temporary, cancel.clone()).await?;
         on_event(MediaEvent::Completed { bytes });
-        Ok(MediaResult { destination: request.destination, bytes, info })
+        Ok(MediaResult { destination: request.destination, bytes, info, retained_backup })
     }
 
     fn command(
         &self,
         request: &MediaRequest,
-        headers: &HeaderMap,
         info: &MediaInfo,
         plan: &selection::Plan,
         format: &str,
@@ -625,30 +691,20 @@ impl MediaDownloader {
         if plan.subtitle.is_some() {
             command.args(["-abort_on", "empty_output_stream"]);
         }
-        let mut header_text = String::new();
-        for (name, value) in headers {
-            header_text.push_str(name.as_str());
-            header_text.push_str(": ");
-            // safe_headers only constructs visible ASCII header values.
-            header_text.push_str(value.to_str().expect("validated header"));
-            header_text.push_str("\r\n");
-        }
         for (input_index, input) in plan.inputs.iter().enumerate() {
             let input = source_url(input).expect("inspected media URL");
+            // No https/tls: every input is loopback HTTP or MMS, and a server
+            // redirect must not make FFmpeg open a connection of its own with
+            // version-dependent certificate defaults. Request headers are sent
+            // by the relays; the MMS protocols accept no `-headers` option.
             command.args([
                 "-protocol_whitelist",
-                if info.kind == MediaKind::Mms { "mmsh,mmst,http,https,tcp,tls" } else { "http,https,tcp,tls,crypto" },
+                if info.kind == MediaKind::Mms { "mmsh,mmst,http,tcp" } else { "http,tcp,crypto" },
                 "-rw_timeout",
             ]);
             command.arg(self.config.network_timeout.as_micros().to_string());
             if info.kind == MediaKind::Mms {
                 command.args(["-guess_layout_max", "0"]);
-            }
-            if input.scheme() == "https" {
-                command.args(["-tls_verify", "1"]);
-            }
-            if !header_text.is_empty() {
-                command.arg("-headers").arg(&header_text);
             }
             if plan.subtitle_input == Some(input_index) {
                 // HLS initially discards subtitles; DASH reopens their streams
@@ -662,6 +718,7 @@ impl MediaDownloader {
             command.args([
                 "-f",
                 match info.kind {
+                    _ if plan.text_input == Some(input_index) => "webvtt",
                     MediaKind::Hls => "hls",
                     MediaKind::Dash => "dash",
                     MediaKind::Mms => "asf",
@@ -807,6 +864,144 @@ mod tests {
         assert!(network_url("file:///etc/passwd").is_err());
         assert!(network_url("https://user:secret@example.org/media.m3u8").is_err());
         assert!(!format!("{:?}", MediaSource::new("https://example.org/?token=secret")).contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_receives_no_request_headers_and_no_tls_capable_protocol() {
+        let downloader = MediaDownloader::new(MediaConfig::default()).unwrap();
+        for (kind, input, whitelist) in [
+            (MediaKind::Mms, "mmst://media.example/stream", "mmsh,mmst,http,tcp"),
+            (MediaKind::Mms, "mmsh://127.0.0.1:9/capability/stream", "mmsh,mmst,http,tcp"),
+            (MediaKind::Hls, "http://127.0.0.1:9/capability/asset.m3u8", "http,tcp,crypto"),
+            (MediaKind::Dash, "http://127.0.0.1:9/capability/asset.mpd", "http,tcp,crypto"),
+        ] {
+            let mut source = MediaSource::new(input);
+            // Browser hand-offs attach a Referer to every media task, MMS included.
+            source.headers = vec![("Referer".into(), "https://example.org/watch".into())];
+            let request = MediaRequest {
+                source,
+                destination: "out.mkv".into(),
+                duration_limit: Some(Duration::from_secs(2)),
+                selection: Default::default(),
+                overwrite: false,
+            };
+            let info = MediaInfo {
+                kind,
+                is_live: true,
+                is_master: false,
+                duration: None,
+                variant_count: 0,
+                uses_aes128: false,
+                variants: vec![],
+                audio_tracks: vec![],
+                subtitle_tracks: vec![],
+            };
+            let plan = selection::Plan {
+                inputs: vec![input.into()],
+                maps: vec![],
+                subtitle: None,
+                subtitle_language: None,
+                subtitle_input: None,
+                converted: None,
+                text_input: None,
+            };
+            let command = downloader.command(&request, &info, &plan, "matroska", std::path::Path::new("out.part"));
+            let arguments: Vec<_> =
+                command.as_std().get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
+            let position = arguments.iter().position(|argument| argument == "-protocol_whitelist").unwrap();
+            assert_eq!(arguments[position + 1], whitelist, "{input}");
+            // mmsh/mmst consume no `-headers`; FFmpeg rejects the unused option.
+            assert!(
+                !arguments.iter().any(|argument| matches!(argument.as_str(), "-headers" | "-tls_verify")
+                    || argument.contains("example.org")),
+                "{arguments:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn converted_subtitle_document_is_a_loopback_webvtt_input_with_its_own_stream_map() {
+        let downloader = MediaDownloader::new(MediaConfig::default()).unwrap();
+        let request = MediaRequest {
+            source: MediaSource::new("https://example.org/stream.mpd"),
+            destination: "out.mp4".into(),
+            duration_limit: None,
+            selection: Default::default(),
+            overwrite: false,
+        };
+        let info = MediaInfo {
+            kind: MediaKind::Dash,
+            is_live: false,
+            is_master: false,
+            duration: None,
+            variant_count: 0,
+            uses_aes128: false,
+            variants: vec![],
+            audio_tracks: vec![],
+            subtitle_tracks: vec![],
+        };
+        let plan = selection::Plan {
+            inputs: vec!["http://127.0.0.1:9/token/a/asset.mpd".into(), "http://127.0.0.1:9/token/b/asset.vtt".into()],
+            maps: vec!["0:v:0?".into(), "1:s:0".into()],
+            subtitle: Some(SubtitleFormat::Ttml),
+            subtitle_language: Some("zho".into()),
+            subtitle_input: None,
+            converted: None,
+            text_input: Some(1),
+        };
+        let command = downloader.command(&request, &info, &plan, "mp4", std::path::Path::new("out.part"));
+        let arguments: Vec<_> =
+            command.as_std().get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
+        let formats: Vec<_> = arguments
+            .windows(4)
+            .filter(|window| window[0] == "-f" && window[2] == "-i")
+            .map(|window| (window[1].as_str(), window[3].as_str()))
+            .collect();
+        assert_eq!(
+            formats,
+            [("dash", "http://127.0.0.1:9/token/a/asset.mpd"), ("webvtt", "http://127.0.0.1:9/token/b/asset.vtt")]
+        );
+        // The document is fetched like any other input: no file protocol.
+        assert!(arguments.iter().all(|argument| !argument.contains("file")), "{arguments:?}");
+        assert!(arguments.windows(2).any(|pair| pair == ["-c:s", "mov_text"]));
+        assert!(arguments.windows(2).any(|pair| pair == ["-map", "1:s:0"]));
+        assert!(arguments.iter().any(|argument| argument == "language=zho"));
+    }
+
+    #[tokio::test]
+    async fn mms_proxy_applies_to_the_mmsh_relay_and_is_refused_for_raw_tcp() {
+        let network = MediaNetworkConfig {
+            proxy: Some(MediaProxyConfig { url: "http://127.0.0.1:9".into(), bypass: vec![] }),
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        for (transport, address, relayed) in [
+            (MmsTransport::Http, "mms://media.example/live", true),
+            (MmsTransport::Tcp, "mms://media.example/live", false),
+            (MmsTransport::Tcp, "mmsh://media.example/live", true),
+            (MmsTransport::Http, "mmst://media.example/live", false),
+        ] {
+            let config = MediaConfig { mms_transport: transport, ..Default::default() };
+            let proxied = MediaDownloader::new_with_network(config.clone(), network.clone()).unwrap();
+            let inspected = proxied.inspect(&MediaSource::new(address), &cancel).await;
+            if relayed {
+                assert_eq!(inspected.unwrap().kind, MediaKind::Mms, "{address}");
+            } else {
+                assert!(matches!(inspected, Err(MediaError::MmsNetworkUnsupported)), "{address}");
+            }
+            // Without a proxy both transports are accepted.
+            let direct = MediaDownloader::new(config).unwrap();
+            assert_eq!(direct.inspect(&MediaSource::new(address), &cancel).await.unwrap().kind, MediaKind::Mms);
+            let login = MediaSessionAuth::new(vec![
+                OriginCredentials::new("http://media.example", Some(MediaAuthorization::Bearer("token".into())), vec![])
+                    .unwrap(),
+            ])
+            .unwrap();
+            assert!(matches!(
+                direct.inspect_with_auth(&MediaSource::new(address), &login, &cancel).await,
+                Err(MediaError::MmsNetworkUnsupported)
+            ));
+        }
     }
 
     #[test]

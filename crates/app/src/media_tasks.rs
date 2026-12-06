@@ -30,6 +30,31 @@ pub struct MediaPreferences {
     pub subtitles: swoop_media::SubtitleConfig,
 }
 
+/// An in-memory credential vault for tests.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct MemoryVault(std::sync::Mutex<std::collections::BTreeMap<String, swoop_core::AuthSecret>>);
+#[cfg(test)]
+impl MemoryVault {
+    pub fn keys(&self) -> Vec<String> {
+        self.0.lock().unwrap().keys().cloned().collect()
+    }
+}
+#[cfg(test)]
+impl swoop_core::CredentialVault for MemoryVault {
+    fn get(&self, key: &str) -> swoop_core::Result<Option<swoop_core::AuthSecret>> {
+        Ok(self.0.lock().unwrap().get(key).cloned())
+    }
+    fn set(&self, key: &str, secret: &swoop_core::AuthSecret) -> swoop_core::Result<()> {
+        self.0.lock().unwrap().insert(key.into(), secret.clone());
+        Ok(())
+    }
+    fn delete(&self, key: &str) -> swoop_core::Result<()> {
+        self.0.lock().unwrap().remove(key);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MediaNetworkMode {
     #[default]
@@ -78,9 +103,22 @@ impl MediaPreferences {
             subtitle: Default::default(),
         }
     }
+    /// Only the command name is set: the executable is looked up, not chosen.
+    pub fn ffmpeg_is_automatic(&self) -> bool {
+        matches!(self.ffmpeg.to_str(), Some("" | "ffmpeg" | "ffmpeg.exe"))
+    }
+    /// The executable to run. A bare command name resolves to an FFmpeg found
+    /// in the usual install locations, because a desktop program does not
+    /// always inherit the `PATH` a terminal has; otherwise the system resolves it.
+    pub fn ffmpeg_executable(&self) -> PathBuf {
+        if !self.ffmpeg_is_automatic() {
+            return self.ffmpeg.clone();
+        }
+        swoop_media::discover_ffmpeg().unwrap_or_else(|| "ffmpeg".into())
+    }
     fn config(&self) -> MediaConfig {
         MediaConfig {
-            ffmpeg_path: self.ffmpeg.clone(),
+            ffmpeg_path: self.ffmpeg_executable(),
             max_concurrent: self.concurrency,
             network_timeout: Duration::from_secs(self.timeout_secs),
             max_manifest_bytes: self.max_manifest_kib.saturating_mul(1024),
@@ -179,7 +217,8 @@ struct History {
 
 enum Update {
     Progress(u64, MediaEvent),
-    Finished(u64, Result<u64, MediaError>, bool),
+    /// On success: output size and, when an overwritten file was kept, its path.
+    Finished(u64, Result<(u64, Option<PathBuf>), MediaError>, bool),
 }
 struct DownloadPlan {
     destination: PathBuf,
@@ -210,6 +249,7 @@ pub struct MediaTasks {
     global_proxy_credentials: Option<swoop_core::ProxyCredentials>,
     manual_proxy_credentials: Option<swoop_core::ProxyCredentials>,
     proxy_snapshot_scope: Option<String>,
+    vault: Arc<dyn swoop_core::CredentialVault>,
     pub network_error: Option<String>,
     session_auth: std::collections::HashMap<u64, MediaSessionAuth>,
     running: std::collections::HashMap<u64, CancellationToken>,
@@ -220,6 +260,36 @@ pub struct MediaTasks {
 
 impl MediaTasks {
     pub fn load(handle: Handle, store: Arc<Store>, registry: TargetRegistry) -> Self {
+        Self::load_with_vault(handle, store, registry, Arc::new(swoop_core::SystemCredentialVault))
+    }
+    /// The vault that keeps a saved manual-proxy password.
+    pub fn credential_vault(&self) -> Arc<dyn swoop_core::CredentialVault> {
+        self.vault.clone()
+    }
+    /// The saved manual-proxy login when its password lives in the credential
+    /// vault. Nothing is read from the vault until a request needs it.
+    fn stored_proxy_credentials(
+        preferences: &MediaPreferences,
+        vault: &Arc<dyn swoop_core::CredentialVault>,
+    ) -> Result<Option<swoop_core::ProxyCredentials>, String> {
+        match preferences
+            .network
+            .proxy_auth
+            .as_ref()
+            .filter(|rule| rule.storage == swoop_core::CredentialStorage::System)
+        {
+            Some(rule) => swoop_core::ProxyCredentials::system(rule.clone(), vault.clone())
+                .map(Some)
+                .map_err(|error| error.to_string()),
+            None => Ok(None),
+        }
+    }
+    pub fn load_with_vault(
+        handle: Handle,
+        store: Arc<Store>,
+        registry: TargetRegistry,
+        vault: Arc<dyn swoop_core::CredentialVault>,
+    ) -> Self {
         let global_network = crate::network_settings::load(&store);
         let (preferences, preferences_load_error): (MediaPreferences, Option<String>) = match store
             .get_setting("media_preferences")
@@ -254,8 +324,17 @@ impl MediaTasks {
             .and_then(FileConflictPolicy::parse)
             .unwrap_or_default();
         let (tx, rx) = mpsc::channel();
+        let (manual_proxy_credentials, credential_error) = match Self::stored_proxy_credentials(&preferences, &vault)
+        {
+            Ok(credentials) => (credentials, None),
+            Err(error) => (None, Some(error)),
+        };
+        let startup_credentials =
+            manual_proxy_credentials.clone().filter(|_| preferences.network_mode == MediaNetworkMode::Manual);
+        let proxy_snapshot_scope =
+            startup_credentials.as_ref().map(|credentials| credentials.cache_scope().to_owned());
         let (downloader, network_snapshot, network_error) =
-            match Self::configured_downloader(&preferences, &global_network, None) {
+            match Self::configured_downloader(&preferences, &global_network, startup_credentials) {
                 Ok((downloader, network)) => (downloader, network, None),
                 Err(error) => (
                     // Inert fallback only satisfies struct initialization;
@@ -265,7 +344,7 @@ impl MediaTasks {
                     Some(error),
                 ),
             };
-        let network_error = preferences_load_error.clone().or(network_error);
+        let network_error = preferences_load_error.clone().or(credential_error).or(network_error);
         Self {
             downloader,
             network_ready: network_error.is_none(),
@@ -273,8 +352,9 @@ impl MediaTasks {
             network_snapshot,
             global_network,
             global_proxy_credentials: None,
-            manual_proxy_credentials: None,
-            proxy_snapshot_scope: None,
+            manual_proxy_credentials,
+            proxy_snapshot_scope,
+            vault,
             network_error,
             session_auth: Default::default(),
             preferences,
@@ -320,6 +400,21 @@ impl MediaTasks {
     }
     pub fn set_preferences_with_proxy(
         &mut self,
+        preferences: MediaPreferences,
+        supplied_credentials: Option<swoop_core::ProxyCredentials>,
+    ) -> Result<(), String> {
+        let supplied = supplied_credentials.clone();
+        let saved = self.apply_preferences(preferences, supplied_credentials);
+        // A password just written to the vault must not outlive a rejected save.
+        if saved.is_err()
+            && let Some(credentials) = supplied
+        {
+            credentials.retire();
+        }
+        saved
+    }
+    fn apply_preferences(
+        &mut self,
         mut preferences: MediaPreferences,
         supplied_credentials: Option<swoop_core::ProxyCredentials>,
     ) -> Result<(), String> {
@@ -354,6 +449,12 @@ impl MediaTasks {
         self.network_ready = true;
         self.preferences_load_error = None;
         self.network_snapshot = network_snapshot;
+        // A replaced or removed login leaves the vault once nothing uses it.
+        if let Some(previous) = self.manual_proxy_credentials.take()
+            && manual_credentials.as_ref().map(|credentials| credentials.rule()) != Some(previous.rule())
+        {
+            previous.retire();
+        }
         self.manual_proxy_credentials = manual_credentials;
         self.proxy_snapshot_scope = scope;
         self.network_error = None;
@@ -547,7 +648,7 @@ impl MediaTasks {
                         },
                     )
                     .await
-                    .map(|r| r.bytes)
+                    .map(|r| (r.bytes, r.retained_backup))
             }
             .await;
             drop(lease);
@@ -829,10 +930,18 @@ impl MediaTasks {
                     if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
                         let name = job.destination.file_name().unwrap_or_default().to_string_lossy().into_owned();
                         match result {
-                            Ok(bytes) => {
+                            Ok((bytes, retained)) => {
                                 job.bytes = bytes;
                                 job.status = MediaStatus::Completed;
-                                notices.push((true, name, String::new(), Some(job.destination.clone())));
+                                // The download is complete; a kept copy of the
+                                // overwritten file is only pointed out.
+                                let kept = retained
+                                    .map(|path| {
+                                        let path = path.display();
+                                        swoop_i18n::trf!("被覆盖的旧文件保留在 {path}")
+                                    })
+                                    .unwrap_or_default();
+                                notices.push((true, name, kept, Some(job.destination.clone())));
                             }
                             // Recovery evidence must remain visible even if cancellation raced publication.
                             Err(error @ MediaError::RecoveryRequired(_)) => {
@@ -982,6 +1091,63 @@ mod tests {
         assert_ne!(restored.proxy_snapshot_scope, original_scope);
     }
     #[test]
+    fn manual_proxy_password_saved_in_the_vault_survives_restart_and_is_removed_with_the_login() {
+        use swoop_core::{AuthSecret, CredentialStorage, ProxyAuthRule, ProxyAuthScheme, ProxyCredentials};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let store = Arc::new(Store::in_memory().unwrap());
+        let vault = Arc::new(MemoryVault::default());
+        let load = || {
+            MediaTasks::load_with_vault(
+                runtime.handle().clone(),
+                store.clone(),
+                TargetRegistry::default(),
+                vault.clone(),
+            )
+        };
+        let endpoint = "http://127.0.0.1:17890";
+        let rule = |user: &str| {
+            ProxyAuthRule::new(endpoint, ProxyAuthScheme::Basic, user.into(), CredentialStorage::System).unwrap()
+        };
+        let secret = |text: &str| AuthSecret::new(text.into()).unwrap();
+        let mut tasks = load();
+        let mut preferences = tasks.preferences.clone();
+        preferences.network_mode = MediaNetworkMode::Manual;
+        preferences.network.proxy = Some(swoop_media::MediaProxyConfig { url: endpoint.into(), bypass: vec![] });
+        let first = ProxyCredentials::store_system(rule("first"), &secret("first-password"), vault.clone()).unwrap();
+        preferences.network.proxy_auth = Some(first.rule().clone());
+        tasks.set_preferences_with_proxy(preferences.clone(), Some(first)).unwrap();
+        let saved = store.get_setting("media_preferences").unwrap().unwrap();
+        assert!(!saved.contains("first-password") && saved.contains(&vault.keys()[0]));
+        drop(tasks);
+        assert_eq!(vault.keys().len(), 1, "closing the program keeps the saved password");
+
+        let mut restored = load();
+        assert!(restored.network_error.is_none(), "{:?}", restored.network_error);
+        assert_eq!(restored.manual_proxy_credentials.as_ref().map(|c| c.rule()), preferences.network.proxy_auth.as_ref());
+        assert!(restored.proxy_snapshot_scope.is_some());
+
+        // Replacing the login stores the new password and drops the old entry.
+        let old_key = vault.keys()[0].clone();
+        let second = ProxyCredentials::store_system(rule("second"), &secret("second-password"), vault.clone()).unwrap();
+        preferences.network.proxy_auth = Some(second.rule().clone());
+        restored.set_preferences_with_proxy(preferences.clone(), Some(second)).unwrap();
+        assert!(vault.keys().len() == 1 && vault.keys()[0] != old_key, "{:?}", vault.keys());
+
+        // A save the store rejects must not leave its password behind.
+        let rejected = ProxyCredentials::store_system(rule("third"), &secret("third-password"), vault.clone()).unwrap();
+        let mut invalid = preferences.clone();
+        invalid.network.proxy_auth = Some(rejected.rule().clone());
+        invalid.default_max_height = Some(0);
+        assert!(restored.set_preferences_with_proxy(invalid, Some(rejected)).is_err());
+        assert_eq!(vault.keys().len(), 1);
+
+        // Turning the login off removes the saved password.
+        preferences.network.proxy_auth = None;
+        restored.set_preferences(preferences).unwrap();
+        assert!(vault.keys().is_empty());
+        assert!(load().manual_proxy_credentials.is_none());
+    }
+    #[test]
     fn authenticated_jobs_persist_only_requirement_and_block_anonymous_restart() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let store = Arc::new(Store::in_memory().unwrap());
@@ -1112,6 +1278,36 @@ mod tests {
         restored.update_file_policy(&engine);
         assert!(restored.network_error.is_some());
         assert!(!restored.network_ready);
+    }
+    #[test]
+    fn a_kept_copy_of_the_overwritten_file_does_not_fail_the_finished_download() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join(".swoop-media-recovery-kept.bak");
+        let store = Arc::new(Store::in_memory().unwrap());
+        let mut tasks = MediaTasks::load(rt.handle().clone(), store, TargetRegistry::default());
+        tasks.jobs.push(MediaJob {
+            id: 1,
+            url: "https://example.test/a.m3u8".into(),
+            headers: vec![],
+            destination: dir.path().join("video.mp4"),
+            duration_secs: None,
+            status: MediaStatus::Downloading,
+            bytes: 0,
+            media_seconds: 0,
+            selection: Default::default(),
+            auth_required: false,
+            speed_limit_bps: 0,
+        });
+        tasks.running.insert(1, CancellationToken::new());
+        tasks.tx.send(Update::Finished(1, Ok((4096, Some(kept.clone()))), false)).unwrap();
+        let notices = tasks.poll();
+        assert_eq!(tasks.jobs[0].status, MediaStatus::Completed);
+        assert_eq!(tasks.jobs[0].bytes, 4096);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].0, "the output is installed");
+        assert!(notices[0].2.contains(kept.to_str().unwrap()));
+        assert_eq!(notices[0].3.as_deref(), Some(dir.path().join("video.mp4").as_path()));
     }
     #[test]
     fn recovery_required_survives_cancellation_and_history_reload() {

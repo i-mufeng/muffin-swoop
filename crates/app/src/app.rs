@@ -820,6 +820,9 @@ impl eframe::App for SwoopApp {
                 });
             }
             if success {
+                if !error.is_empty() {
+                    self.toasts.push_info(name.clone(), error);
+                }
                 match &path {
                     Some(path) => self.toasts.push_completed(swoop_i18n::tr!("媒体下载完成"), name, path.clone()),
                     None => self.toasts.push_info(swoop_i18n::tr!("媒体下载完成"), name),

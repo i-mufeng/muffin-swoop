@@ -67,14 +67,14 @@ fn segment_times(address: &Node, extent: Option<f64>, scale: u64, max: usize) ->
     }
     Ok(output)
 }
-pub(super) async fn collect(fetcher: &mut Fetcher<'_>, source: &str, id: &str, duration: Option<Duration>, live: bool) -> Result<(Vec<Cue>, Option<String>), MediaError> {
-    // Dynamic text needs the same selected A/V live window; never guess its
-    // time origin and emit plausibly timed but shifted subtitles.
-    if live { return Err(MediaError::LiveSubtitlesUnsupported); }
+pub(super) async fn collect(fetcher: &mut Fetcher<'_>, source: &str, id: &str, duration: Option<Duration>) -> Result<(Vec<Cue>, Option<String>), MediaError> {
     let (bytes, mut base) = fetcher.get(network_url(source)?, None).await?;
     let root = xml::parse(std::str::from_utf8(&bytes).map_err(|_| MediaError::InvalidSubtitle)?)?;
     let periods = root.nodes().filter(|node| node.local() == "Period").collect::<Vec<_>>();
     if root.local() != "MPD" || periods.len() != 1 { return Err(MediaError::UnsupportedSubtitle); }
+    // Dynamic text needs the same selected A/V live window; never guess its
+    // time origin and emit plausibly timed but shifted subtitles.
+    if root.attr("type") == Some("dynamic") { return Err(MediaError::LiveSubtitlesUnsupported); }
     let period = periods[0];
     let mut found = vec![];
     for adaptation in period.nodes().filter(|node| node.local() == "AdaptationSet") {
@@ -139,7 +139,7 @@ pub(super) async fn collect(fetcher: &mut Fetcher<'_>, source: &str, id: &str, d
     for resource in resources {
         let (bytes, _) = fetcher.get(resource.url, resource.range).await?;
         let mut converted = if std::str::from_utf8(&bytes).is_ok_and(|text| text.trim_start_matches('\u{feff}').trim_start().starts_with('<')) {
-            let (cues, lang) = ttml::parse(&bytes, fetcher.config, extent)?;
+            let (cues, lang) = ttml::document(&bytes, fetcher.config, extent)?;
             language = language.or(lang);
             cues
         } else {
@@ -150,10 +150,9 @@ pub(super) async fn collect(fetcher: &mut Fetcher<'_>, source: &str, id: &str, d
             for sample in bmff::samples(&bytes, track, fetcher.config.max_cues)? {
                 if track.codec == *b"wvtt" { cues.extend(bmff::webvtt(&sample)?); }
                 else {
-                    let (mut parsed, lang) = ttml::parse(sample.bytes, fetcher.config, Some(sample.end))?;
+                    let (parsed, lang) = ttml::parse_sample(&sample, fetcher.config)?;
                     language = language.or(lang);
-                    for cue in &mut parsed { cue.start_ms = cue.start_ms.max((sample.start * 1000.0).round() as u64); cue.end_ms = cue.end_ms.min((sample.end * 1000.0).round() as u64); }
-                    cues.extend(parsed.into_iter().filter(|cue| cue.end_ms > cue.start_ms));
+                    cues.extend(parsed);
                 }
             }
             cues

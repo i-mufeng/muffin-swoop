@@ -16,7 +16,7 @@
 
 普通 HTTP(S) 下载通过系统 libcurl 的专用代理认证选项发送凭据，代理认证不进入源站请求头。跨站重定向继续使用同一个已授权代理，站点 Authorization、Cookie 和私有请求头仍剥离，跳回原站也不恢复。排除代理的目标既不读取代理密码，也不附带代理认证。HTTPS 代理和 HTTPS 源站均保持证书与主机名校验，不能关闭验证。NTLM、SPNEGO 和当前系统身份按运行库能力检测，不支持时明确失败。Windows 上系统 SSPI 拒绝代理握手（例如代理的 NTLM 质询缺少计算机名）时，错误会注明是代理、SSPI 状态码和处理办法；Windows 的证书吊销检查为尽力而为。两者的细节见 [站点认证](site-auth.md)。
 
-认证代理适用于普通 HTTP(S) 下载和 HLS/DASH 媒体下载。媒体跟随全局时继承同一份凭据，手动代理的密码仅在会话内有效，见 [媒体说明](../crates/media/README.md)。FTP 继承全局代理，或独立指定同一个代理时，沿用这份代理账号：支持 Basic、Digest 和 SOCKS5 用户名/密码，账号只发给代理，不发给 FTP 服务器；NTLM / Negotiate 不支持，FTP 任务会失败并提示改用直连或其他代理，详见 [FTP 说明](ftp.md)。MMS 仍只支持直连。
+认证代理适用于普通 HTTP(S) 下载、HLS/DASH 媒体下载和 MMSH 录制。媒体跟随全局时继承同一份凭据；手动代理的密码默认仅在会话内有效，也可选择保存到系统凭据库，见 [媒体说明](../crates/media/README.md)。FTP 继承全局代理，或独立指定同一个代理时，沿用这份代理账号：支持 Basic、Digest 和 SOCKS5 用户名/密码，账号只发给代理，不发给 FTP 服务器；NTLM / Negotiate 不支持，FTP 任务会失败并提示改用直连或其他代理，详见 [FTP 说明](ftp.md)。MMSH（含默认映射的 `mms://`）经本机中转走同一代理和代理凭据；MMST 是 FFmpeg 直连的裸 TCP，配置了代理时明确拒绝。
 
 验证：
 

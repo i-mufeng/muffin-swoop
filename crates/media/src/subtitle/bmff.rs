@@ -156,13 +156,29 @@ pub(super) fn webvtt(sample: &Sample<'_>) -> Result<Vec<super::Cue>, MediaError>
     Ok(output)
 }
 
-/// Decode the first selected fMP4 input's presentation origin. Encrypted tracks
-/// and edit lists require additional timeline handling and are rejected here.
+/// Media time at which a track's presentation starts. Muxers write one edit to
+/// skip encoder delay or reordering latency, and FFmpeg subtracts it from the
+/// timestamps of fragmented input. Empty or multiple edits are not handled.
+fn edit_start(trak: &[u8]) -> Result<f64, MediaError> {
+    let Some(edts) = boxes(trak)?.into_iter().find(|b| b.kind == *b"edts") else { return Ok(0.0); };
+    let elst = child(edts.data, b"elst")?;
+    if u32_at(elst.data, 4)? != 1 { return Err(MediaError::UnsupportedSubtitle); }
+    let media_time = match elst.data.first() {
+        Some(0) => i64::from(u32_at(elst.data, 12)? as i32),
+        Some(1) => u64_at(elst.data, 16)? as i64,
+        _ => return Err(MediaError::InvalidSubtitle),
+    };
+    if media_time < 0 { return Err(MediaError::UnsupportedSubtitle); }
+    Ok(media_time as f64)
+}
+
+/// Presentation origin of the first selected fMP4 input, as FFmpeg sees it:
+/// the earliest sample time of any track, after that track's edit.
 pub(super) fn media_timestamp(init: &[u8], fragment: &[u8]) -> Result<f64, MediaError> {
     let moov = child(init, b"moov")?;
     let mut earliest: Option<f64> = None;
     for trak in boxes(moov.data)?.into_iter().filter(|b| b.kind == *b"trak") {
-        if boxes(trak.data)?.iter().any(|b| b.kind == *b"edts") { return Err(MediaError::UnsupportedSubtitle); }
+        let edit = edit_start(trak.data)?;
         let tkhd = child(trak.data, b"tkhd")?;
         let id = u32_at(tkhd.data, if tkhd.data.first() == Some(&1) { 20 } else { 12 })?;
         let mdhd = child(child(trak.data, b"mdia")?.data, b"mdhd")?;
@@ -180,7 +196,7 @@ pub(super) fn media_timestamp(init: &[u8], fragment: &[u8]) -> Result<f64, Media
                 let composition = if flags & 0x800 != 0 { let value = u32_at(trun.data, offset)?; if trun.data.first() == Some(&1) { i64::from(value as i32) } else { i64::from(value) } } else { 0 };
                 let pts = decode as f64 + composition as f64;
                 if pts < 0.0 { return Err(MediaError::UnsupportedSubtitle); }
-                let timestamp = pts / f64::from(timescale);
+                let timestamp = (pts - edit) / f64::from(timescale);
                 earliest = Some(earliest.map_or(timestamp, |previous| previous.min(timestamp)));
             }
         }

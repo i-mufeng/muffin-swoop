@@ -1,5 +1,6 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
     time::Duration,
 };
 
@@ -30,6 +31,96 @@ pub struct MediaInfo {
     pub subtitle_tracks: Vec<SubtitleTrack>,
 }
 
+/// HLS variables (EXT-X-DEFINE). Values can carry tokens: never log or persist them.
+pub(crate) type Variables = HashMap<String, String>;
+
+/// Applies RFC 8216bis variable substitution: NAME/VALUE definitions, IMPORT
+/// from the multivariant playlist and QUERYPARAM from the playlist's own URI.
+/// Returns the playlist without its EXT-X-DEFINE tags and with every
+/// `{$NAME}` reference replaced, plus the variables this playlist defines.
+/// Substitution is not recursive; callers validate the resulting text.
+pub(crate) fn substitute_variables(
+    text: &str,
+    base: &Url,
+    imports: &Variables,
+    limit: usize,
+) -> Result<(String, Variables), MediaError> {
+    let mut variables = Variables::new();
+    let mut output = String::with_capacity(text.len());
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(raw) = trimmed.strip_prefix("#EXT-X-DEFINE:") {
+            let raw = expand(raw, &variables)?;
+            let attrs = attributes(&raw)?;
+            let get = |key| attrs.iter().find(|(name, _)| *name == key).map(|(_, value)| *value);
+            let (name, value) = match (get("NAME"), get("IMPORT"), get("QUERYPARAM")) {
+                (Some(name), None, None) => (name, get("VALUE").ok_or(MediaError::InvalidManifest)?.to_owned()),
+                (None, Some(name), None) => (name, imports.get(name).ok_or(MediaError::InvalidManifest)?.clone()),
+                (None, None, Some(name)) => {
+                    // The raw (still percent-encoded) value stays valid inside a URI.
+                    let value = base
+                        .query()
+                        .into_iter()
+                        .flat_map(|query| query.split('&'))
+                        .filter_map(|pair| pair.split_once('='))
+                        .find(|(key, value)| *key == name && !value.is_empty())
+                        .ok_or(MediaError::InvalidManifest)?
+                        .1;
+                    (name, value.to_owned())
+                }
+                _ => return Err(MediaError::InvalidManifest),
+            };
+            if name.is_empty()
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                || variables.len() >= 256
+                || variables.insert(name.to_owned(), value).is_some()
+            {
+                return Err(MediaError::InvalidManifest);
+            }
+            continue;
+        }
+        if trimmed.contains("{$") && (!trimmed.starts_with('#') || trimmed.starts_with("#EXT")) {
+            output.push_str(&expand(trimmed, &variables)?);
+        } else {
+            output.push_str(line);
+        }
+        output.push('\n');
+        if output.len() > limit {
+            return Err(MediaError::ManifestLimit);
+        }
+    }
+    Ok((output, variables))
+}
+
+fn expand(line: &str, variables: &Variables) -> Result<String, MediaError> {
+    let mut result = String::with_capacity(line.len());
+    let mut remaining = line;
+    while let Some(index) = remaining.find("{$") {
+        let after = &remaining[index + 2..];
+        let name = after.find('}').map(|end| &after[..end]).filter(|name| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        });
+        let Some(name) = name else {
+            // Not a variable reference; keep the text for normal URL validation.
+            result.push_str(&remaining[..index + 2]);
+            remaining = after;
+            continue;
+        };
+        result.push_str(&remaining[..index]);
+        result.push_str(variables.get(name).ok_or(MediaError::InvalidManifest)?);
+        remaining = &after[name.len() + 1..];
+    }
+    result.push_str(remaining);
+    Ok(result)
+}
+
+pub(crate) struct Inspection {
+    pub info: MediaInfo,
+    /// Variables of a multivariant root playlist; media playlists opened
+    /// directly by the download plan import from them.
+    pub imports: Variables,
+}
+
 pub(crate) async fn inspect(
     transport: &crate::network::NetworkTransport,
     config: &MediaConfig,
@@ -37,19 +128,20 @@ pub(crate) async fn inspect(
     headers: HeaderMap,
     auth: &crate::MediaSessionAuth,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<MediaInfo, MediaError> {
-    let mut pending = VecDeque::from([(url, 0usize)]);
+) -> Result<Inspection, MediaError> {
+    let mut pending = VecDeque::from([(url, 0usize, Arc::new(Variables::new()))]);
     let mut seen = HashSet::new();
     let mut root: Option<MediaInfo> = None;
+    let mut root_variables = Variables::new();
     let mut playable = false;
-    while let Some((url, depth)) = pending.pop_front() {
+    while let Some((url, depth, imports)) = pending.pop_front() {
         if !seen.insert(url.clone()) {
             continue;
         }
         if seen.len() > config.max_playlists || depth > 4 {
             return Err(MediaError::ManifestLimit);
         }
-        let mut response = transport.get(url, &headers, auth, cancel).await?;
+        let mut response = transport.get(url.clone(), &headers, auth, cancel).await?;
         if !response.status().is_success() {
             return Err(MediaError::HttpStatus(response.status().as_u16()));
         }
@@ -66,12 +158,15 @@ pub(crate) async fn inspect(
         }
         let text =
             std::str::from_utf8(&bytes).map_err(|_| MediaError::InvalidManifest)?.trim_start_matches('\u{feff}').trim();
-        let (info, children) = if text.starts_with("#EXTM3U") {
-            parse_hls(text, &final_url)?
+        let (info, children, variables) = if text.starts_with("#EXTM3U") {
+            let (text, variables) = substitute_variables(text, &final_url, &imports, config.max_manifest_bytes)?;
+            let (info, children) = parse_hls(&text, &final_url)?;
+            (info, children, variables)
         } else {
-            (parse_dash(text, &final_url)?, Vec::new())
+            (parse_dash(text, &final_url)?, Vec::new(), Variables::new())
         };
         playable |= info.kind == MediaKind::Dash || !info.is_master;
+        let variables = Arc::new(variables);
         if let Some(root) = root.as_mut() {
             if info.kind != MediaKind::Hls {
                 return Err(MediaError::InvalidManifest);
@@ -79,18 +174,50 @@ pub(crate) async fn inspect(
             root.is_live |= info.is_live;
             root.uses_aes128 |= info.uses_aes128;
             root.duration = root.duration.max(info.duration);
+            if text.lines().any(|line| line.trim_start().starts_with("#EXT-X-MAP:")) {
+                mark_fragmented_subtitles(root, &url);
+            }
         } else {
+            if info.is_master {
+                root_variables = variables.as_ref().clone();
+            }
             root = Some(info);
         }
         if pending.len().saturating_add(children.len()).saturating_add(seen.len()) > config.max_playlists {
             return Err(MediaError::ManifestLimit);
         }
-        pending.extend(children.into_iter().map(|url| (url, depth + 1)));
+        pending.extend(children.into_iter().map(|url| (url, depth + 1, variables.clone())));
     }
     if !playable {
         return Err(MediaError::InvalidManifest);
     }
-    root.ok_or(MediaError::InvalidManifest)
+    Ok(Inspection { info: root.ok_or(MediaError::InvalidManifest)?, imports: root_variables })
+}
+
+/// A subtitle rendition whose playlist carries an initialization segment is
+/// fragmented MP4, which FFmpeg's HLS demuxer cannot read as text. HLS allows
+/// WebVTT (`wvtt`) and IMSC1 text (`stpp`) there; IMSC must be declared in the
+/// variant's CODECS, so that attribute tells the two apart for display. The
+/// conversion itself reads the codec from the initialization segment.
+fn mark_fragmented_subtitles(root: &mut MediaInfo, playlist: &Url) {
+    let MediaInfo { subtitle_tracks, variants, .. } = root;
+    for track in subtitle_tracks {
+        if !matches!(&track.locator, SubtitleLocator::Hls { uri, .. } if uri == playlist.as_str()) {
+            continue;
+        }
+        let codecs = variants
+            .iter()
+            .filter(|variant| variant.subtitle_group == track.group)
+            .filter_map(|variant| variant.codecs.as_deref())
+            .flat_map(|codecs| codecs.split(','))
+            .map(str::trim)
+            .find(|codec| codec.starts_with("stpp"));
+        (track.format, track.codecs) = match codecs {
+            Some(codec) if codec.contains("im1i") => (SubtitleFormat::Unsupported, Some(codec.to_owned())),
+            Some(codec) => (SubtitleFormat::Ttml, Some(codec.to_owned())),
+            None => (SubtitleFormat::Mp4WebVtt, Some("wvtt".into())),
+        };
+    }
 }
 
 fn resolve(base: &Url, value: &str) -> Result<Url, MediaError> {
@@ -156,6 +283,14 @@ pub(crate) fn parse_hls(text: &str, base: &Url) -> Result<(MediaInfo, Vec<Url>),
         if line == "#EXT-X-ENDLIST" {
             ended = true;
         }
+        // A delta update omits segments and is only sent on request; variables
+        // must have been substituted by the caller before parsing.
+        if line.starts_with("#EXT-X-SKIP:") {
+            return Err(MediaError::UnsupportedGatewayMedia);
+        }
+        if line.starts_with("#EXT-X-DEFINE:") {
+            return Err(MediaError::InvalidManifest);
+        }
         if let Some(duration) = line.strip_prefix("#EXTINF:") {
             let duration =
                 duration.split(',').next().unwrap_or("").parse::<f64>().map_err(|_| MediaError::InvalidManifest)?;
@@ -168,7 +303,9 @@ pub(crate) fn parse_hls(text: &str, base: &Url) -> Result<(MediaInfo, Vec<Url>),
             }
         }
         if let Some((tag, raw)) = line.split_once(':').filter(|(tag, _)| tag.starts_with("#EXT-X-")) {
-            // Only these tags have attribute lists containing resource URIs.
+            // Only these tags have attribute lists containing resources that are
+            // fetched. Low-latency parts, preload hints and rendition reports
+            // are never requested: full segments are recorded instead.
             if matches!(
                 tag,
                 "#EXT-X-KEY"
@@ -176,9 +313,6 @@ pub(crate) fn parse_hls(text: &str, base: &Url) -> Result<(MediaInfo, Vec<Url>),
                     | "#EXT-X-MAP"
                     | "#EXT-X-MEDIA"
                     | "#EXT-X-I-FRAME-STREAM-INF"
-                    | "#EXT-X-PART"
-                    | "#EXT-X-PRELOAD-HINT"
-                    | "#EXT-X-RENDITION-REPORT"
                     | "#EXT-X-STREAM-INF"
             ) {
                 let attrs = attributes(raw)?;
@@ -224,7 +358,7 @@ pub(crate) fn parse_hls(text: &str, base: &Url) -> Result<(MediaInfo, Vec<Url>),
                             locator: SubtitleLocator::Hls { master: base.to_string(), name, uri: uri.to_string() },
                         });
                     }
-                    if matches!(tag, "#EXT-X-MEDIA" | "#EXT-X-I-FRAME-STREAM-INF" | "#EXT-X-RENDITION-REPORT") {
+                    if matches!(tag, "#EXT-X-MEDIA" | "#EXT-X-I-FRAME-STREAM-INF") {
                         children.push(uri);
                     }
                 }
@@ -367,6 +501,15 @@ fn parse_dash(text: &str, base: &Url) -> Result<MediaInfo, MediaError> {
                                 SubtitleFormat::Ass
                             } else if codecs.as_deref().is_some_and(|codec| codec == "tx3g" || codec == "mov_text") {
                                 SubtitleFormat::MovText
+                            } else if codecs.as_deref().is_some_and(|codec| codec.contains("im1i")) {
+                                // IMSC image profile: bitmaps, nothing to convert to text.
+                                SubtitleFormat::Unsupported
+                            } else if mime == "application/ttml+xml"
+                                || codecs.as_deref().is_some_and(|codec| codec.starts_with("stpp"))
+                            {
+                                SubtitleFormat::Ttml
+                            } else if codecs.as_deref().is_some_and(|codec| codec.starts_with("wvtt")) {
+                                SubtitleFormat::Mp4WebVtt
                             } else {
                                 SubtitleFormat::Unsupported
                             };
@@ -535,15 +678,24 @@ mod tests {
             "<MPD><Period>",
             "<AdaptationSet contentType=\"text\" mimeType=\"text/vtt\" lang=\"eng\"><Representation id=\"vtt\"><BaseURL>en.vtt</BaseURL></Representation></AdaptationSet>",
             "<AdaptationSet contentType=\"text\" mimeType=\"application/mp4\" lang=\"zho\"><Representation id=\"text\" codecs=\"tx3g\"/></AdaptationSet>",
-            "<AdaptationSet contentType=\"text\" mimeType=\"application/mp4\"><Representation id=\"ttml\" codecs=\"stpp\"/><Representation id=\"boxed-vtt\" codecs=\"wvtt\"/></AdaptationSet>",
+            "<AdaptationSet contentType=\"text\" mimeType=\"application/mp4\"><Representation id=\"ttml\" codecs=\"stpp.ttml.im1t\"/><Representation id=\"boxed-vtt\" codecs=\"wvtt\"/></AdaptationSet>",
+            "<AdaptationSet mimeType=\"application/ttml+xml\" lang=\"eng\"><Representation id=\"sidecar\"><BaseURL>en.ttml</BaseURL></Representation></AdaptationSet>",
+            "<AdaptationSet contentType=\"text\" mimeType=\"application/mp4\"><Representation id=\"bitmap\" codecs=\"stpp.ttml.im1i\"/><Representation id=\"unknown\" codecs=\"dvbs\"/></AdaptationSet>",
             "</Period></MPD>"
         );
         let info = parse_dash(xml, &base()).unwrap();
         assert_eq!(
             info.subtitle_tracks.iter().map(|track| track.format).collect::<Vec<_>>(),
-            [SubtitleFormat::WebVtt, SubtitleFormat::MovText, SubtitleFormat::Unsupported, SubtitleFormat::Unsupported]
-        );
-        assert_eq!(info.subtitle_tracks[1].language.as_deref(), Some("zho"));
+            [
+                SubtitleFormat::WebVtt,
+                SubtitleFormat::MovText,
+                SubtitleFormat::Ttml,
+                SubtitleFormat::Mp4WebVtt,
+                SubtitleFormat::Ttml,
+                SubtitleFormat::Unsupported,
+                SubtitleFormat::Unsupported
+            ]
+        );        assert_eq!(info.subtitle_tracks[1].language.as_deref(), Some("zho"));
         assert!(matches!(
             parse_dash(&xml.replace("<BaseURL>", "<ContentProtection/><BaseURL>"), &base()),
             Err(MediaError::ProtectedMedia)
