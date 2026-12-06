@@ -181,6 +181,10 @@ pub struct MediaWindow {
     info: Option<MediaInfo>,
     inspection: Option<Inspection>,
     preferences: Option<MediaPreferences>,
+    /// FFmpeg found on this machine, looked up once each time the settings open.
+    ffmpeg_detected: Option<Option<std::path::PathBuf>>,
+    /// A running "choose FFmpeg" file dialog.
+    ffmpeg_pick: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     pending: std::collections::VecDeque<(swoop_media::MediaSource, std::path::PathBuf)>,
     login: LoginForm,
     reauthenticate: Option<(u64, LoginForm)>,
@@ -204,6 +208,8 @@ impl Default for MediaWindow {
             info: None,
             inspection: None,
             preferences: None,
+            ffmpeg_detected: None,
+            ffmpeg_pick: None,
             pending: Default::default(),
             login: Default::default(),
             reauthenticate: None,
@@ -211,6 +217,14 @@ impl Default for MediaWindow {
     }
 }
 impl MediaWindow {
+    /// Expands the settings panel on a copy of the saved preferences.
+    pub fn open_settings(&mut self, ctx: &egui::Context, preferences: &MediaPreferences) {
+        self.proxy_login = super::media_proxy::ProxyLoginForm::from_preferences(preferences);
+        self.preferences = Some(preferences.clone());
+        self.ffmpeg_detected = None;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(REVEAL_SETTINGS), true));
+    }
+
     fn clear_inspection(&mut self) {
         if let Some(inspection) = self.inspection.take() {
             inspection.cancel.cancel();
@@ -336,6 +350,30 @@ fn subtitle_label(selection: &SubtitleSelection, info: Option<&MediaInfo>) -> St
             })
             .unwrap_or_else(|| swoop_i18n::tr!("指定字幕").into()),
     }
+}
+
+/// Opens the system file dialog off the UI thread; `None` is sent on cancel.
+fn pick_ffmpeg(ctx: &egui::Context) -> Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::Builder::new()
+        .name("swoop-ffmpeg-pick".into())
+        .spawn(move || {
+            let mut dialog = rfd::AsyncFileDialog::new().set_title(swoop_i18n::tr!("选择 FFmpeg 可执行文件"));
+            if cfg!(windows) {
+                dialog = dialog.add_filter("FFmpeg", &["exe"]);
+            }
+            let picked = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .and_then(|runtime| runtime.block_on(dialog.pick_file()))
+                .map(|file| file.path().to_path_buf());
+            let _ = tx.send(picked);
+            ctx.request_repaint();
+        })
+        .ok()
+        .map(|_| rx)
 }
 
 fn legacy_mms(raw: &str) -> bool {
@@ -554,7 +592,9 @@ impl SwoopApp {
                                     for track in
                                         info.subtitle_tracks_for(&self.media_window.selection.video).unwrap_or_default()
                                     {
-                                        let supported = track.format != SubtitleFormat::Unsupported;
+                                        // Converted formats need a fixed start time, which live media lacks.
+                                        let supported = track.format != SubtitleFormat::Unsupported
+                                            && !(info.is_live && track.format.is_converted());
                                         let label = format!(
                                             "{} · {}{}",
                                             track.name,
@@ -640,11 +680,62 @@ impl SwoopApp {
                                     ui,
                                     |ui| {
                                         ui.label("FFmpeg");
-                                        let mut executable = preferences.ffmpeg.display().to_string();
-                                        if ui.add(TextEdit::singleline(&mut executable).desired_width(460.0)).changed()
-                                        {
-                                            preferences.ffmpeg = executable.into();
-                                        }
+                                        ui.horizontal(|ui| {
+                                            if let Some(picked) = self
+                                                .media_window
+                                                .ffmpeg_pick
+                                                .as_ref()
+                                                .and_then(|pick| pick.try_recv().ok())
+                                            {
+                                                self.media_window.ffmpeg_pick = None;
+                                                if let Some(path) = picked {
+                                                    preferences.ffmpeg = path;
+                                                }
+                                            }
+                                            // 留空即自动检测；占位文字就是实际会用到的那个可执行文件
+                                            let detected = self
+                                                .media_window
+                                                .ffmpeg_detected
+                                                .get_or_insert_with(swoop_media::discover_ffmpeg);
+                                            let hint = match detected {
+                                                Some(path) => {
+                                                    format!("{}{}", swoop_i18n::tr!("自动检测："), path.display())
+                                                }
+                                                None => swoop_i18n::tr!("未检测到 FFmpeg，请填写或选择路径").to_owned(),
+                                            };
+                                            let mut executable = if preferences.ffmpeg_is_automatic() {
+                                                String::new()
+                                            } else {
+                                                preferences.ffmpeg.display().to_string()
+                                            };
+                                            let mut field = ui.add(
+                                                TextEdit::singleline(&mut executable)
+                                                    .hint_text(hint.as_str())
+                                                    .desired_width(424.0),
+                                            );
+                                            // 路径常比输入框长，悬停时给出完整内容
+                                            if executable.is_empty() {
+                                                field = field.on_hover_text(hint);
+                                            }
+                                            if field.changed() {
+                                                preferences.ffmpeg = if executable.trim().is_empty() {
+                                                    "ffmpeg".into()
+                                                } else {
+                                                    executable.into()
+                                                };
+                                            }
+                                            if super::icon_button(
+                                                ui,
+                                                &p,
+                                                egui_phosphor::regular::FOLDER_OPEN,
+                                                swoop_i18n::tr!("选择 FFmpeg 可执行文件"),
+                                            )
+                                            .clicked()
+                                                && self.media_window.ffmpeg_pick.is_none()
+                                            {
+                                                self.media_window.ffmpeg_pick = pick_ffmpeg(ui.ctx());
+                                            }
+                                        });
                                         ui.end_row();
                                         ui.label(swoop_i18n::tr!("媒体网络"));
                                         egui::ComboBox::from_id_salt("media_network_mode")
@@ -699,7 +790,7 @@ impl SwoopApp {
                                                 .as_ref()
                                                 .map(|p| p.url.as_str())
                                                 .unwrap_or_default();
-                                            self.media_window.proxy_login.ui(ui, endpoint);
+                                            self.media_window.proxy_login.ui(ui, &p, endpoint);
                                         }
                                         ui.label(swoop_i18n::tr!("媒体总限速"));
                                         rate_control(ui, &mut preferences.network.speed_limit_bps);
@@ -1014,10 +1105,7 @@ impl SwoopApp {
                     if settings_open {
                         self.media_window.preferences = None;
                     } else {
-                        self.media_window.proxy_login =
-                            super::media_proxy::ProxyLoginForm::from_preferences(&self.media_tasks.preferences);
-                        self.media_window.preferences = Some(self.media_tasks.preferences.clone());
-                        ui.data_mut(|d| d.insert_temp(egui::Id::new(REVEAL_SETTINGS), true));
+                        self.media_window.open_settings(ui.ctx(), &self.media_tasks.preferences);
                     }
                 }
             });
@@ -1186,7 +1274,8 @@ impl SwoopApp {
             self.media_window.rate_editor = None;
         }
         if save_preferences && let Some(mut preferences) = self.media_window.preferences.clone() {
-            let saved = self.media_window.proxy_login.apply(&mut preferences).and_then(|credentials| {
+            let vault = self.media_tasks.credential_vault();
+            let saved = self.media_window.proxy_login.apply(&mut preferences, vault).and_then(|credentials| {
                 if credentials.is_some() {
                     self.media_tasks.set_preferences_with_proxy(preferences, credentials)
                 } else {

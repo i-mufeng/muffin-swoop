@@ -169,6 +169,55 @@ impl ProxyCredentials {
         let runtime = AuthRuntime { proxy_secret: Some(Arc::new(password)), ..Default::default() };
         Ok(Self { rule, runtime })
     }
+    /// Saves `password` in `vault` under a new reference and binds the rule to
+    /// it. The returned handle's rule carries that reference and can be
+    /// persisted; the password itself only lives in the vault. The vault call
+    /// is synchronous and may ask the OS to unlock.
+    pub fn store_system(
+        mut rule: ProxyAuthRule,
+        password: &AuthSecret,
+        vault: Arc<dyn super::CredentialVault>,
+    ) -> Result<Self> {
+        if rule.storage != CredentialStorage::System {
+            return Err(Error::Authentication("只有系统凭据库方式可以保存代理密码".into()));
+        }
+        rule.credential_ref = None;
+        rule.validate()?;
+        rule.check_capability()?;
+        if rule.scheme == ProxyAuthScheme::Socks5 && !(1..=255).contains(&password.expose().len()) {
+            return Err(Error::Authentication("SOCKS5 密码需为 1–255 字节".into()));
+        }
+        let key = super::new_credential_ref(&rule.endpoint);
+        vault.set(&key, password)?;
+        rule.credential_ref = Some(key);
+        Self::system(rule, vault)
+    }
+    /// Rebinds a persisted system-storage rule to its vault entry. The password
+    /// is read from the vault when a request first needs it.
+    pub fn system(rule: ProxyAuthRule, vault: Arc<dyn super::CredentialVault>) -> Result<Self> {
+        if rule.storage != CredentialStorage::System {
+            return Err(Error::Authentication("代理凭据不是系统凭据库方式".into()));
+        }
+        rule.validate()?;
+        rule.check_capability()?;
+        let key = rule
+            .credential_ref
+            .clone()
+            .ok_or_else(|| Error::Authentication("代理系统凭据引用缺失，请重新保存密码".into()))?;
+        let runtime = AuthRuntime {
+            vault: vault.clone(),
+            proxy_lease: Some(Arc::new(VaultLease::new(key, vault))),
+            ..Default::default()
+        };
+        Ok(Self { rule, runtime })
+    }
+    /// Deletes the vault entry once every clone of this handle, including the
+    /// ones held by requests still in flight, has been dropped.
+    pub fn retire(&self) {
+        if let Some(lease) = &self.runtime.proxy_lease {
+            lease.retire();
+        }
+    }
     pub fn rule(&self) -> &ProxyAuthRule {
         &self.rule
     }
