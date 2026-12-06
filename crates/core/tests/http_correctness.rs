@@ -379,6 +379,46 @@ fn a_part_file_shorter_than_the_total_but_holding_all_recorded_bytes_resumes() {
     }
 }
 
+/// Windows：下载中的临时文件是稀疏文件（各区段从高位写入不必先补零），交给用户的是普通文件。
+#[cfg(windows)]
+#[test]
+fn part_files_are_sparse_while_downloading_and_ordinary_once_published() {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let data = Arc::new(body(1024 * 1024, 12));
+    let served = data.clone();
+    let server = serve(move |range, _| {
+        let mut reply = honest(&served, range);
+        if range != Some((0, Some(0))) {
+            reply.pace = Duration::from_millis(20);
+        }
+        reply
+    });
+    let dir = tempfile::tempdir().unwrap();
+    // FAT32、exFAT 等卷不支持稀疏文件，引擎在那里退回普通预分配，下载中的属性无从验证。
+    let probe = dir.path().join("probe");
+    std::fs::write(&probe, b"").unwrap();
+    let sparse_supported = std::process::Command::new("fsutil")
+        .args(["sparse", "setflag"])
+        .arg(&probe)
+        .output()
+        .is_ok_and(|output| output.status.success());
+    std::fs::remove_file(&probe).unwrap();
+    let engine = engine(&rt, 4);
+    let id = add(&engine, &server, dir.path());
+    wait_until("产生进度", || engine.snapshot_one(id).unwrap().downloaded > 64 * 1024);
+    if sparse_supported {
+        let part = std::fs::metadata(dir.path().join("file.bin.swoop")).unwrap();
+        assert_eq!(part.len(), data.len() as u64);
+        assert_ne!(part.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE, 0);
+    }
+    assert_eq!(settled(&engine, id), TaskStatus::Completed);
+    let target = dir.path().join("file.bin");
+    assert_eq!(std::fs::metadata(&target).unwrap().file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE, 0);
+    assert!(std::fs::read(target).unwrap() == *data);
+}
+
 /// 关闭“自动续传”只影响上次正在下载的任务；停着等定时启动的队列，成员仍要随队列启动。
 #[test]
 fn without_auto_resume_tasks_waiting_in_a_stopped_queue_still_start_with_their_queue() {

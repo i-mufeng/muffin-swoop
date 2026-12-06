@@ -35,7 +35,7 @@ curl = { version = "0.4", features = ["force-system-lib-on-osx"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security_Credentials"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security_Credentials", "Win32_System_IO", "Win32_System_Ioctl"] }
 
 [target.'cfg(windows)'.dependencies.curl]
 version = "0.4"

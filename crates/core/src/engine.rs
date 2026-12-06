@@ -1362,6 +1362,11 @@ async fn run_task(
         && let Some(size) = info.size
         && file.metadata()?.len() != size
     {
+        // 各连接从自己的区段起点写入；Windows 上先标成稀疏文件，高位写入才不用同步补零前面的空洞。
+        // 不支持稀疏文件的卷（FAT32、exFAT）照旧整块预分配。
+        if let Err(error) = crate::platform::set_sparse(&file, true) {
+            tracing::debug!(task = id.0, "无法使用稀疏文件，按普通方式预分配: {error}");
+        }
         // 失败原因（磁盘空间不足、FAT32 单文件 4 GB 上限等）原样带给用户；腾出空间后可直接继续。
         file.set_len(size).map_err(|error| {
             std::io::Error::new(error.kind(), format!("无法为下载预留 {size} 字节的磁盘空间: {error}"))
@@ -1429,6 +1434,10 @@ async fn run_task(
     result?;
     if !shared.segments.lock().unwrap().all_done() {
         return Err(Error::Incomplete);
+    }
+    if !sync_download {
+        // 写满后不再有空洞，交给用户的是普通文件；失败只是留着稀疏属性，不影响内容。
+        let _ = crate::platform::set_sparse(&file, false);
     }
     file.sync_all()?;
     if let Some(total) = shared.total() {
