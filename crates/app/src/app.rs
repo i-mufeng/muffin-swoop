@@ -38,6 +38,8 @@ pub struct SwoopApp {
     /// 详情面板最后展示的任务；收起动画期间 selected 已为 None，靠它继续画
     pub detail_last: Option<TaskId>,
     pub add_dialog: AddDialog,
+    /// 路径输入框旁「浏览」打开的系统选择对话框
+    pub browse: crate::ui::browse::Browse,
     pub show_settings: bool,
     pub default_dir: PathBuf,
     pub limit_enabled: bool,
@@ -192,6 +194,7 @@ impl SwoopApp {
             selected: crate::demo::enabled().then_some(crate::demo::SELECTED),
             detail_last: None,
             add_dialog,
+            browse: Default::default(),
             show_settings: false,
             default_dir: settings.default_dir,
             limit_enabled: settings.speed_limit_on,
@@ -340,6 +343,11 @@ impl SwoopApp {
             }
             Err(error) => self.toasts.push_error(swoop_i18n::tr!("复制失败"), error),
         }
+    }
+
+    /// 本帧来自引擎的任务快照（不含演示模式的假任务）
+    pub(crate) fn engine_tasks(&self) -> &[TaskSnapshot] {
+        &self.tasks[..self.engine_task_count]
     }
 
     /// 当前过滤器 + 搜索词下可见的任务

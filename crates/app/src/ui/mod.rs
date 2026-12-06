@@ -2,6 +2,7 @@
 //! 全部走 `Palette` 令牌，带 120–150ms 的悬停过渡。弹窗骨架在 `dialog`。
 
 pub mod add_dialog;
+pub mod browse;
 pub mod categories;
 pub mod completion;
 pub mod detail;

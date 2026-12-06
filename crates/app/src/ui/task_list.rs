@@ -534,35 +534,20 @@ pub fn reveal_in_file_manager(path: &Path) {
         name.push(swoop_core::PART_SUFFIX);
         std::path::PathBuf::from(name)
     };
-    let file = if path.exists() {
-        Some(path)
+    let target = if path.exists() {
+        path.to_path_buf()
     } else if part.exists() {
-        Some(part.as_path())
+        part
     } else {
-        None
+        path.parent().unwrap_or(path).to_path_buf()
     };
-    #[cfg(target_os = "macos")]
-    {
-        let mut command = std::process::Command::new("open");
-        match file {
-            Some(file) => command.arg("-R").arg(file),
-            None => command.arg(path.parent().unwrap_or(path)),
-        };
-        let _ = command.spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let arg = match file {
-            Some(file) => format!("/select,{}", file.display()),
-            None => path.parent().unwrap_or(path).display().to_string(),
-        };
-        let _ = std::process::Command::new("explorer").arg(arg).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = file;
-        if let Some(dir) = path.parent() {
-            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    // Shell 调用可能要等资源管理器响应，不占界面线程
+    let spawned = std::thread::Builder::new().name("swoop-reveal".into()).spawn(move || {
+        if let Err(error) = crate::completion::reveal(&target) {
+            tracing::warn!(%error, path = %target.display(), "无法在文件管理器中显示");
         }
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "无法启动文件管理器线程");
     }
 }

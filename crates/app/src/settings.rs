@@ -47,7 +47,10 @@ impl AppSettings {
         let flag = |k: &str, default: bool| get(k).map(|v| v == "1").unwrap_or(default);
         Self {
             theme: get("theme").and_then(|v| Mode::parse(&v)).unwrap_or(Mode::Dark),
-            default_dir: get("default_dir").map(PathBuf::from).unwrap_or(fallback_dir),
+            // 旧版可能存下空串、相对路径或未展开的 `~`：静默下载会落到进程工作目录，换回默认下载目录
+            default_dir: get("default_dir")
+                .and_then(|dir| crate::ui::add_dialog::download_dir(&dir).ok())
+                .unwrap_or(fallback_dir),
             progress_style: get("progress_style").and_then(|v| ProgressStyle::parse(&v)).unwrap_or_default(),
             clipboard_watch: flag("clipboard_watch", true),
             auto_resume: flag("auto_resume", true),
@@ -139,6 +142,22 @@ mod tests {
         let restored = AppSettings::load(&reopened, PathBuf::from("unused"));
         assert_eq!(restored.notifications, settings.notifications);
         assert_eq!(restored.connections, 3);
+    }
+
+    #[test]
+    fn stored_default_dir_must_be_an_absolute_path() {
+        let store = Store::in_memory().unwrap();
+        let fallback = std::env::temp_dir().join("swoop-fallback");
+        for broken in ["", "   ", "Downloads", r"..\x"] {
+            store.set_setting("default_dir", broken).unwrap();
+            assert_eq!(AppSettings::load(&store, fallback.clone()).default_dir, fallback, "{broken:?}");
+        }
+        let home = dirs::home_dir().unwrap();
+        store.set_setting("default_dir", "~/Downloads").unwrap();
+        assert_eq!(AppSettings::load(&store, fallback.clone()).default_dir, home.join("Downloads"));
+        let kept = std::env::temp_dir().join("kept");
+        store.set_setting("default_dir", &format!("  {}  ", kept.display())).unwrap();
+        assert_eq!(AppSettings::load(&store, fallback).default_dir, kept);
     }
 
     #[test]

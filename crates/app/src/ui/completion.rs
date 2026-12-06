@@ -74,7 +74,7 @@ impl SwoopApp {
                 .snapshot
                 .as_ref()
                 .is_none_or(|s| s.status == swoop_grabber::ProjectStatus::Complete && s.failed() == 0)
-            && self.engine.snapshot().iter().all(|t| t.status == swoop_core::TaskStatus::Completed)
+            && self.engine_tasks().iter().all(|t| t.status == swoop_core::TaskStatus::Completed)
             && self.media_tasks.jobs.iter().all(|j| j.status == crate::media_tasks::MediaStatus::Completed);
         let action = self.completion.countdown.tick(now, ready, &self.completion.settings);
         if !was_counting && self.completion.countdown.remaining(now).is_some() {
@@ -149,17 +149,26 @@ impl SwoopApp {
                     if let Some(scanner) = &mut editor.settings.scanner {
                         dialog::group(ui, &p, Some(swoop_i18n::tr!("扫描程序")), |ui| {
                             dialog::row_stack(ui, &p, swoop_i18n::tr!("扫描程序"), None, |ui| {
-                                let mut program = scanner.program.to_string_lossy().into_owned();
-                                if ui
-                                    .add(
-                                        super::field(&mut program)
-                                            .desired_width(ui.available_width())
-                                            .hint_text(swoop_i18n::tr!("程序的完整路径")),
-                                    )
-                                    .changed()
-                                {
-                                    scanner.program = program.into();
+                                use super::browse::{self, Field};
+                                if let Some(program) = self.browse.take(Field::Scanner) {
+                                    scanner.program = program;
                                 }
+                                ui.horizontal(|ui| {
+                                    let mut program = scanner.program.to_string_lossy().into_owned();
+                                    if ui
+                                        .add(
+                                            super::field(&mut program)
+                                                .desired_width(ui.available_width() - browse::button_width(ui))
+                                                .hint_text(swoop_i18n::tr!("程序的完整路径")),
+                                        )
+                                        .changed()
+                                    {
+                                        scanner.program = program.into();
+                                    }
+                                    if browse::button(ui, &p, &self.browse, false).clicked() {
+                                        self.browse.file(ui.ctx(), Field::Scanner, &scanner.program);
+                                    }
+                                });
                             });
                             dialog::row_stack(
                                 ui,
