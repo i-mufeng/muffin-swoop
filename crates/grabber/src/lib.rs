@@ -3,17 +3,19 @@ mod css;
 mod html;
 mod manifest;
 mod renderer;
+mod robots;
+mod sitemap;
 mod srcset;
 mod text_encoding;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -24,6 +26,8 @@ use url::Url;
 
 const PRIVATE: &str = ".swoop-grabber";
 const USER_AGENT: &str = "SwoopGrabber/0.1";
+/// Product token matched against robots.txt user-agent lines.
+const ROBOTS_AGENT: &str = "SwoopGrabber";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -50,6 +54,9 @@ pub struct CaptureOptions {
     pub lazy_images: bool,
     /// Removes script elements only; this is not an HTML sanitizer or sandbox.
     pub strip_scripts_from_mirror: bool,
+    /// Pages listed by the start origin's sitemaps (robots.txt `Sitemap:` lines,
+    /// else `/sitemap.xml`), fetched like any other entry.
+    pub sitemaps: bool,
 }
 impl Default for CaptureOptions {
     fn default() -> Self {
@@ -60,6 +67,7 @@ impl Default for CaptureOptions {
             manifests: true,
             lazy_images: true,
             strip_scripts_from_mirror: false,
+            sitemaps: false,
         }
     }
 }
@@ -97,6 +105,56 @@ impl Default for RenderOptions {
             max_network_bytes: 100 * 1024 * 1024,
         }
     }
+}
+
+/// A Chromium-based browser installed in a usual location of this system
+/// (Edge, Chrome or Chromium), for `RenderOptions::executable`.
+pub fn detect_browser() -> Option<PathBuf> {
+    browser_candidates().into_iter().find(|path| path.is_absolute() && path.is_file())
+}
+fn browser_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let roots = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        [r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe", r"Chromium\Application\chrome.exe"]
+            .into_iter()
+            .flat_map(|relative| roots.iter().map(move |root| root.join(relative)))
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut roots = vec![PathBuf::from("/Applications")];
+        roots.extend(std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Applications")));
+        [("Google Chrome.app", "Google Chrome"), ("Microsoft Edge.app", "Microsoft Edge"), ("Chromium.app", "Chromium")]
+            .into_iter()
+            .flat_map(|(app, binary)| roots.iter().map(move |root| root.join(app).join("Contents/MacOS").join(binary)))
+            .collect()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let dirs = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect::<Vec<_>>()).unwrap_or_default();
+        ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"]
+            .into_iter()
+            .flat_map(|name| dirs.iter().map(move |dir| dir.join(name)))
+            .collect()
+    }
+}
+
+/// Upstream proxy for crawl requests and the renderer's HTTPS tunnels. It is
+/// an application network setting, so it is not stored in the project.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpstreamProxy {
+    /// Proxy environment variables, else the operating system's proxy settings.
+    #[default]
+    System,
+    Direct,
+    /// An http, socks5 or socks5h proxy URL and the hosts, domain suffixes or
+    /// IP ranges that bypass it.
+    Manual { url: String, bypass: Vec<String> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -145,7 +203,19 @@ impl Default for GrabberConfig {
     }
 }
 impl GrabberConfig {
+    /// Checks a configuration that is about to be used: structure plus the
+    /// browser executable, which must exist when rendering is enabled.
     fn validate(&self) -> Result<Url> {
+        let start = self.check()?;
+        if self.render.enabled && !self.render.executable.is_file() {
+            return Err(Error::Config(format!("找不到动态渲染浏览器：{}", self.render.executable.display())));
+        }
+        Ok(start)
+    }
+
+    /// Structural checks only. Saved projects are loaded with this so a project
+    /// whose browser moved or was uninstalled can still be opened and edited.
+    fn check(&self) -> Result<Url> {
         let start = canonical(&self.start_url).map_err(Error::Config)?;
         if self.output_dir.as_os_str().is_empty() {
             return Err(Error::Config("请选择输出目录".into()));
@@ -173,7 +243,6 @@ impl GrabberConfig {
         }
         if self.render.enabled
             && (!self.render.executable.is_absolute()
-                || !self.render.executable.is_file()
                 || !(1..=120).contains(&self.render.timeout_secs)
                 || !(100..=60_000).contains(&self.render.virtual_time_ms)
                 || !(1..=64 * 1024 * 1024).contains(&self.render.max_dom_bytes)
@@ -205,6 +274,9 @@ pub struct PageRecord {
     /// Declared by link rel=manifest; not guessed from arbitrary JSON bodies.
     #[serde(default)]
     pub manifest: bool,
+    /// A sitemap file: crawl input only, not written to the mirror.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sitemap: bool,
     pub depth: u32,
     pub state: PageState,
     pub final_url: Option<String>,
@@ -212,6 +284,10 @@ pub struct PageRecord {
     /// 已确认的 HTML/CSS 原始字符集；旧项目默认为重新检查声明。
     #[serde(default)]
     pub encoding: Option<String>,
+    /// Encoding of the page or stylesheet that first referenced this entry. A
+    /// stylesheet without a BOM, HTTP charset or @charset is read with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referrer_encoding: Option<String>,
     pub bytes: u64,
     /// 项目私有对象名，仅哈希字符；不接受网页文件名作为本地路径。
     pub object: Option<String>,
@@ -239,6 +315,10 @@ pub struct ProjectSnapshot {
     pub page_limit_reached: bool,
     pub mirror_dir: Option<PathBuf>,
     pub entry_path: Option<PathBuf>,
+    /// Digest of the entries and options `mirror_dir` was generated from; a run
+    /// with the same digest keeps that mirror instead of writing a new one.
+    #[serde(default)]
+    pub mirror_source: Option<String>,
 }
 impl ProjectSnapshot {
     pub fn downloaded(&self) -> usize {
@@ -249,21 +329,54 @@ impl ProjectSnapshot {
     }
 }
 
+/// Complete state files kept on disk; older ones are removed after each save.
+const KEEP_STATES: usize = 3;
+/// A running crawl persists its state at most this often (and always when it ends).
+const PERSIST_EVERY: Duration = Duration::from_secs(1);
+/// A running crawl publishes progress snapshots at most this often.
+const PUBLISH_EVERY: Duration = Duration::from_millis(100);
+
 pub struct Grabber {
     state: ProjectSnapshot,
     updates: watch::Sender<ProjectSnapshot>,
+    /// URL → position in `state.pages`; kept in step with every push.
+    index: HashMap<String, usize>,
+    /// Pending entries ordered by (depth, position); rebuilt when a run starts.
+    frontier: BTreeSet<(u32, usize)>,
+    persisted: Option<Instant>,
+    published: Option<Instant>,
+    proxy: UpstreamProxy,
 }
 impl Grabber {
+    fn from_state(state: ProjectSnapshot, index: HashMap<String, usize>) -> Self {
+        let (updates, _) = watch::channel(state.clone());
+        Self {
+            state,
+            updates,
+            index,
+            frontier: BTreeSet::new(),
+            persisted: None,
+            published: None,
+            proxy: UpstreamProxy::default(),
+        }
+    }
+
+    /// Proxy used by the following runs.
+    pub fn set_proxy(&mut self, proxy: UpstreamProxy) {
+        self.proxy = proxy;
+    }
+
     /// 含文件系统访问，请在应用后台线程调用。
     pub fn create(mut config: GrabberConfig) -> Result<Self> {
         let start = config.validate()?;
         config.start_url = start.to_string();
         std::fs::create_dir_all(&config.output_dir)?;
-        config.output_dir = config.output_dir.canonicalize()?;
+        config.output_dir = dunce::canonicalize(&config.output_dir)?;
         let private = config.output_dir.join(PRIVATE);
         std::fs::create_dir(&private)
             .map_err(|e| Error::Project(format!("无法创建项目（已有项目请使用 open）：{e}")))?;
         std::fs::create_dir(private.join("objects"))?;
+        let index = HashMap::from([(start.to_string(), 0)]);
         let state = ProjectSnapshot {
             config,
             revision: 0,
@@ -275,34 +388,37 @@ impl Grabber {
             page_limit_reached: false,
             mirror_dir: None,
             entry_path: None,
+            mirror_source: None,
         };
-        let (updates, _) = watch::channel(state.clone());
-        let mut grabber = Self { state, updates };
+        let mut grabber = Self::from_state(state, index);
         grabber.save()?;
         Ok(grabber)
     }
 
     /// 从最近一个完整状态快照恢复；不会改写已有下载文件。
     pub fn open(project_dir: impl AsRef<Path>) -> Result<Self> {
-        let root = project_dir.as_ref().canonicalize()?;
+        // dunce keeps `\\?\` only where Windows needs it, so saved, displayed and
+        // revealed paths stay ordinary drive paths.
+        let root = dunce::canonicalize(project_dir.as_ref())?;
         let private = root.join(PRIVATE);
         ensure_real_dir(&private)?;
         ensure_real_dir(&private.join("objects"))?;
-        let mut snapshots = std::fs::read_dir(&private)?
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let revision = name.strip_prefix("state-")?.strip_suffix(".json")?.parse::<u64>().ok()?;
-                (!entry.file_type().ok()?.is_symlink()).then_some((revision, entry.path()))
-            })
-            .collect::<Vec<_>>();
+        let mut snapshots = state_files(&private)?;
         snapshots.sort_by_key(|(revision, _)| std::cmp::Reverse(*revision));
         let mut state = None;
         for (revision, path) in snapshots {
-            if std::fs::metadata(&path)?.len() > 128 * 1024 * 1024 {
-                continue;
-            }
-            if let Ok(parsed) = serde_json::from_slice::<ProjectSnapshot>(&std::fs::read(path)?)
+            // A running instance prunes old snapshots; one listed above may be gone.
+            let bytes = match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.len() > 128 * 1024 * 1024 => continue,
+                Ok(_) => match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if let Ok(parsed) = serde_json::from_slice::<ProjectSnapshot>(&bytes)
                 && parsed.revision == revision
             {
                 state = Some(parsed);
@@ -311,7 +427,11 @@ impl Grabber {
         }
         let mut state = state.ok_or_else(|| Error::Project("没有可恢复的完整状态快照".into()))?;
         state.config.output_dir = root;
-        state.config.validate()?;
+        state.config.check()?;
+        // Projects saved before dunce stored verbatim `\\?\` mirror paths.
+        for path in [&mut state.mirror_dir, &mut state.entry_path].into_iter().flatten() {
+            *path = dunce::simplified(path).to_path_buf();
+        }
         if state.mirror_dir.as_ref().is_some_and(|path| !path.starts_with(&state.config.output_dir)) {
             state.mirror_dir = None;
             state.entry_path = None;
@@ -326,10 +446,10 @@ impl Grabber {
         if state.pages.len() > state.config.max_pages {
             return Err(Error::Project("任务条目超过配置上限".into()));
         }
-        let mut seen = HashSet::new();
-        for page in &mut state.pages {
+        let mut index = HashMap::with_capacity(state.pages.len());
+        for (position, page) in state.pages.iter_mut().enumerate() {
             let parsed = canonical(&page.url).map_err(Error::Project)?;
-            if parsed.as_str() != page.url || !seen.insert(page.url.clone()) {
+            if parsed.as_str() != page.url || index.insert(page.url.clone(), position).is_some() {
                 return Err(Error::Project("状态含不规范或重复 URL".into()));
             }
             if page.state == PageState::Downloaded
@@ -341,8 +461,7 @@ impl Grabber {
         if state.status == ProjectStatus::Running {
             state.status = ProjectStatus::Ready;
         }
-        let (updates, _) = watch::channel(state.clone());
-        Ok(Self { state, updates })
+        Ok(Self::from_state(state, index))
     }
 
     pub fn snapshot(&self) -> ProjectSnapshot {
@@ -362,15 +481,13 @@ impl Grabber {
             return Err(Error::Project("项目已被其他实例更新，请重新打开后导入快照".into()));
         }
         let url = canonical(url).map_err(Error::Config)?;
-        let start = self.state.config.validate()?;
+        let start = self.state.config.check()?;
         if !allowed_url(&self.state.config, &start, &url) {
             return Err(Error::Config("快照 URL 超出项目允许范围或被排除".into()));
         }
-        let index = self
-            .state
-            .pages
-            .iter()
-            .position(|page| page.url == url.as_str())
+        let index = *self
+            .index
+            .get(url.as_str())
             .ok_or_else(|| Error::Config("先将该页面加入项目；快照仅可替换已有页面条目".into()))?;
         let bytes = html.as_bytes();
         if bytes.is_empty() || bytes.len() as u64 > self.state.config.max_file_bytes {
@@ -425,11 +542,17 @@ impl Grabber {
             return Err(Error::Project("项目已被其他实例更新，请重新打开后调整配置".into()));
         }
         config.validate()?;
-        if canonical(&config.start_url).map_err(Error::Config)?.as_str() != self.state.config.start_url
-            || config.output_dir.canonicalize()? != self.state.config.output_dir
-            || config.max_pages < self.state.pages.len()
-        {
-            return Err(Error::Config("已有项目不能改变起始网址/目录，页数上限不能小于现有条目".into()));
+        if canonical(&config.start_url).map_err(Error::Config)?.as_str() != self.state.config.start_url {
+            return Err(Error::Config(format!("已有项目的起始网址不能改为其他网址（项目为 {}）", self.state.config.start_url)));
+        }
+        if dunce::canonicalize(&config.output_dir).ok().as_ref() != Some(&self.state.config.output_dir) {
+            return Err(Error::Config(format!(
+                "已有项目的目录不能更改（项目位于 {}）",
+                self.state.config.output_dir.display()
+            )));
+        }
+        if config.max_pages < self.state.pages.len() {
+            return Err(Error::Config(format!("页面与资源上限不能小于项目现有的 {} 个条目", self.state.pages.len())));
         }
         config.start_url = self.state.config.start_url.clone();
         config.output_dir = self.state.config.output_dir.clone();
@@ -450,16 +573,40 @@ impl Grabber {
     pub async fn run(&mut self, cancel: CancellationToken) -> Result<ProjectSnapshot> {
         let _lock = project_lock(&self.private())?;
         // 取得独占锁后重新载入，防止旧实例在另一实例完成后重置预算/重复抓取。
-        self.state = Self::open(&self.state.config.output_dir)?.state;
+        let reopened = Self::open(&self.state.config.output_dir)?;
+        self.state = reopened.state;
+        self.index = reopened.index;
         let config = self.state.config.clone();
         let start = config.validate()?;
-        let client = Client::builder()
+        let mut client = Client::builder()
             .user_agent(USER_AGENT)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(config.request_timeout_secs))
-            .build()
-            .map_err(|error| Error::Config(error.to_string()))?;
+            .timeout(Duration::from_secs(config.request_timeout_secs));
+        let tunnel = match &self.proxy {
+            UpstreamProxy::System => Some(hyper_util::client::proxy::matcher::Matcher::from_system()),
+            UpstreamProxy::Direct => {
+                client = client.no_proxy();
+                None
+            }
+            UpstreamProxy::Manual { url, bypass } => {
+                let bypass = bypass.join(",");
+                let proxy = reqwest::Proxy::all(url.as_str())
+                    .map_err(|error| Error::Config(format!("代理地址无效：{error}")))?
+                    .no_proxy(reqwest::NoProxy::from_string(&bypass));
+                client = client.no_proxy().proxy(proxy);
+                Some(hyper_util::client::proxy::matcher::Matcher::builder().all(url.as_str()).no(bypass).build())
+            }
+        };
+        let client = client.build().map_err(|error| Error::Config(error.to_string()))?;
+        // Browser profiles of this project. Any left by an interrupted run are
+        // removed now that this run holds the project lock; files a stray
+        // process still holds are retried by the next run.
+        let profiles = render_profiles(&config.output_dir);
+        let _ = std::fs::remove_dir_all(&profiles);
+        let _remove_profiles = RemoveWhenEmpty(profiles.clone());
         let stop = cancel.child_token();
+        // Whatever way run() ends, in-flight fetches and renderer proxies stop with it.
+        let _stop_on_exit = stop.clone().drop_guard();
         let context = Arc::new(Context {
             config,
             start,
@@ -469,6 +616,10 @@ impl Grabber {
             rendered_used: AtomicU64::new(self.state.rendered_network_bytes),
             limited: AtomicBool::new(false),
             robots: Mutex::new(HashMap::new()),
+            pace: Default::default(),
+            renders: tokio::sync::Semaphore::new(renderer::MAX_RENDERS),
+            profiles,
+            tunnel,
         });
         for page in &mut self.state.pages {
             if page.source == PageSource::Network
@@ -498,54 +649,69 @@ impl Grabber {
             }
             let bytes = verified_object(&self.private(), &page)?;
             let kind = text_kind(&page).expect("filtered text resource");
-            let html = kind == TextKind::Html;
-            let (text, _) = text_encoding::decode(&bytes, page.encoding.as_deref(), html).map_err(Error::Project)?;
+            let (text, encoding) =
+                resource_text(kind, &bytes, page.encoding.as_deref(), None, context.config.max_file_bytes)
+                    .map_err(Error::Project)?;
             self.discover(
                 &text,
                 &canonical(page.final_url.as_deref().unwrap_or(&page.url)).map_err(Error::Project)?,
                 page.depth,
                 kind,
+                &encoding,
                 &context,
             )?;
         }
+        if context.config.capture.sitemaps && !cancel.is_cancelled() {
+            self.seed_sitemaps(&context).await;
+        }
         self.state.status = ProjectStatus::Running;
         self.save()?;
+        self.frontier = self
+            .state
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| page.state == PageState::Pending)
+            .map(|(index, page)| (page.depth, index))
+            .collect();
+        // Breadth first: an entry starts only when nothing shallower is still in
+        // flight, so a page is expanded at its smallest depth. Within a depth the
+        // workers stay busy instead of waiting for the slowest of a batch.
+        let mut jobs = tokio::task::JoinSet::new();
+        let mut in_flight = HashMap::<usize, u32>::new();
         loop {
-            if cancel.is_cancelled() || context.limited.load(Ordering::Acquire) {
-                break;
-            }
-            let Some(depth) =
-                self.state.pages.iter().filter(|page| page.state == PageState::Pending).map(|page| page.depth).min()
-            else {
-                break;
-            };
-            let indices = self
-                .state
-                .pages
-                .iter()
-                .enumerate()
-                .filter(|(_, page)| page.state == PageState::Pending && page.depth == depth)
-                .map(|(index, _)| index)
-                .take(context.config.concurrency)
-                .collect::<Vec<_>>();
-            let mut jobs = tokio::task::JoinSet::new();
-            for index in indices {
+            while !cancel.is_cancelled()
+                && !context.limited.load(Ordering::Acquire)
+                && in_flight.len() < context.config.concurrency
+                && let Some(&(depth, index)) = self.frontier.first()
+                && in_flight.values().all(|running| *running >= depth)
+            {
+                self.frontier.pop_first();
+                in_flight.insert(index, depth);
                 let ctx = context.clone();
                 let url = self.state.pages[index].url.clone();
                 jobs.spawn(async move { (index, fetch(&ctx, &url).await) });
             }
-            while let Some(result) = jobs.join_next().await {
-                let (index, result) = result.map_err(|error| Error::Project(format!("抓取任务中断：{error}")))?;
-                match result {
-                    Ok(fetched) => self.accept(index, fetched, &context)?,
-                    Err(FetchError::Cancelled) => {}
-                    Err(FetchError::Denied(error)) => self.state.pages[index].state = PageState::Skipped(error),
-                    Err(FetchError::Failed(error)) => self.state.pages[index].state = PageState::Failed(error),
+            let Some(result) = jobs.join_next().await else {
+                break;
+            };
+            let (index, result) = result.map_err(|error| Error::Project(format!("抓取任务中断：{error}")))?;
+            in_flight.remove(&index);
+            match result {
+                Ok(fetched) => self.accept(index, fetched, &context)?,
+                Err(FetchError::Cancelled) => {}
+                Err(FetchError::Denied(error)) => self.state.pages[index].state = PageState::Skipped(error),
+                // A sitemap the site does not offer (often the guessed /sitemap.xml) is not a failure.
+                Err(FetchError::Missing(error)) if self.state.pages[index].sitemap => {
+                    self.state.pages[index].state = PageState::Skipped(format!("站点未提供该站点地图（{error}）"));
                 }
-                self.state.received_bytes = context.used.load(Ordering::Acquire);
-                self.state.rendered_network_bytes = context.rendered_used.load(Ordering::Acquire);
-                self.save()?;
+                Err(FetchError::Failed(error) | FetchError::Missing(error)) => {
+                    self.state.pages[index].state = PageState::Failed(error);
+                }
             }
+            self.state.received_bytes = context.used.load(Ordering::Acquire);
+            self.state.rendered_network_bytes = context.rendered_used.load(Ordering::Acquire);
+            self.checkpoint()?;
         }
         self.state.received_bytes = context.used.load(Ordering::Acquire);
         self.state.rendered_network_bytes = context.rendered_used.load(Ordering::Acquire);
@@ -578,37 +744,69 @@ impl Grabber {
         let depth = page.depth;
         if is_text_resource(page) {
             let kind = text_kind(page).expect("filtered text resource");
-            let html = kind == TextKind::Html;
-            let (text, encoding) = match text_encoding::decode(&fetched.body, fetched.charset.as_deref(), html) {
+            let max = context.config.max_file_bytes;
+            let referrer = page.referrer_encoding.as_deref();
+            let (text, encoding) = match resource_text(kind, &fetched.body, fetched.charset.as_deref(), referrer, max)
+            {
                 Ok(decoded) => decoded,
                 Err(error) => {
                     page.state = PageState::Failed(error);
                     return Ok(());
                 }
             };
-            page.encoding = Some(encoding);
-            if let Err(error) = self.discover(&text, &fetched.url, depth, kind, context) {
+            page.encoding = Some(encoding.clone());
+            if let Err(error) = self.discover(&text, &fetched.url, depth, kind, &encoding, context) {
                 self.state.pages[index].state = PageState::Failed(error.to_string());
             }
         }
         Ok(())
     }
 
-    fn discover(&mut self, text: &str, page_url: &Url, depth: u32, kind: TextKind, context: &Context) -> Result<()> {
+    /// `encoding`: what `text` was decoded with, inherited by stylesheets it references.
+    fn discover(
+        &mut self,
+        text: &str,
+        page_url: &Url,
+        depth: u32,
+        kind: TextKind,
+        encoding: &str,
+        context: &Context,
+    ) -> Result<()> {
         let links = match kind {
             TextKind::Html | TextKind::Svg => {
                 html::links(text, page_url, &context.config.capture).map_err(Error::Project)?
             }
             TextKind::Css => css::links(text, page_url),
             TextKind::Manifest => manifest::links(text, page_url).map_err(Error::Project)?,
+            TextKind::Sitemap if context.config.capture.sitemaps => {
+                sitemap::links(text, page_url).map_err(Error::Project)?
+            }
+            TextKind::Sitemap => vec![],
         };
-        let mut seen = self
-            .state
-            .pages
-            .iter()
-            .enumerate()
-            .map(|(index, page)| (page.url.clone(), index))
-            .collect::<HashMap<_, _>>();
+        let referrer = matches!(kind, TextKind::Html | TextKind::Svg | TextKind::Css).then_some(encoding);
+        self.add_links(links, depth, referrer, context);
+        Ok(())
+    }
+
+    /// Queues sitemaps of the start origin: its robots.txt `Sitemap:` lines in
+    /// scope, else `/sitemap.xml`. Robots rules, budgets and limits apply to
+    /// them when they are fetched like any other entry.
+    async fn seed_sitemaps(&mut self, context: &Context) {
+        let declared = match robots_for(context, &context.start).await {
+            Ok(robots) => robots.sitemaps.clone(),
+            Err(_) => vec![],
+        };
+        let mut sitemaps = declared.into_iter().filter(|url| in_scope(&context.config, &context.start, url)).collect::<Vec<_>>();
+        if sitemaps.is_empty()
+            && let Ok(default) = context.start.join("/sitemap.xml")
+        {
+            sitemaps.push(default);
+        }
+        let links = sitemaps.into_iter().map(|url| html::Link { url, page: false, manifest: false, sitemap: true });
+        self.add_links(links.collect(), 0, None, context);
+    }
+
+    fn add_links(&mut self, links: Vec<html::Link>, depth: u32, referrer: Option<&str>, context: &Context) {
         for link in links {
             let depth = depth.saturating_add(u32::from(link.page));
             let Ok(url) = canonical(link.url.as_str()) else {
@@ -616,14 +814,22 @@ impl Grabber {
             };
             if !allowed(context, &url)
                 || depth > context.config.max_depth
-                || !resource_allowed(&context.config, &url, link.page)
+                || !resource_allowed(&context.config, &url, link.page || link.sitemap)
             {
                 self.state.skipped_links += 1;
                 continue;
             }
-            if let Some(index) = seen.get(url.as_str()) {
-                self.state.pages[*index].depth = self.state.pages[*index].depth.min(depth);
-                self.state.pages[*index].manifest |= link.manifest;
+            if let Some(&index) = self.index.get(url.as_str()) {
+                let page = &mut self.state.pages[index];
+                if depth < page.depth && self.frontier.remove(&(page.depth, index)) {
+                    self.frontier.insert((depth, index));
+                }
+                page.depth = page.depth.min(depth);
+                page.manifest |= link.manifest;
+                page.sitemap |= link.sitemap;
+                if page.referrer_encoding.is_none() && page.state == PageState::Pending {
+                    page.referrer_encoding = referrer.map(str::to_owned);
+                }
                 continue;
             }
             if self.state.pages.len() >= context.config.max_pages {
@@ -631,17 +837,41 @@ impl Grabber {
                 self.state.page_limit_reached = true;
                 continue;
             }
-            seen.insert(url.to_string(), self.state.pages.len());
+            let index = self.state.pages.len();
+            self.index.insert(url.to_string(), index);
+            self.frontier.insert((depth, index));
             let mut record = pending(url, depth);
             record.manifest = link.manifest;
+            record.sitemap = link.sitemap;
+            record.referrer_encoding = referrer.map(str::to_owned);
             self.state.pages.push(record);
         }
-        Ok(())
     }
 
     fn private(&self) -> PathBuf {
         self.state.config.output_dir.join(PRIVATE)
     }
+
+    /// Progress point inside a run: persists at most every `PERSIST_EVERY` and
+    /// publishes at most every `PUBLISH_EVERY`. Objects are fsynced before their
+    /// records, so a crash only forgets entries completed since the last save;
+    /// they are fetched again and their identical objects reused.
+    fn checkpoint(&mut self) -> Result<()> {
+        let now = Instant::now();
+        if self.persisted.is_none_or(|at| now.duration_since(at) >= PERSIST_EVERY) {
+            return self.save();
+        }
+        if self.published.is_none_or(|at| now.duration_since(at) >= PUBLISH_EVERY) {
+            self.publish();
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self) {
+        self.updates.send_replace(self.state.clone());
+        self.published = Some(Instant::now());
+    }
+
     fn save(&mut self) -> Result<()> {
         ensure_real_dir(&self.private())?;
         loop {
@@ -661,13 +891,44 @@ impl Grabber {
                 Err(error) => return Err(error.into()),
             }
         }
-        self.updates.send_replace(self.state.clone());
+        self.persisted = Some(Instant::now());
+        self.prune_states()?;
+        self.publish();
+        Ok(())
+    }
+
+    /// Keeps the newest `KEEP_STATES` snapshots up to the current revision so a
+    /// torn latest file still has complete predecessors. Newer files are left
+    /// alone: they belong to no live instance (runs hold the project lock).
+    /// A file that cannot be removed now (e.g. briefly opened by a scanner) is
+    /// still listed next time and removed by a later save.
+    fn prune_states(&self) -> Result<()> {
+        let mut older = state_files(&self.private())?
+            .into_iter()
+            .filter(|(revision, _)| *revision < self.state.revision)
+            .collect::<Vec<_>>();
+        older.sort_by_key(|(revision, _)| std::cmp::Reverse(*revision));
+        for (_, path) in older.into_iter().skip(KEEP_STATES - 1) {
+            let _ = std::fs::remove_file(&path);
+        }
         Ok(())
     }
 
     fn render_mirror(&mut self) -> Result<()> {
-        let completed = self.state.pages.iter().filter(|page| page.state == PageState::Downloaded).collect::<Vec<_>>();
+        let completed = self
+            .state
+            .pages
+            .iter()
+            .filter(|page| page.state == PageState::Downloaded && !page.sitemap)
+            .collect::<Vec<_>>();
         if completed.is_empty() {
+            return Ok(());
+        }
+        let source = mirror_source(&completed, &self.state.config);
+        if self.state.mirror_source.as_deref() == Some(source.as_str())
+            && self.state.mirror_dir.as_ref().is_some_and(|dir| dir.is_dir())
+            && self.state.entry_path.as_ref().is_none_or(|entry| entry.is_file())
+        {
             return Ok(());
         }
         let mut generation = self.state.revision;
@@ -679,6 +940,7 @@ impl Grabber {
                 Err(error) => return Err(error.into()),
             }
         };
+        let mut entry = None;
         let mut mapping = HashMap::new();
         for page in &completed {
             let file = mirror_name(page, &self.state.config.start_url);
@@ -693,7 +955,7 @@ impl Grabber {
                 let kind = text_kind(page).expect("filtered text resource");
                 let html = kind == TextKind::Html;
                 let (text, _) =
-                    text_encoding::decode(&bytes, page.encoding.as_deref(), html).map_err(Error::Project)?;
+                    text_encoding::decode(&bytes, page.encoding.as_deref(), html, None).map_err(Error::Project)?;
                 let url = canonical(page.final_url.as_deref().unwrap_or(&page.url)).map_err(Error::Project)?;
                 let rewritten = match kind {
                     TextKind::Html | TextKind::Svg => {
@@ -701,6 +963,7 @@ impl Grabber {
                     }
                     TextKind::Css => css::rewrite(&text, &url, &mapping),
                     TextKind::Manifest => manifest::rewrite(&text, &url, &mapping).map_err(Error::Project)?,
+                    TextKind::Sitemap => unreachable!("sitemaps are not mirrored"),
                 };
                 if kind == TextKind::Manifest { rewritten.into_bytes() } else { text_encoding::utf8_mirror(rewritten) }
             } else {
@@ -710,12 +973,53 @@ impl Grabber {
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
             file.write_all(&content)?;
             if page.url == self.state.config.start_url {
-                self.state.entry_path = Some(path);
+                entry = Some(path);
             }
         }
         self.state.mirror_dir = Some(mirror);
+        self.state.entry_path = entry;
+        self.state.mirror_source = Some(source);
         Ok(())
     }
+}
+
+/// Mirror output depends on these entry fields and the capture options only
+/// (plus the format version, bumped when mirroring itself changes).
+fn mirror_source(completed: &[&PageRecord], config: &GrabberConfig) -> String {
+    const FORMAT: u32 = 1;
+    let mut digest = Sha256::new();
+    let mut field = |value: &str| {
+        digest.update(value.len().to_le_bytes());
+        digest.update(value.as_bytes());
+    };
+    field(&FORMAT.to_string());
+    field(&config.start_url);
+    field(&serde_json::to_string(&config.capture).expect("capture options serialize"));
+    for page in completed {
+        for value in [
+            Some(page.url.as_str()),
+            page.final_url.as_deref(),
+            page.content_type.as_deref(),
+            page.encoding.as_deref(),
+            page.sha256.as_deref(),
+            Some(if page.manifest { "manifest" } else { "-" }),
+        ] {
+            field(value.unwrap_or("\0"));
+        }
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// `state-<revision>.json` files of a project (symlinks ignored).
+fn state_files(private: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    Ok(std::fs::read_dir(private)?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let revision = name.strip_prefix("state-")?.strip_suffix(".json")?.parse::<u64>().ok()?;
+            (!entry.file_type().ok()?.is_symlink()).then_some((revision, entry.path()))
+        })
+        .collect())
 }
 
 fn pending(url: Url, depth: u32) -> PageRecord {
@@ -723,11 +1027,13 @@ fn pending(url: Url, depth: u32) -> PageRecord {
         url: url.to_string(),
         source: PageSource::Network,
         manifest: false,
+        sitemap: false,
         depth,
         state: PageState::Pending,
         final_url: None,
         content_type: None,
         encoding: None,
+        referrer_encoding: None,
         bytes: 0,
         object: None,
         sha256: None,
@@ -757,8 +1063,12 @@ enum TextKind {
     Css,
     Svg,
     Manifest,
+    Sitemap,
 }
 fn text_kind(page: &PageRecord) -> Option<TextKind> {
+    if page.sitemap {
+        return Some(TextKind::Sitemap);
+    }
     if page.manifest {
         return Some(TextKind::Manifest);
     }
@@ -780,6 +1090,20 @@ fn text_kind(page: &PageRecord) -> Option<TextKind> {
 fn is_text_resource(page: &PageRecord) -> bool {
     text_kind(page).is_some()
 }
+/// Text of a fetched or saved text resource and the encoding it was read with.
+fn resource_text(
+    kind: TextKind,
+    bytes: &[u8],
+    charset: Option<&str>,
+    referrer: Option<&str>,
+    max: u64,
+) -> std::result::Result<(String, String), String> {
+    match kind {
+        TextKind::Sitemap => sitemap::text(bytes, max).map(|text| (text, "UTF-8".into())),
+        TextKind::Css => text_encoding::decode(bytes, charset, false, referrer),
+        kind => text_encoding::decode(bytes, charset, kind == TextKind::Html, None),
+    }
+}
 
 fn extension(url: &Url) -> Option<String> {
     url.path_segments()?
@@ -798,29 +1122,52 @@ fn mirror_name(page: &PageRecord, start: &str) -> String {
     if page.url == start && is_html(page.content_type.as_deref().unwrap_or("")) {
         return "index.html".into();
     }
-    let ext = if is_html(page.content_type.as_deref().unwrap_or("")) {
+    // Browsers pick the type of a file:// resource from its extension, so a
+    // stylesheet served from /style.php must be saved as .css. The URL
+    // extension only decides for generic or unknown types.
+    let mime = page.content_type.as_deref().unwrap_or("");
+    let ext = if is_html(mime) {
         "html".into()
     } else {
-        Url::parse(&page.url).ok().and_then(|url| extension(&url)).unwrap_or_else(|| {
-            match page.content_type.as_deref().unwrap_or("") {
-                "text/css" => "css",
-                "application/javascript" | "text/javascript" => "js",
-                "image/png" => "png",
-                "image/jpeg" => "jpg",
-                "image/webp" => "webp",
-                "image/gif" => "gif",
-                "image/svg+xml" => "svg",
-                "application/pdf" => "pdf",
-                "application/manifest+json" => "webmanifest",
-                "text/vtt" => "vtt",
-                "font/woff" => "woff",
-                "font/woff2" => "woff2",
-                _ => "bin",
-            }
-            .into()
-        })
+        mime_extension(mime)
+            .map(str::to_owned)
+            .or_else(|| Url::parse(&page.url).ok().and_then(|url| extension(&url)))
+            .unwrap_or_else(|| "bin".into())
     };
     format!("{}.{}", hash(page.url.as_bytes()), ext)
+}
+/// File extension for specific MIME types; `None` for generic ones such as
+/// text/plain or application/octet-stream.
+fn mime_extension(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "text/css" => "css",
+        "application/javascript" | "text/javascript" | "application/x-javascript" | "application/ecmascript"
+        | "text/ecmascript" => "js",
+        "application/json" => "json",
+        "application/manifest+json" => "webmanifest",
+        "application/xml" | "text/xml" => "xml",
+        "application/wasm" => "wasm",
+        "application/pdf" => "pdf",
+        "image/png" => "png",
+        "image/jpeg" | "image/pjpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/avif" => "avif",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+        "text/vtt" => "vtt",
+        "font/woff" | "application/font-woff" => "woff",
+        "font/woff2" => "woff2",
+        "font/ttf" | "application/x-font-ttf" => "ttf",
+        "font/otf" => "otf",
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        _ => return None,
+    })
 }
 fn ensure_real_dir(path: &Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
@@ -900,18 +1247,47 @@ struct Context {
     used: AtomicU64,
     rendered_used: AtomicU64,
     limited: AtomicBool,
-    robots: Mutex<HashMap<String, std::result::Result<String, String>>>,
+    /// Per origin: parsed robots.txt, or why the origin is treated as disallowed.
+    robots: Mutex<HashMap<String, std::result::Result<Arc<robots::Robots>, String>>>,
+    /// Per origin: earliest start of the next request under its Crawl-delay.
+    pace: std::sync::Mutex<HashMap<String, Instant>>,
+    renders: tokio::sync::Semaphore,
+    /// Parent of the temporary browser profiles of this project.
+    profiles: PathBuf,
+    /// Upstream proxy choice for renderer CONNECT tunnels; `None` connects directly.
+    tunnel: Option<hyper_util::client::proxy::matcher::Matcher>,
+}
+/// Removes a directory on drop if it is empty by then.
+struct RemoveWhenEmpty(PathBuf);
+impl Drop for RemoveWhenEmpty {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+/// Per-project parent of temporary browser profiles, in the user's temp directory.
+fn render_profiles(output_dir: &Path) -> PathBuf {
+    std::env::temp_dir().join(format!("swoop-render-{}", &hash(output_dir.as_os_str().as_encoded_bytes())[..16]))
 }
 fn allowed(context: &Context, url: &Url) -> bool {
     allowed_url(&context.config, &context.start, url)
 }
 fn allowed_url(config: &GrabberConfig, start: &Url, url: &Url) -> bool {
-    !config.excluded_url_patterns.iter().any(|pattern| {
+    in_scope(config, start, url) && !excluded(config, url)
+}
+/// The start origin exactly, or an extra domain on the default HTTP(S) port.
+/// Extra domains name hosts only, so other ports (including tunnels to them)
+/// stay out of scope.
+fn in_scope(config: &GrabberConfig, start: &Url, url: &Url) -> bool {
+    url.origin() == start.origin()
+        || (url.port().is_none()
+            && url
+                .host_str()
+                .is_some_and(|host| config.allowed_domains.iter().any(|domain| domain.eq_ignore_ascii_case(host))))
+}
+fn excluded(config: &GrabberConfig, url: &Url) -> bool {
+    config.excluded_url_patterns.iter().any(|pattern| {
         glob_matches(pattern, if pattern.starts_with('/') { &url[url::Position::BeforePath..] } else { url.as_str() })
-    }) && (url.origin() == start.origin()
-        || url
-            .host_str()
-            .is_some_and(|host| config.allowed_domains.iter().any(|domain| domain.eq_ignore_ascii_case(host))))
+    })
 }
 fn glob_matches(pattern: &str, value: &str) -> bool {
     let pattern = pattern.as_bytes();
@@ -942,6 +1318,8 @@ enum FetchError {
     Cancelled,
     Denied(String),
     Failed(String),
+    /// HTTP 404/410: an entry the site does not have.
+    Missing(String),
 }
 struct Fetched {
     source: PageSource,
@@ -963,61 +1341,136 @@ async fn body(
         let Some(chunk) = chunk else {
             return Ok(bytes);
         };
-        if context
-            .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(chunk.len() as u64).filter(|total| *total <= context.config.max_total_bytes)
-            })
-            .is_err()
-        {
-            context.limited.store(true, Ordering::Release);
-            context.stop.cancel();
-            return Err(FetchError::Cancelled);
-        }
+        charge(context, chunk.len())?;
         if bytes.len() as u64 + chunk.len() as u64 > max {
             return Err(FetchError::Failed("响应超过单文件字节上限".into()));
         }
         bytes.extend_from_slice(&chunk);
     }
 }
+/// Reads at most `limit` bytes of a body, charging only what was read.
+async fn body_prefix(
+    context: &Context,
+    response: &mut reqwest::Response,
+    limit: usize,
+) -> std::result::Result<Vec<u8>, FetchError> {
+    let mut bytes = Vec::new();
+    while bytes.len() < limit {
+        let next = tokio::select! { biased; _ = context.stop.cancelled() => return Err(FetchError::Cancelled), result = response.chunk() => result };
+        let Some(chunk) = next.map_err(|error| FetchError::Failed(error.to_string()))? else {
+            break;
+        };
+        let chunk = &chunk[..chunk.len().min(limit - bytes.len())];
+        charge(context, chunk.len())?;
+        bytes.extend_from_slice(chunk);
+    }
+    Ok(bytes)
+}
+/// Reserves bytes in the project budget; exhausting it stops the whole run.
+fn charge(context: &Context, count: usize) -> std::result::Result<(), FetchError> {
+    if context
+        .used
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            used.checked_add(count as u64).filter(|total| *total <= context.config.max_total_bytes)
+        })
+        .is_err()
+    {
+        context.limited.store(true, Ordering::Release);
+        context.stop.cancel();
+        return Err(FetchError::Cancelled);
+    }
+    Ok(())
+}
 async fn request(context: &Context, url: &Url) -> std::result::Result<reqwest::Response, FetchError> {
     tokio::select! { biased; _ = context.stop.cancelled() => Err(FetchError::Cancelled),
     response = context.client.get(url.clone()).send() => response.map_err(|error| FetchError::Failed(error.to_string())) }
 }
-async fn robots_allowed(context: &Context, url: &Url) -> std::result::Result<(), FetchError> {
+/// Checks robots rules for `url` and returns the origin's Crawl-delay.
+async fn robots_allowed(context: &Context, url: &Url) -> std::result::Result<Option<Duration>, FetchError> {
     if !context.config.respect_robots {
-        return Ok(());
+        return Ok(None);
     }
+    let robots = robots_for(context, url).await?;
+    if robots.allows(ROBOTS_AGENT, url) {
+        Ok(robots.crawl_delay)
+    } else {
+        Err(FetchError::Denied("robots.txt 禁止抓取".into()))
+    }
+}
+/// The origin's robots.txt, fetched once per run. Unreachable files deny the
+/// origin with the reason (`FetchError::Denied`).
+async fn robots_for(context: &Context, url: &Url) -> std::result::Result<Arc<robots::Robots>, FetchError> {
     let origin = url.origin().ascii_serialization();
     let mut cache = tokio::select! { biased; _ = context.stop.cancelled() => return Err(FetchError::Cancelled), lock = context.robots.lock() => lock };
     if !cache.contains_key(&origin) {
-        let robots =
-            Url::parse(&format!("{origin}/robots.txt")).map_err(|error| FetchError::Failed(error.to_string()))?;
-        let result = match request(context, &robots).await {
-            Ok(response) if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE) => Ok(String::new()),
-            Ok(mut response) if response.status().is_success() => {
-                match body(context, &mut response, 512 * 1024).await {
-                    Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-                    Err(FetchError::Cancelled) => return Err(FetchError::Cancelled),
-                    Err(FetchError::Failed(error) | FetchError::Denied(error)) => Err(error),
-                }
-            }
-            Ok(response) => Err(format!("robots.txt 返回 HTTP {}，未授权继续", response.status())),
+        let result = match fetch_robots(context, &origin).await {
+            Ok(robots) => Ok(Arc::new(robots)),
             Err(FetchError::Cancelled) => return Err(FetchError::Cancelled),
-            Err(FetchError::Failed(error) | FetchError::Denied(error)) => Err(format!("无法检查 robots.txt：{error}")),
+            Err(FetchError::Failed(error) | FetchError::Denied(error) | FetchError::Missing(error)) => Err(error),
         };
         cache.insert(origin.clone(), result);
     }
-    match &cache[&origin] {
-        Ok(text) => {
-            if robotstxt::DefaultMatcher::default().one_agent_allowed_by_robots(text, "SwoopGrabber", url.as_str()) {
-                Ok(())
-            } else {
-                Err(FetchError::Denied("robots.txt 禁止抓取".into()))
+    cache[&origin].clone().map_err(FetchError::Denied)
+}
+/// RFC 9309 §2.3.1: redirects are followed (within the project scope), a
+/// 4xx other than 429 means no rules, 5xx/429/network errors mean disallow,
+/// and only the first 500 KiB are parsed (§2.5).
+async fn fetch_robots(context: &Context, origin: &str) -> std::result::Result<robots::Robots, FetchError> {
+    let mut target =
+        Url::parse(&format!("{origin}/robots.txt")).map_err(|error| FetchError::Failed(error.to_string()))?;
+    for _ in 0..=5 {
+        let mut response = match request(context, &target).await {
+            Ok(response) => response,
+            Err(FetchError::Failed(error)) => return Err(FetchError::Failed(format!("无法检查 robots.txt：{error}"))),
+            Err(other) => return Err(other),
+        };
+        let status = response.status();
+        if status.is_redirection() {
+            let next = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|location| target.join(location).ok())
+                .and_then(|url| canonical(url.as_str()).ok())
+                .ok_or_else(|| FetchError::Failed("robots.txt 重定向缺少有效 Location，未授权继续".into()))?;
+            if !in_scope(&context.config, &context.start, &next) {
+                return Err(FetchError::Failed(format!("robots.txt 重定向到允许范围外的 {next}，未授权继续")));
             }
+            target = next;
+            continue;
         }
-        Err(error) => Err(FetchError::Denied(error.clone())),
+        if status.is_success() {
+            let bytes = match body_prefix(context, &mut response, robots::PARSE_LIMIT).await {
+                Ok(bytes) => bytes,
+                Err(FetchError::Failed(error)) => {
+                    return Err(FetchError::Failed(format!("无法读取 robots.txt：{error}")));
+                }
+                Err(other) => return Err(other),
+            };
+            return Ok(robots::Robots::parse(String::from_utf8_lossy(&bytes).into_owned(), ROBOTS_AGENT));
+        }
+        if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
+            return Ok(robots::Robots::unavailable());
+        }
+        return Err(FetchError::Failed(format!("robots.txt 返回 HTTP {status}，未授权继续")));
     }
+    // §2.3.1.2: more than five consecutive redirects MAY be treated as unavailable.
+    Ok(robots::Robots::unavailable())
+}
+/// Spaces requests to one origin by its robots Crawl-delay.
+async fn pace(context: &Context, url: &Url, delay: Duration) -> std::result::Result<(), FetchError> {
+    let wait = {
+        let mut next = context.pace.lock().expect("crawl-delay lock poisoned");
+        let now = Instant::now();
+        let slot = next.entry(url.origin().ascii_serialization()).or_insert(now);
+        let start = (*slot).max(now);
+        *slot = start + delay;
+        start - now
+    };
+    if wait.is_zero() {
+        return Ok(());
+    }
+    tokio::select! { biased; _ = context.stop.cancelled() => Err(FetchError::Cancelled), _ = tokio::time::sleep(wait) => Ok(()) }
 }
 async fn fetch(context: &Arc<Context>, raw: &str) -> std::result::Result<Fetched, FetchError> {
     let mut url = canonical(raw).map_err(FetchError::Failed)?;
@@ -1025,7 +1478,9 @@ async fn fetch(context: &Arc<Context>, raw: &str) -> std::result::Result<Fetched
         if !allowed(context, &url) {
             return Err(FetchError::Denied("URL 超出允许域或被排除规则过滤".into()));
         }
-        robots_allowed(context, &url).await?;
+        if let Some(delay) = robots_allowed(context, &url).await? {
+            pace(context, &url, delay).await?;
+        }
         let mut response = request(context, &url).await?;
         if response.status().is_redirection() {
             let location = response
@@ -1037,6 +1492,9 @@ async fn fetch(context: &Arc<Context>, raw: &str) -> std::result::Result<Fetched
             url = canonical(url.as_str()).map_err(FetchError::Failed)?;
             continue;
         }
+        if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
+            return Err(FetchError::Missing(format!("HTTP {}", response.status())));
+        }
         if !response.status().is_success() {
             return Err(FetchError::Failed(format!("HTTP {}", response.status())));
         }
@@ -1047,23 +1505,15 @@ async fn fetch(context: &Arc<Context>, raw: &str) -> std::result::Result<Fetched
             .unwrap_or("application/octet-stream");
         let charset = text_encoding::header_charset(raw_type);
         let content_type = raw_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        let bytes = body(context, &mut response, context.config.max_file_bytes).await?;
         if context.config.render.enabled
             && is_html(&content_type)
             && (context.config.render.every_html_page || raw == context.config.start_url)
         {
+            // The browser loads the page itself; only its DOM is stored and
+            // billed, so the static body is not read.
+            drop(response);
             let rendered = renderer::render(context, &url).await?;
-            if context
-                .used
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                    used.checked_add(rendered.len() as u64).filter(|bytes| *bytes <= context.config.max_total_bytes)
-                })
-                .is_err()
-            {
-                context.limited.store(true, Ordering::Release);
-                context.stop.cancel();
-                return Err(FetchError::Cancelled);
-            }
+            charge(context, rendered.len())?;
             return Ok(Fetched {
                 source: PageSource::BrowserRendered,
                 url,
@@ -1072,6 +1522,7 @@ async fn fetch(context: &Arc<Context>, raw: &str) -> std::result::Result<Fetched
                 body: rendered,
             });
         }
+        let bytes = body(context, &mut response, context.config.max_file_bytes).await?;
         return Ok(Fetched { source: PageSource::Network, url, content_type, charset, body: bytes });
     }
     Err(FetchError::Failed(format!("重定向超过 {} 次", context.config.max_redirects)))

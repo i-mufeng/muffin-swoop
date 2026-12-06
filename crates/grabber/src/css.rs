@@ -80,7 +80,7 @@ pub(crate) fn links(css: &str, base: &Url) -> Vec<Link> {
         .into_iter()
         .filter(|reference| !reference.value.trim().starts_with('#'))
         .filter_map(|reference| network_reference(&reference.value, base))
-        .map(|url| Link { url, page: false, manifest: false })
+        .map(|url| Link { url, page: false, manifest: false, sitemap: false })
         .collect()
 }
 

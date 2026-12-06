@@ -41,7 +41,7 @@ pub(crate) fn links(text: &str, base: &Url) -> Result<Vec<Link>, String> {
     let mut links = vec![];
     visit(&mut value, &mut |raw, page| {
         if let Some(url) = network_reference(raw, base) {
-            links.push(Link { url, page, manifest: false });
+            links.push(Link { url, page, manifest: false, sitemap: false });
         }
     });
     Ok(links)

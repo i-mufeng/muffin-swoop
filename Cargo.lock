@@ -5035,11 +5035,16 @@ name = "swoop-grabber"
 version = "0.8.2"
 dependencies = [
  "cssparser",
+ "dunce",
  "encoding_rs",
+ "flate2",
  "fs2",
  "html-escape",
+ "http",
+ "hyper-util",
  "lol_html",
  "mime",
+ "quick-xml 0.41.0",
  "reqwest",
  "robotstxt",
  "serde",
@@ -5050,6 +5055,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5408,6 +5414,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

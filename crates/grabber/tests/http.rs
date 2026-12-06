@@ -63,6 +63,8 @@ impl Reply {
 struct Server {
     base: String,
     requests: Arc<Mutex<Vec<String>>>,
+    /// Arrival time of each request path, in arrival order.
+    arrivals: Arc<Mutex<Vec<(std::time::Instant, String)>>>,
     peak: Arc<AtomicUsize>,
     stop: CancellationToken,
 }
@@ -71,27 +73,44 @@ impl Drop for Server {
         self.stop.cancel();
     }
 }
-async fn serve(mut routes: HashMap<String, Reply>) -> Server {
+async fn serve(routes: HashMap<String, Reply>) -> Server {
+    serve_with(|_| routes).await
+}
+/// Routes may name the server's own base URL.
+async fn serve_with(routes: impl FnOnce(&str) -> HashMap<String, Reply>) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut routes = routes(&base);
     routes.entry("/robots.txt".into()).or_insert(Reply {
         status: 404,
         ..Reply::data("text/plain", b"")
     });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let stop = CancellationToken::new();
     let routes = Arc::new(routes);
-    let (log, active2, peak2, stop2) = (requests.clone(), active, peak.clone(), stop.clone());
+    let (log, arrivals2, active2, peak2, stop2) = (
+        requests.clone(),
+        arrivals.clone(),
+        active,
+        peak.clone(),
+        stop.clone(),
+    );
     tokio::spawn(async move {
         loop {
             let accepted = tokio::select! { _ = stop2.cancelled() => break, result = listener.accept() => result };
             let Ok((mut socket, _)) = accepted else {
                 break;
             };
-            let (routes, log, active, peak) =
-                (routes.clone(), log.clone(), active2.clone(), peak2.clone());
+            let (routes, log, arrivals, active, peak) = (
+                routes.clone(),
+                log.clone(),
+                arrivals2.clone(),
+                active2.clone(),
+                peak2.clone(),
+            );
             let connection_stop = stop2.clone();
             tokio::spawn(async move {
                 let mut request = Vec::new();
@@ -115,6 +134,10 @@ async fn serve(mut routes: HashMap<String, Reply>) -> Server {
                     .unwrap()
                     .to_string();
                 log.lock().unwrap().push(request);
+                arrivals
+                    .lock()
+                    .unwrap()
+                    .push((std::time::Instant::now(), path.clone()));
                 let reply = routes.get(&path).cloned().unwrap_or(Reply {
                     status: 404,
                     ..Reply::data("text/plain", b"missing")
@@ -173,6 +196,7 @@ async fn serve(mut routes: HashMap<String, Reply>) -> Server {
     Server {
         base,
         requests,
+        arrivals,
         peak,
         stop,
     }
@@ -394,6 +418,49 @@ async fn css_resume_uses_saved_stylesheets_and_enforces_robots_extension_and_ori
 }
 
 #[tokio::test]
+async fn undeclared_stylesheets_inherit_the_referring_encoding() {
+    let gbk = |text: &str| encoding_rs::GBK.encode(text).0.into_owned();
+    let server = serve(HashMap::from([
+        (
+            "/".into(),
+            Reply::data(
+                "text/html; charset=gbk",
+                &gbk(r#"<link rel="stylesheet" href="/site.css"><p>中文</p>"#),
+            ),
+        ),
+        (
+            "/site.css".into(),
+            Reply::data(
+                "text/css",
+                &gbk("@import '/nested.css'; /* 站点 */ .a{background:url('/a.png')}"),
+            ),
+        ),
+        (
+            "/nested.css".into(),
+            Reply::data("text/css", &gbk("/* 嵌套 */ .b{color:red}")),
+        ),
+        ("/a.png".into(), Reply::data("image/png", b"a")),
+    ]))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let result = Grabber::create(config(&server, dir.path()))
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.failed(), 0, "{:?}", result.pages);
+    assert_eq!(result.downloaded(), 4);
+    let css = std::fs::read_dir(result.mirror_dir.unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "css"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect::<Vec<_>>();
+    assert!(css.iter().any(|text| text.contains("站点")), "{css:?}");
+    assert!(css.iter().any(|text| text.contains("嵌套")), "{css:?}");
+}
+
+#[tokio::test]
 async fn declared_legacy_encodings_produce_utf8_mirrors_and_survive_resume() {
     let html = r#"<meta charset="utf-8"><title>中文页面</title><img src="/图.png"><a href="/meta">café</a><a href="/bad">bad</a><link rel="stylesheet" href="/legacy.css">"#;
     let (html, _, errors) = encoding_rs::GBK.encode(html);
@@ -607,6 +674,83 @@ async fn cancellation_is_prompt_and_restart_reuses_verified_completed_objects() 
     assert_eq!(paths(&server).iter().filter(|path| *path == "/").count(), 1);
     assert_ne!(done.entry_path.as_ref().unwrap(), &first_mirror);
     assert_eq!(std::fs::read(first_mirror).unwrap(), old_bytes);
+}
+
+fn mirror_dirs(root: &std::path::Path) -> usize {
+    std::fs::read_dir(root)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("mirror-")
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn mirror_names_follow_content_type_and_unchanged_runs_keep_the_mirror() {
+    let server = serve(HashMap::from([
+        (
+            "/".into(),
+            Reply::html(
+                r#"<link rel="stylesheet" href="/style.php"><script src="/app"></script>
+                <img src="/pic.php?id=1"><a href="/file.dat">file</a>"#,
+            ),
+        ),
+        ("/style.php".into(), Reply::data("text/css", b"body{color:red}")),
+        ("/app".into(), Reply::data("application/javascript", b"1")),
+        ("/pic.php?id=1".into(), Reply::data("image/png", b"png")),
+        ("/file.dat".into(), Reply::data("application/octet-stream", b"x")),
+    ]))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut grabber = Grabber::create(config(&server, dir.path())).unwrap();
+    let first = grabber.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(first.downloaded(), 5);
+    let mirror = first.mirror_dir.clone().unwrap();
+    let index = std::fs::read_to_string(first.entry_path.as_ref().unwrap()).unwrap();
+    // file:// pages take the resource type from the extension, not the URL.
+    assert!(attr(&index, "link", "href").ends_with(".css"));
+    assert!(attr(&index, "script", "src").ends_with(".js"));
+    assert!(attr(&index, "img", "src").ends_with(".png"));
+    // Generic types keep the URL extension.
+    assert!(attr(&index, "a", "href").ends_with(".dat"));
+    assert!(mirror.join(attr(&index, "link", "href")).is_file());
+
+    let requests = paths(&server).len();
+    let second = Grabber::open(dir.path())
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(paths(&server).len(), requests);
+    assert_eq!(second.mirror_dir.as_ref(), Some(&mirror));
+    assert_eq!(second.entry_path, first.entry_path);
+    assert_eq!(mirror_dirs(dir.path()), 1);
+
+    // A mirror removed by the user is written again.
+    std::fs::remove_dir_all(&mirror).unwrap();
+    let third = Grabber::open(dir.path())
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    let regenerated = third.mirror_dir.unwrap();
+    assert_ne!(regenerated, mirror);
+    assert!(third.entry_path.unwrap().is_file());
+    assert_eq!(mirror_dirs(dir.path()), 1);
+
+    // Changed mirror options produce a new generation.
+    let mut options = Grabber::open(dir.path()).unwrap();
+    let mut changed = options.snapshot().config;
+    changed.capture.strip_scripts_from_mirror = true;
+    options.update_config(changed).unwrap();
+    let fourth = options.run(CancellationToken::new()).await.unwrap();
+    assert_ne!(fourth.mirror_dir.as_ref(), Some(&regenerated));
+    assert_eq!(mirror_dirs(dir.path()), 2);
 }
 
 #[tokio::test]
@@ -829,6 +973,7 @@ async fn resource_switches_and_url_exclusions_apply_to_discovery_and_redirects()
         manifests: false,
         lazy_images: false,
         strip_scripts_from_mirror: true,
+        sitemaps: false,
     };
     cfg.excluded_url_patterns = vec!["/skip/*".into()];
     let mut project = Grabber::create(cfg).unwrap();
@@ -980,6 +1125,408 @@ async fn malformed_manifest_fails_without_ending_project_and_redirect_limit_is_c
     );
 }
 
+fn page<'a>(
+    snapshot: &'a swoop_grabber::ProjectSnapshot,
+    path: &str,
+) -> &'a swoop_grabber::PageRecord {
+    snapshot
+        .pages
+        .iter()
+        .find(|page| page.url.ends_with(path))
+        .unwrap_or_else(|| panic!("no entry for {path}: {:?}", snapshot.pages))
+}
+
+#[tokio::test]
+async fn robots_follows_rfc_9309_status_redirect_and_size_rules() {
+    let rules = "User-agent: *\nDisallow: /blocked\n";
+    let outside = serve(HashMap::from([(
+        "/robots.txt".into(),
+        Reply::data("text/plain", b"User-agent: *\nDisallow:\n"),
+    )]))
+    .await;
+    let status = |code: u16| Reply {
+        status: code,
+        ..Reply::data("text/plain", b"denied")
+    };
+    let large = format!("{rules}{}\nDisallow: /late\n", "#".repeat(600 * 1024));
+    type Case<'a> = (&'a str, Vec<(&'a str, Reply)>, bool);
+    let cases: Vec<Case> = vec![
+        // (case, extra routes, whether /blocked is allowed); None of the
+        // denied-origin cases may fetch anything but robots.txt.
+        (
+            "redirect",
+            vec![
+                ("/robots.txt", Reply::redirect("/policy/robots.txt".into())),
+                (
+                    "/policy/robots.txt",
+                    Reply::data("text/plain", rules.as_bytes()),
+                ),
+            ],
+            false,
+        ),
+        ("unauthorized", vec![("/robots.txt", status(401))], true),
+        ("forbidden", vec![("/robots.txt", status(403))], true),
+        (
+            "large",
+            vec![("/robots.txt", Reply::data("text/plain", large.as_bytes()))],
+            false,
+        ),
+    ];
+    for (case, extra, blocked_allowed) in cases {
+        let mut routes = HashMap::from([
+            (
+                "/".into(),
+                Reply::html(r#"<a href="/ok">ok</a><a href="/blocked">no</a><a href="/late">late</a>"#),
+            ),
+            ("/ok".into(), Reply::html("ok")),
+            ("/blocked".into(), Reply::html("blocked")),
+            ("/late".into(), Reply::html("late")),
+        ]);
+        for (path, reply) in extra {
+            routes.insert(path.into(), reply);
+        }
+        let server = serve(routes).await;
+        let root = tempfile::tempdir().unwrap();
+        let result = Grabber::create(config(&server, root.path()))
+            .unwrap()
+            .run(CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(page(&result, "/ok").state, PageState::Downloaded, "{case}");
+        // Rules past the 500 KiB parse limit are not seen.
+        assert_eq!(page(&result, "/late").state, PageState::Downloaded, "{case}");
+        let blocked = &page(&result, "/blocked").state;
+        if blocked_allowed {
+            assert_eq!(blocked, &PageState::Downloaded, "{case}");
+        } else {
+            assert!(matches!(blocked, PageState::Skipped(_)), "{case}: {blocked:?}");
+            assert!(!paths(&server).contains(&"/blocked".into()), "{case}");
+        }
+    }
+    let denied: Vec<(&str, Reply, &str)> = vec![
+        ("/robots.txt", status(429), "429"),
+        ("/robots.txt", status(503), "503"),
+        (
+            "/robots.txt",
+            Reply::redirect(format!("{}/robots.txt", outside.base)),
+            "范围外",
+        ),
+    ];
+    for (path, reply, reason) in denied {
+        let server = serve(HashMap::from([
+            ("/".into(), Reply::html("<p>home")),
+            (path.into(), reply),
+        ]))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let result = Grabber::create(config(&server, root.path()))
+            .unwrap()
+            .run(CancellationToken::new())
+            .await
+            .unwrap();
+        let PageState::Skipped(error) = &result.pages[0].state else {
+            panic!("{reason}: {:?}", result.pages[0].state)
+        };
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(paths(&server), ["/robots.txt"]);
+    }
+    assert!(paths(&outside).is_empty());
+}
+
+#[tokio::test]
+async fn crawl_delay_spaces_requests_to_an_origin() {
+    let mut routes = HashMap::from([
+        (
+            "/robots.txt".into(),
+            Reply::data(
+                "text/plain",
+                b"User-agent: *\nCrawl-delay: 30\n\nUser-agent: SwoopGrabber\nCrawl-delay: 0.25\n",
+            ),
+        ),
+        (
+            "/".into(),
+            Reply::html(r#"<img src="/1.png"><img src="/2.png"><img src="/3.png">"#),
+        ),
+    ]);
+    for number in 1..=3 {
+        routes.insert(
+            format!("/{number}.png"),
+            Reply::data("image/png", b"png"),
+        );
+    }
+    let server = serve(routes).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(&server, root.path());
+    cfg.concurrency = 4;
+    let result = Grabber::create(cfg)
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.downloaded(), 4);
+    let arrivals = server
+        .arrivals
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, path)| path != "/robots.txt")
+        .map(|(at, _)| *at)
+        .collect::<Vec<_>>();
+    assert_eq!(arrivals.len(), 4);
+    for pair in arrivals.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(gap >= Duration::from_millis(230), "requests {gap:?} apart");
+    }
+}
+
+#[tokio::test]
+async fn extra_domains_cover_default_ports_only() {
+    let outside = serve(HashMap::from([(
+        "/other-port.png".into(),
+        Reply::data("image/png", b"x"),
+    )]))
+    .await;
+    let port = outside.base.rsplit(':').next().unwrap().to_string();
+    let server = serve(HashMap::from([(
+        "/".into(),
+        Reply::html(&format!(
+            r#"<img src="http://localhost:{port}/other-port.png">"#
+        )),
+    )]))
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(&server, root.path());
+    cfg.allowed_domains = vec!["localhost".into()];
+    let result = Grabber::create(cfg)
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.pages.len(), 1, "{:?}", result.pages);
+    assert_eq!(result.skipped_links, 1);
+    assert!(paths(&outside).is_empty());
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[tokio::test]
+async fn sitemaps_discover_unlinked_pages_within_scope_and_rules() {
+    let outside = serve(HashMap::new()).await;
+    let mut routes = HashMap::from([
+        ("/".into(), Reply::html("<p>no links")),
+        ("/orphan".into(), Reply::html(r#"<a href="/deeper">deeper</a>"#)),
+        ("/second".into(), Reply::html("<p>second")),
+        ("/deeper".into(), Reply::html("<p>too deep")),
+        ("/secret".into(), Reply::html("<p>secret")),
+    ]);
+    routes.insert(
+        "/maps/index.xml".into(),
+        Reply::data(
+            "application/xml",
+            format!(
+                "<sitemapindex><sitemap><loc>/maps/pages.xml.gz</loc></sitemap><sitemap><loc>{}/outside.xml</loc></sitemap></sitemapindex>",
+                outside.base
+            )
+            .as_bytes(),
+        ),
+    );
+    routes.insert(
+        "/maps/pages.xml.gz".into(),
+        Reply::data(
+            "application/gzip",
+            &gzip(b"<urlset><url><loc>/orphan</loc></url><url><loc>/second</loc></url><url><loc>/secret</loc></url></urlset>"),
+        ),
+    );
+    let server = serve_with(|base| {
+        // robots.txt Sitemap lines are absolute; an out-of-scope one is ignored.
+        routes.insert(
+            "/robots.txt".into(),
+            Reply::data(
+                "text/plain",
+                format!("User-agent: *\nDisallow: /secret\nSitemap: {base}/maps/index.xml\nSitemap: https://elsewhere.invalid/map.xml\n").as_bytes(),
+            ),
+        );
+        routes
+    })
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(&server, root.path());
+    cfg.max_depth = 1;
+    cfg.capture.sitemaps = true;
+    let result = Grabber::create(cfg)
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.status, ProjectStatus::Complete);
+    assert_eq!(result.failed(), 0, "{:?}", result.pages);
+    for path in ["/orphan", "/second", "/maps/index.xml", "/maps/pages.xml.gz"] {
+        assert_eq!(page(&result, path).state, PageState::Downloaded, "{path}");
+    }
+    assert!(page(&result, "/maps/pages.xml.gz").sitemap);
+    assert_eq!(page(&result, "/orphan").depth, 1);
+    assert!(matches!(page(&result, "/secret").state, PageState::Skipped(_)));
+    assert!(!result.pages.iter().any(|page| page.url.ends_with("/deeper")));
+    assert!(paths(&outside).is_empty());
+    assert!(!paths(&server).contains(&"/secret".into()));
+    // Sitemaps are crawl input, not part of the offline copy.
+    let mirror = std::fs::read_dir(result.mirror_dir.unwrap()).unwrap().count();
+    assert_eq!(mirror, 3);
+
+    // Without declared sitemaps the guessed /sitemap.xml is tried; its absence is no failure.
+    let server = serve(HashMap::from([("/".into(), Reply::html("<p>home"))])).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(&server, root.path());
+    cfg.capture.sitemaps = true;
+    let result = Grabber::create(cfg)
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.status, ProjectStatus::Complete);
+    assert_eq!(result.failed(), 0);
+    assert!(matches!(page(&result, "/sitemap.xml").state, PageState::Skipped(_)));
+
+    // Off by default: no sitemap request at all.
+    let server = serve(HashMap::from([("/".into(), Reply::html("<p>home"))])).await;
+    let root = tempfile::tempdir().unwrap();
+    Grabber::create(config(&server, root.path()))
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!paths(&server).iter().any(|path| path.contains("sitemap")));
+}
+
+fn state_files(root: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(root.join(".swoop-grabber"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("state-"))
+        .collect()
+}
+
+#[tokio::test]
+async fn state_snapshots_are_pruned_and_paths_stay_plain() {
+    let index = (0..40)
+        .map(|number| format!(r#"<img src="/{number}.png">"#))
+        .collect::<String>();
+    let mut routes = HashMap::from([("/".into(), Reply::html(&index))]);
+    for number in 0..40 {
+        routes.insert(
+            format!("/{number}.png"),
+            Reply::data("image/png", format!("png {number}").as_bytes()),
+        );
+    }
+    let server = serve(routes).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut project = Grabber::create(config(&server, root.path())).unwrap();
+    let result = project.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(result.downloaded(), 41);
+    let files = state_files(root.path());
+    assert!(
+        (1..=3).contains(&files.len()),
+        "old snapshots must be pruned: {files:?}"
+    );
+    // The newest snapshot holds the final result.
+    let reopened = Grabber::open(root.path()).unwrap().snapshot();
+    assert_eq!(reopened.revision, result.revision);
+    assert_eq!(reopened.downloaded(), 41);
+    for path in [
+        Some(&reopened.config.output_dir),
+        reopened.mirror_dir.as_ref(),
+        reopened.entry_path.as_ref(),
+    ] {
+        let path = path.unwrap().display().to_string();
+        assert!(!path.starts_with(r"\\?\"), "verbatim path leaked: {path}");
+    }
+}
+
+#[tokio::test]
+async fn project_with_missing_browser_opens_and_reports_specific_config_errors() {
+    let server = serve(HashMap::from([("/".into(), Reply::html("<p>home"))])).await;
+    let root = tempfile::tempdir().unwrap();
+    let browser = tempfile::NamedTempFile::new().unwrap();
+    let mut cfg = config(&server, root.path());
+    cfg.render.enabled = true;
+    cfg.render.executable = browser.path().to_path_buf();
+    Grabber::create(cfg).unwrap();
+    drop(browser);
+    // Moved or uninstalled browser: the project still opens so it can be fixed.
+    let mut project = Grabber::open(root.path()).unwrap();
+    let error = project
+        .run(CancellationToken::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("找不到动态渲染浏览器"), "{error}");
+    let saved = project.snapshot().config;
+    let mut moved = saved.clone();
+    moved.start_url = format!("{}/other", server.base);
+    moved.render.enabled = false;
+    let error = project.update_config(moved).unwrap_err().to_string();
+    assert!(error.contains("起始网址"), "{error}");
+    let mut moved = saved.clone();
+    moved.output_dir = root.path().join("elsewhere");
+    moved.render.enabled = false;
+    let error = project.update_config(moved).unwrap_err().to_string();
+    assert!(error.contains("目录"), "{error}");
+    let mut fixed = saved;
+    fixed.render.enabled = false;
+    project.update_config(fixed).unwrap();
+    let result = project.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(result.downloaded(), 1);
+}
+
+/// Browser processes and temporary profiles a project's renders left behind.
+async fn render_leftovers(project: &Grabber) -> (usize, usize) {
+    use sha2::Digest;
+    let output = project.snapshot().config.output_dir;
+    let digest = format!(
+        "{:x}",
+        sha2::Sha256::digest(output.as_os_str().as_encoded_bytes())
+    );
+    let marker = format!("swoop-render-{}", &digest[..16]);
+    let profiles = std::fs::read_dir(std::env::temp_dir().join(&marker))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    let mut processes = usize::MAX;
+    for _ in 0..20 {
+        #[cfg(windows)]
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "@(Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne $PID -and $_.CommandLine -like '*{marker}*' }}).Count"
+                ),
+            ])
+            .output()
+            .unwrap();
+        #[cfg(not(windows))]
+        let output = std::process::Command::new("pgrep")
+            .args(["-f", &marker])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        processes = if cfg!(windows) {
+            text.trim().parse().unwrap()
+        } else {
+            text.lines().count()
+        };
+        if processes == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    (processes, profiles)
+}
+
 fn renderer_binary() -> std::path::PathBuf {
     std::env::var_os("SWOOP_GRABBER_CHROMIUM")
         .expect(
@@ -1026,6 +1573,12 @@ async fn real_chromium_renders_javascript_and_blocks_outside_origin() {
         swoop_grabber::PageSource::BrowserRendered
     );
     assert!(result.rendered_network_bytes > 0);
+    // Only the stored DOM and the image count; the static page body is not read.
+    assert_eq!(
+        result.received_bytes,
+        result.pages.iter().map(|page| page.bytes).sum::<u64>()
+    );
+    assert_eq!(render_leftovers(&project).await, (0, 0));
     assert!(
         paths(&outside).is_empty(),
         "renderer must not reach another origin: {:?}",
@@ -1094,6 +1647,7 @@ async fn real_chromium_timeout_dom_and_network_limits_fail_explicitly() {
             "{case}: {error}"
         );
         assert!(result.entry_path.is_none());
+        assert_eq!(render_leftovers(&project).await, (0, 0), "{case}");
     }
 }
 
@@ -1142,6 +1696,7 @@ async fn real_chromium_cancellation_stops_browser_and_releases_project() {
     assert_eq!(snapshot.status, ProjectStatus::Cancelled);
     assert!(start.elapsed() < Duration::from_secs(3));
     let mut reopened = Grabber::open(root.path()).unwrap();
+    assert_eq!(render_leftovers(&reopened).await, (0, 0));
     let mut config = reopened.snapshot().config;
     config.render.enabled = false;
     reopened.update_config(config).unwrap();
