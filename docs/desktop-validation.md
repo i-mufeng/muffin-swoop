@@ -90,11 +90,13 @@ Swoop-0.1.0-windows-x86_64-release-setup.exe
 Swoop-0.1.0-windows-x86_64-release-setup.exe.sha256
 ```
 
-`-setup.exe` 是 NSIS 安装包（`installMode = both`）：安装器以 Highest 执行级别启动，管理员账号会看到一次 UAC 授权（用于写入 Edge/Firefox 的扩展登记策略），普通账号不弹窗、仍可纯按用户安装。默认按当前用户装到 `%LOCALAPPDATA%\Swoop\`（可在安装模式页选“为所有用户安装”到 Program Files），写入对应范围的「已安装应用」卸载项。安装目录与 zip 一样把 `swoop.exe`、`swoop-cli.exe`、`build-info.txt` 放在一起，签名更新可以原地替换。安装界面按系统语言显示简体中文或英文。卸载时可勾选删除应用数据 `%APPDATA%\com.muffin.swoop`，默认不勾选；已下载的文件不会被删除。静默安装用 `setup.exe /S /NS`（默认当前用户，可加 `/AllUsers`），`/NS` 表示不建快捷方式，`/D=路径` 可改安装目录（必须放在最后且不加引号）。CI 会做一次静默安装、校验文件哈希、运行已安装的 CLI，然后静默卸载。
+`-setup.exe` 是 NSIS 安装包（`installMode = both`）：安装器以 Highest 执行级别启动，管理员账号会看到一次 UAC 授权（用于写入 Edge/Firefox 的扩展登记策略），普通账号不弹窗、仍可纯按用户安装。默认按当前用户装到 `%LOCALAPPDATA%\Programs\Swoop\`，以前装过时沿用上次的安装位置（可在安装模式页选“为所有用户安装”到 Program Files），写入对应范围的「已安装应用」卸载项。安装目录与 zip 一样把 `swoop.exe`、`swoop-cli.exe`、`build-info.txt` 放在一起，签名更新可以原地替换。安装界面按系统语言显示简体中文或英文。卸载时可勾选删除应用数据 `%APPDATA%\com.muffin.swoop`，默认不勾选；已下载的文件不会被删除。静默安装用 `setup.exe /S /NS`（默认当前用户，可加 `/AllUsers`），`/NS` 表示不建快捷方式，`/D=路径` 可改安装目录（必须放在最后且不加引号）。CI 会做一次静默安装、校验文件哈希、运行已安装的 CLI，然后静默卸载。
 
 安装界面用的是自定义模板 `scripts/windows-installer/installer.nsi`，在 cargo-packager 0.11.8 默认模板的基础上修改，改动处都标了 `Swoop:`；升级 cargo-packager 时要对照上游模板合并。主要改动：声明 DPI 感知，高分屏上不再被系统按位图拉伸；中文界面用 Microsoft YaHei UI，英文用 Segoe UI，替换语言文件里默认的宋体 / MS Shell Dlg 点阵字体；页面精简为欢迎 → 目录 → 安装 → 完成，开始菜单快捷方式直接放进「开始」的应用列表，完成页可勾选创建桌面快捷方式、安装后启动。侧栏和页眉的品牌图由 `python3 scripts/make_installer_art.py` 生成 100%–250% 共六档 PNG（`assets/brand/swoop/installer/`），打包脚本再转成 24 位 BMP；安装器运行时按控件的实际像素尺寸挑选一档，避免小图被放大。
 
-已知限制：自更新只替换文件，「已安装应用」里显示的版本号停留在安装时的版本；卸载不会清除应用自己写入的开机启动项，也不会删除更新器留在安装目录中的 `.swoop-backup-*` 备份，这时目录会被保留。
+安装器可能带着管理员令牌运行，所以完成页的「安装后启动」和静默安装的 `/R` 都经 `explorer.exe` 交给当前登录的外壳启动 Swoop，应用以普通用户令牌运行，不继承安装器的提权。安装或卸载时发现 Swoop 正在运行，先执行安装目录里的 `swoop-cli.exe quit` 请求正常退出（保存任务、关闭数据库），十秒后仍未退出才结束进程；旧版本的 CLI 不认识 `quit`，这时直接结束进程。卸载会删除指向本安装目录 `swoop.exe` 的 `HKCU\…\Run\Swoop` 登录启动项及其 `StartupApproved` 记录（指向其他位置的保留），并删除应用内更新留在安装目录的 `.swoop-backup-*`、`.swoop-new-*`、`.swoop-rollback-*`，使安装目录可以被删掉。应用内更新后，新版本启动时会把当前用户安装的「已安装应用」版本号改为当前版本（见 `docs/updates.md`）。
+
+已知限制：按机器安装到 Program Files 的副本不能应用内更新（当前账户没有安装目录写权限），设置页会在下载前提示改用安装包覆盖安装。
 
 把 zip 解压到当前用户可写目录，例如 `%LOCALAPPDATA%\Programs\Swoop\` 或 `%USERPROFILE%\Downloads\Swoop 验收\`，直接双击 `swoop.exe`。不使用“以管理员身份运行”，不注册服务、不改系统 PATH。哈希用 `Get-FileHash <zip> -Algorithm SHA256` 与 `.sha256` 比较。debug 版本出现控制台是预期行为，release 版本使用 Windows GUI 子系统。
 
@@ -335,3 +337,16 @@ FTP 报告：`target/iteration-validation/idm-completion-ftp-release-smoke/ftp-d
 | 本机编译 | 用假二进制和 PIL 转出的 BMP 跑 `cargo packager --formats nsis`，自定义模板经 makensis 3.13 编译通过，只有非 Windows 主机上 `File /a` 的 3 条警告，原版模板也有这 3 条。生成的 setup.exe 中 manifest 含 `dpiAware true`（原版没有）；`SetFont` 对 2052 / 1033 分别生效；六档侧栏和页眉 BMP 都已打进安装器与卸载器。 |
 | 更正 | 上一节「makensis 3.13 遇到 `StrFunc.nsh` 就 `bad_alloc`」的结论不准确：在 `C` locale 下连空脚本也会崩溃，设置 `LC_ALL=en_US.UTF-8` 后可正常编出完整的 setup.exe。 |
 | 未执行 | 未在 Windows 上实际查看界面（字体渲染、各档 DPI 下的选图、卸载页复选框位置），也未跑静默安装烟测，这些要等 Windows CI 或实机验证。 |
+
+### 2026-12-06 Windows 安装包本机烟测
+
+在 Windows 11（管理员账户的未提权令牌）用 `scripts/package-windows.ps1 -Profile debug` 打出 debug 安装包后执行。打包使用独立 `CARGO_TARGET_DIR`；浏览器扩展 CRX 用临时生成的一次性密钥签名（与正式扩展 ID 不同），只用于本次烟测，没有签名、发布或上传。安装器以 `__COMPAT_LAYER=RunAsInvoker` 运行，不弹 UAC，因此只覆盖按用户安装与未提权路径。烟测前后导出并比对 Chrome/Chromium 扩展登记、Edge 策略和安装位置记忆键，结束后全部与烟测前一致；`HKCU\…\Run\Swoop` 与 `StartupApproved` 在结束时恢复为原值。
+
+| 项目 | 结果 |
+| --- | --- |
+| 静默安装 | `setup.exe /S /NS /D=<临时目录>` 退出码 0，三件套、`FONT-NOTICE.md`、`uninstall.exe` 齐全，三件套与 zip 哈希一致，写入 `HKCU` 卸载项（`DisplayVersion` 0.8.2），已安装的 `swoop-cli.exe --json --version` 正常。 |
+| `/D` 失效（已修复） | 修复前 `MULTIUSER_INIT` 会把 `$INSTDIR` 改回安装模式默认位置或上次记忆的位置：本机先后装进了 `%LOCALAPPDATA%\Swoop` 与 `%LOCALAPPDATA%\Programs\Swoop`（随后按哈希核对后删除）。模板现在在初始化后恢复命令行给出的目录，复测装进指定目录。 |
+| 正常退出 | 以独立 `SWOOP_DATA_DIR` 启动已安装的 `swoop.exe --background`，`swoop-cli status` 应答后静默卸载：卸载程序经 `swoop-cli quit` 让应用在约 1 秒内以退出码 0 结束，没有走强制结束。 |
+| 卸载清理 | 三件套与卸载项删除；指向本安装 `swoop.exe` 的 Run 值及其 `StartupApproved` 记录删除；预置的 `.swoop-backup-*`、`.swoop-new-*`、`.swoop-rollback-*` 删除。`_?=` 方式运行时 `uninstall.exe` 本身留在目录中，属预期。 |
+| 他处启动项 | 第二轮安装后把 Run 值改为指向其他目录，卸载后该值保留。 |
+| 未执行 | 未用 GUI 安装界面实测完成页「安装后启动」与 `/R` 经 `explorer.exe` 启动后的令牌级别（脚本已改，需在管理员账户提权安装后用任务管理器“提升”列核对）；未测按机器安装、release 包、签名包；商店 MSIX（启动任务、包 AUMID 通知）因本机没有 MakeAppx 和开发者模式未打包侧载。 |

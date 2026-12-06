@@ -333,7 +333,10 @@ FunctionEnd
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "$(createDesktop)"
 !define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
 ; Show run app after installation.
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${MAINBINARYNAME}.exe"
+; Swoop: the installer may hold an administrator token; start the app through the shell so it
+; runs with the signed-in user's normal token instead of inheriting the elevation.
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_FINISH
 
@@ -425,7 +428,11 @@ FunctionEnd
 !macroend
 
 Var PassiveMode
+; Swoop: the directory given with /D. MULTIUSER_INIT below replaces $INSTDIR with the install
+; mode's default (or the remembered previous location), which silently ignored /D.
+Var CommandLineInstDir
 Function .onInit
+  StrCpy $CommandLineInstDir $INSTDIR
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   IfErrors +2 0
     StrCpy $PassiveMode 1
@@ -461,6 +468,10 @@ Function .onInit
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_INIT
   !endif
+
+  ${If} $CommandLineInstDir != ""
+    StrCpy $INSTDIR $CommandLineInstDir
+  ${EndIf}
 FunctionEnd
 
 
@@ -494,6 +505,20 @@ SectionEnd
       IfSilent kill 0
       ${IfThen} $PassiveMode != 1 ${|} MessageBox MB_OKCANCEL "$(appRunningOkKill)" IDOK kill IDCANCEL cancel ${|}
       kill:
+        ; Swoop: ask the running instance to quit normally (tasks saved, database closed) and
+        ; give it ten seconds; only then end the process.
+        IfFileExists "$INSTDIR\swoop-cli.exe" 0 force_kill
+          nsExec::Exec '"$INSTDIR\swoop-cli.exe" quit'
+          Pop $R0
+          StrCpy $R1 0
+          wait_quit:
+            Sleep 500
+            nsis_tauri_utils::FindProcess "${MAINBINARYNAME}.exe"
+            Pop $R0
+            IntCmp $R0 0 0 app_check_done app_check_done
+            IntOp $R1 $R1 + 1
+            IntCmp $R1 20 force_kill wait_quit force_kill
+      force_kill:
         nsis_tauri_utils::KillProcess "${MAINBINARYNAME}.exe"
         Pop $R0
         Sleep 500
@@ -619,8 +644,14 @@ Function .onInstSuccess
   check_r_flag:
     ${GetOptions} $CMDLINE "/R" $R0
     IfErrors run_done 0
-      Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'
+      Call RunMainBinary
   run_done:
+FunctionEnd
+
+; Swoop: explorer.exe hands the launch to the running shell, which starts the app with the
+; user's unelevated token even when this installer runs elevated.
+Function RunMainBinary
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\${MAINBINARYNAME}.exe"'
 FunctionEnd
 
 Function un.onInit
@@ -675,6 +706,23 @@ Section Uninstall
 
   ; Swoop 运行时登记的通知标识（crates/app/src/notifications.rs）
   DeleteRegKey HKCU "Software\Classes\AppUserModelId\com.muffin.swoop"
+
+  ; Swoop: 应用自己写入的登录启动项（crates/app/src/startup.rs）。只删指向本安装的那一条，
+  ; 另一份安装登记的启动项保留。StrCmp 不区分大小写。
+  ReadRegStr $R0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Swoop"
+  StrCmp $R0 '"$INSTDIR\${MAINBINARYNAME}.exe" --background' un_run_owned
+  StrCmp $R0 '"$INSTDIR\${MAINBINARYNAME}.exe"--background' un_run_owned
+  StrCmp $R0 '"$INSTDIR\${MAINBINARYNAME}.exe"' un_run_owned un_run_done
+  un_run_owned:
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Swoop"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "Swoop"
+  un_run_done:
+
+  ; Swoop: 应用内更新留在安装目录的旧版备份、未发布的新版和回滚暂存（crates/updater）
+  Delete "$INSTDIR\.swoop-backup-*"
+  Delete "$INSTDIR\.swoop-new-*"
+  Delete "$INSTDIR\.swoop-rollback-*"
+  Delete "$INSTDIR\.swoop-probe-*"
 
   ; Delete uninstaller
   Delete "$INSTDIR\uninstall.exe"
