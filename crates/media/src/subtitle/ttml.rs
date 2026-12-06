@@ -124,7 +124,22 @@ fn validate(node: &Node) -> Result<(), MediaError> {
     for child in node.nodes() { validate(child)?; }
     Ok(())
 }
-pub(super) fn parse(bytes: &[u8], config: &SubtitleConfig, extent: Option<f64>) -> Result<(Vec<Cue>, Option<String>), MediaError> {
+/// A standalone document, as WebVTT cue payloads.
+pub(super) fn document(bytes: &[u8], config: &SubtitleConfig, extent: Option<f64>) -> Result<(Vec<Cue>, Option<String>), MediaError> {
+    let (mut cues, language) = parse(bytes, config, extent)?;
+    super::escape_plain(&mut cues);
+    Ok((cues, language))
+}
+/// One `stpp` sample: a complete document on the track timeline that is only
+/// in effect for the sample's own interval.
+pub(super) fn parse_sample(sample: &super::bmff::Sample<'_>, config: &SubtitleConfig) -> Result<(Vec<Cue>, Option<String>), MediaError> {
+    let (mut cues, language) = document(sample.bytes, config, Some(sample.end))?;
+    let (start, end) = ((sample.start * 1000.0).round() as u64, (sample.end * 1000.0).round() as u64);
+    for cue in &mut cues { cue.start_ms = cue.start_ms.max(start); cue.end_ms = cue.end_ms.min(end); }
+    cues.retain(|cue| cue.end_ms > cue.start_ms);
+    Ok((cues, language))
+}
+fn parse(bytes: &[u8], config: &SubtitleConfig, extent: Option<f64>) -> Result<(Vec<Cue>, Option<String>), MediaError> {
     let root = xml::parse(std::str::from_utf8(bytes).map_err(|_| MediaError::InvalidSubtitle)?.trim_start_matches('\u{feff}'))?;
     if root.local() != "tt" { return Err(MediaError::InvalidSubtitle); }
     validate(&root)?;

@@ -19,6 +19,9 @@ use swoop_media::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[path = "../src/subtitle/fixture.rs"]
+mod text_fixture;
+
 type Requests = Arc<Mutex<Vec<(String, Vec<String>)>>>;
 type Replacement = Arc<Mutex<Option<(String, String)>>>;
 
@@ -504,6 +507,95 @@ impl Fixture {
             .replace("zho.vtt", "zho-captions.mp4");
         fs::write(self.dir.path().join("mov-text.mpd"), mov_text).unwrap();
     }
+    /// The same two cues per language as `add_subtitles`, in the formats FFmpeg
+    /// cannot demux from a manifest: TTML documents, `stpp` and `wvtt` samples.
+    fn add_converted_subtitles(&self) {
+        self.add_quality_tracks();
+        let write = |name: String, bytes: Vec<u8>| fs::write(self.dir.path().join(name), bytes).unwrap();
+        for (language, first, second) in
+            [("eng", "English first", "English second"), ("zho", "中文字幕第一句", "中文字幕第二句")]
+        {
+            let cues = [("00:00:00.200", "00:00:01.200", first), ("00:00:01.500", "00:00:02.800", second)];
+            write(format!("{language}.ttml"), text_fixture::ttml(language, &cues).into_bytes());
+            write(format!("{language}-stpp-init.mp4"), text_fixture::init(b"stpp", 1000, language));
+            for (number, cue) in cues.iter().enumerate() {
+                let document = text_fixture::ttml(language, std::slice::from_ref(cue)).into_bytes();
+                write(
+                    format!("{language}-stpp-{}.m4s", number + 1),
+                    text_fixture::fragment(number as u64 * 1500, &[(1500, document)]),
+                );
+            }
+            write(format!("{language}-wvtt-init.mp4"), text_fixture::init(b"wvtt", 1000, language));
+            write(
+                format!("{language}-wvtt-1.m4s"),
+                text_fixture::fragment(
+                    0,
+                    &[
+                        (200, text_fixture::vtt_gap()),
+                        (1000, text_fixture::vtt_cue(first)),
+                        (300, text_fixture::vtt_gap()),
+                    ],
+                ),
+            );
+            write(
+                format!("{language}-wvtt-2.m4s"),
+                text_fixture::fragment(1500, &[(1300, text_fixture::vtt_cue(second)), (200, text_fixture::vtt_gap())]),
+            );
+            for codec in ["stpp", "wvtt"] {
+                write(
+                    format!("{language}-{codec}.m3u8"),
+                    format!(
+                        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"{language}-{codec}-init.mp4\"\n#EXTINF:1.5,\n{language}-{codec}-1.m4s\n#EXTINF:1.5,\n{language}-{codec}-2.m4s\n#EXT-X-ENDLIST\n"
+                    )
+                    .into_bytes(),
+                );
+            }
+        }
+        let mpd = fs::read_to_string(self.dir.path().join("qualities.mpd")).unwrap();
+        let master = fs::read_to_string(self.dir.path().join("qualities.m3u8")).unwrap();
+        for (name, attributes, addressing) in [
+            ("ttml", "mimeType=\"application/ttml+xml\"", "<BaseURL>LANG.ttml</BaseURL>"),
+            (
+                "stpp",
+                "mimeType=\"application/mp4\" codecs=\"stpp.ttml.im1t\"",
+                "<SegmentTemplate timescale=\"1000\" startNumber=\"1\" initialization=\"LANG-stpp-init.mp4\" media=\"LANG-stpp-$Number$.m4s\"><SegmentTimeline><S t=\"0\" d=\"1500\" r=\"1\"/></SegmentTimeline></SegmentTemplate>",
+            ),
+            (
+                "wvtt",
+                "mimeType=\"application/mp4\" codecs=\"wvtt\"",
+                "<SegmentList timescale=\"1000\"><Initialization sourceURL=\"LANG-wvtt-init.mp4\"/><SegmentURL media=\"LANG-wvtt-1.m4s\"/><SegmentURL media=\"LANG-wvtt-2.m4s\"/></SegmentList>",
+            ),
+        ] {
+            let sets: String = ["eng", "zho"]
+                .into_iter()
+                .map(|language| {
+                    format!(
+                        "<AdaptationSet id=\"sub-{language}\" contentType=\"text\" {attributes} lang=\"{language}\"><Representation id=\"caption-{language}\" bandwidth=\"256\">{}</Representation></AdaptationSet>",
+                        addressing.replace("LANG", language)
+                    )
+                })
+                .collect();
+            write(format!("converted-{name}.mpd"), mpd.replace("</Period>", &format!("{sets}</Period>")).into_bytes());
+            if name == "ttml" {
+                continue;
+            }
+            let renditions: String = [("eng", "English captions"), ("zho", "Chinese captions")]
+                .into_iter()
+                .map(|(language, label)| {
+                    format!("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{label}\",LANGUAGE=\"{language}\",URI=\"{language}-{name}.m3u8\"\n")
+                })
+                .collect();
+            let codecs = if name == "stpp" { "mp4a.40.2,stpp.ttml.im1t\"" } else { "mp4a.40.2\"" };
+            write(
+                format!("converted-{name}.m3u8"),
+                master
+                    .replace("#EXTM3U\n", &format!("#EXTM3U\n{renditions}"))
+                    .replace("mp4a.40.2\"", codecs)
+                    .replace("AUDIO=\"audio\"\n", "AUDIO=\"audio\",SUBTITLES=\"subs\"\n")
+                    .into_bytes(),
+            );
+        }
+    }
 }
 
 fn probe_subtitles(path: &Path, codec: Option<&str>) {
@@ -575,6 +667,53 @@ async fn selected_hls_and_dash_subtitles_match_language_timing_and_container() {
         let result = downloader.download(request, CancellationToken::new(), |_| {}).await;
         assert!(result.is_ok(), "default off {manifest}: {result:?}");
         probe_subtitles(&output, None);
+    }
+    fixture.assert_clean();
+}
+
+#[tokio::test]
+#[ignore = "requires real FFmpeg/FFprobe; TTML/IMSC and boxed WebVTT are converted before FFmpeg muxes them"]
+async fn converted_ttml_stpp_and_boxed_webvtt_subtitles_match_language_timing_and_container() {
+    use swoop_media::SubtitleFormat;
+    let fixture = Fixture::new();
+    fixture.add_converted_subtitles();
+    let downloader = fixture.downloader();
+    for (manifest, format) in [
+        ("converted-ttml.mpd", SubtitleFormat::Ttml),
+        ("converted-stpp.mpd", SubtitleFormat::Ttml),
+        ("converted-wvtt.mpd", SubtitleFormat::Mp4WebVtt),
+        ("converted-stpp.m3u8", SubtitleFormat::Ttml),
+        ("converted-wvtt.m3u8", SubtitleFormat::Mp4WebVtt),
+    ] {
+        let info = downloader
+            .inspect(&fixture.request(manifest, "unused.mp4").source, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(info.subtitle_tracks.len(), 2, "{manifest}: {info:?}");
+        assert!(info.subtitle_tracks.iter().all(|track| track.format == format), "{manifest}: {info:?}");
+        let chinese = info.subtitle_tracks.iter().find(|track| track.language.as_deref() == Some("zho")).unwrap();
+        for (extension, codec) in [("mp4", "mov_text"), ("mkv", "subrip")] {
+            let mut request = fixture.request(manifest, &format!("converted-{manifest}.{extension}"));
+            request.selection.audio = AudioSelection::PreferredLanguage("en".into());
+            request.selection.subtitle = SubtitleSelection::Track(chinese.id.clone());
+            let output = request.destination.clone();
+            let result = downloader.download(request, CancellationToken::new(), |_| {}).await;
+            assert!(result.is_ok(), "{manifest}/{extension}: {result:?}");
+            probe_selected(&output, 180, Some((1, "44100")));
+            probe_subtitles(&output, Some(codec));
+        }
+    }
+    // A missing text segment fails the download instead of dropping its cues.
+    fs::remove_file(fixture.dir.path().join("zho-stpp-2.m4s")).unwrap();
+    for manifest in ["converted-stpp.mpd", "converted-stpp.m3u8"] {
+        let mut request = fixture.request(manifest, &format!("missing-{manifest}.mp4"));
+        let info = downloader.inspect(&request.source, &CancellationToken::new()).await.unwrap();
+        let chinese = info.subtitle_tracks.iter().find(|track| track.language.as_deref() == Some("zho")).unwrap();
+        request.selection.subtitle = SubtitleSelection::Track(chinese.id.clone());
+        let output = request.destination.clone();
+        let result = downloader.download(request, CancellationToken::new(), |_| {}).await;
+        assert!(matches!(result, Err(MediaError::HttpStatus(404))), "{manifest}: {result:?}");
+        assert!(!output.exists());
     }
     fixture.assert_clean();
 }

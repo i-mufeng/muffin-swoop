@@ -141,7 +141,7 @@ pub(crate) async fn inspect(
         if seen.len() > config.max_playlists || depth > 4 {
             return Err(MediaError::ManifestLimit);
         }
-        let mut response = transport.get(url, &headers, auth, cancel).await?;
+        let mut response = transport.get(url.clone(), &headers, auth, cancel).await?;
         if !response.status().is_success() {
             return Err(MediaError::HttpStatus(response.status().as_u16()));
         }
@@ -174,6 +174,9 @@ pub(crate) async fn inspect(
             root.is_live |= info.is_live;
             root.uses_aes128 |= info.uses_aes128;
             root.duration = root.duration.max(info.duration);
+            if text.lines().any(|line| line.trim_start().starts_with("#EXT-X-MAP:")) {
+                mark_fragmented_subtitles(root, &url);
+            }
         } else {
             if info.is_master {
                 root_variables = variables.as_ref().clone();
@@ -189,6 +192,32 @@ pub(crate) async fn inspect(
         return Err(MediaError::InvalidManifest);
     }
     Ok(Inspection { info: root.ok_or(MediaError::InvalidManifest)?, imports: root_variables })
+}
+
+/// A subtitle rendition whose playlist carries an initialization segment is
+/// fragmented MP4, which FFmpeg's HLS demuxer cannot read as text. HLS allows
+/// WebVTT (`wvtt`) and IMSC1 text (`stpp`) there; IMSC must be declared in the
+/// variant's CODECS, so that attribute tells the two apart for display. The
+/// conversion itself reads the codec from the initialization segment.
+fn mark_fragmented_subtitles(root: &mut MediaInfo, playlist: &Url) {
+    let MediaInfo { subtitle_tracks, variants, .. } = root;
+    for track in subtitle_tracks {
+        if !matches!(&track.locator, SubtitleLocator::Hls { uri, .. } if uri == playlist.as_str()) {
+            continue;
+        }
+        let codecs = variants
+            .iter()
+            .filter(|variant| variant.subtitle_group == track.group)
+            .filter_map(|variant| variant.codecs.as_deref())
+            .flat_map(|codecs| codecs.split(','))
+            .map(str::trim)
+            .find(|codec| codec.starts_with("stpp"));
+        (track.format, track.codecs) = match codecs {
+            Some(codec) if codec.contains("im1i") => (SubtitleFormat::Unsupported, Some(codec.to_owned())),
+            Some(codec) => (SubtitleFormat::Ttml, Some(codec.to_owned())),
+            None => (SubtitleFormat::Mp4WebVtt, Some("wvtt".into())),
+        };
+    }
 }
 
 fn resolve(base: &Url, value: &str) -> Result<Url, MediaError> {
@@ -472,6 +501,15 @@ fn parse_dash(text: &str, base: &Url) -> Result<MediaInfo, MediaError> {
                                 SubtitleFormat::Ass
                             } else if codecs.as_deref().is_some_and(|codec| codec == "tx3g" || codec == "mov_text") {
                                 SubtitleFormat::MovText
+                            } else if codecs.as_deref().is_some_and(|codec| codec.contains("im1i")) {
+                                // IMSC image profile: bitmaps, nothing to convert to text.
+                                SubtitleFormat::Unsupported
+                            } else if mime == "application/ttml+xml"
+                                || codecs.as_deref().is_some_and(|codec| codec.starts_with("stpp"))
+                            {
+                                SubtitleFormat::Ttml
+                            } else if codecs.as_deref().is_some_and(|codec| codec.starts_with("wvtt")) {
+                                SubtitleFormat::Mp4WebVtt
                             } else {
                                 SubtitleFormat::Unsupported
                             };
@@ -640,15 +678,24 @@ mod tests {
             "<MPD><Period>",
             "<AdaptationSet contentType=\"text\" mimeType=\"text/vtt\" lang=\"eng\"><Representation id=\"vtt\"><BaseURL>en.vtt</BaseURL></Representation></AdaptationSet>",
             "<AdaptationSet contentType=\"text\" mimeType=\"application/mp4\" lang=\"zho\"><Representation id=\"text\" codecs=\"tx3g\"/></AdaptationSet>",
-            "<AdaptationSet contentType=\"text\" mimeType=\"application/mp4\"><Representation id=\"ttml\" codecs=\"stpp\"/><Representation id=\"boxed-vtt\" codecs=\"wvtt\"/></AdaptationSet>",
+            "<AdaptationSet contentType=\"text\" mimeType=\"application/mp4\"><Representation id=\"ttml\" codecs=\"stpp.ttml.im1t\"/><Representation id=\"boxed-vtt\" codecs=\"wvtt\"/></AdaptationSet>",
+            "<AdaptationSet mimeType=\"application/ttml+xml\" lang=\"eng\"><Representation id=\"sidecar\"><BaseURL>en.ttml</BaseURL></Representation></AdaptationSet>",
+            "<AdaptationSet contentType=\"text\" mimeType=\"application/mp4\"><Representation id=\"bitmap\" codecs=\"stpp.ttml.im1i\"/><Representation id=\"unknown\" codecs=\"dvbs\"/></AdaptationSet>",
             "</Period></MPD>"
         );
         let info = parse_dash(xml, &base()).unwrap();
         assert_eq!(
             info.subtitle_tracks.iter().map(|track| track.format).collect::<Vec<_>>(),
-            [SubtitleFormat::WebVtt, SubtitleFormat::MovText, SubtitleFormat::Unsupported, SubtitleFormat::Unsupported]
-        );
-        assert_eq!(info.subtitle_tracks[1].language.as_deref(), Some("zho"));
+            [
+                SubtitleFormat::WebVtt,
+                SubtitleFormat::MovText,
+                SubtitleFormat::Ttml,
+                SubtitleFormat::Mp4WebVtt,
+                SubtitleFormat::Ttml,
+                SubtitleFormat::Unsupported,
+                SubtitleFormat::Unsupported
+            ]
+        );        assert_eq!(info.subtitle_tracks[1].language.as_deref(), Some("zho"));
         assert!(matches!(
             parse_dash(&xml.replace("<BaseURL>", "<ContentProtection/><BaseURL>"), &base()),
             Err(MediaError::ProtectedMedia)

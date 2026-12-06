@@ -14,8 +14,6 @@ mod network;
 mod publication;
 mod selection;
 mod session_auth;
-// TTML/IMSC/wvtt 转换尚未接入下载流程；目前只用到 DASH 清单过滤与配置。
-#[allow(dead_code)]
 mod subtitle;
 mod limiter;
 
@@ -458,7 +456,10 @@ impl MediaDownloader {
         // therefore not a requirement, whatever the FFmpeg version.
         if let Some(subtitle) = plan.subtitle {
             match subtitle {
-                SubtitleFormat::WebVtt if !capabilities.webvtt_decode => {
+                // Converted tracks reach FFmpeg as a WebVTT document.
+                SubtitleFormat::WebVtt | SubtitleFormat::Ttml | SubtitleFormat::Mp4WebVtt
+                    if !capabilities.webvtt_decode =>
+                {
                     return Err(MediaError::FfmpegUnsupported("WebVTT 字幕解码/解复用器"));
                 }
                 SubtitleFormat::MovText if !capabilities.mov_text_decode => {
@@ -484,6 +485,25 @@ impl MediaDownloader {
             return Err(MediaError::LiveRequiresDuration);
         }
         let temporary = publication.stage()?;
+        // TTML/IMSC and boxed WebVTT are read from the origin here, through the
+        // same transport, and handed to FFmpeg as one WebVTT document.
+        let converted = match plan.converted.take() {
+            Some(track) => Some(
+                subtitle::collect(
+                    &self.transport,
+                    &headers,
+                    &auth,
+                    &self.config.subtitles,
+                    &track,
+                    &request.source.url,
+                    &plan.inputs[0],
+                    request.duration_limit,
+                    &cancel,
+                )
+                .await?,
+            ),
+            None => None,
+        };
         // FFmpeg only ever opens loopback capability URLs, so request headers,
         // credentials, proxies and rate limits stay in the controlled transport.
         // MMST is raw TCP: it has no HTTP request headers and cannot be relayed,
@@ -491,19 +511,25 @@ impl MediaDownloader {
         let mut gateway = None;
         let mut mmsh = None;
         if info.kind != MediaKind::Mms {
-            gateway = Some(
-                gateway::Gateway::start(
-                    self.transport.clone(),
-                    self.config.clone(),
-                    headers,
-                    auth,
-                    &mut plan.inputs,
-                    imports,
-                    request.duration_limit.filter(|_| info.is_live),
-                    cancel.child_token(),
-                )
-                .await?,
-            );
+            let started = gateway::Gateway::start(
+                self.transport.clone(),
+                self.config.clone(),
+                headers,
+                auth,
+                &mut plan.inputs,
+                imports,
+                request.duration_limit.filter(|_| info.is_live),
+                cancel.child_token(),
+            )
+            .await?;
+            if let Some(converted) = converted {
+                plan.inputs.push(started.serve_text(converted.text));
+                let index = plan.inputs.len() - 1;
+                plan.maps.push(format!("{index}:s:0"));
+                plan.text_input = Some(index);
+                plan.subtitle_language = plan.subtitle_language.take().or(converted.language);
+            }
+            gateway = Some(started);
         } else if let Some(source) = plan.inputs.first().and_then(|input| Url::parse(input).ok())
             && source.scheme() == "mmsh"
         {
@@ -681,6 +707,7 @@ impl MediaDownloader {
             command.args([
                 "-f",
                 match info.kind {
+                    _ if plan.text_input == Some(input_index) => "webvtt",
                     MediaKind::Hls => "hls",
                     MediaKind::Dash => "dash",
                     MediaKind::Mms => "asf",
@@ -864,6 +891,8 @@ mod tests {
                 subtitle: None,
                 subtitle_language: None,
                 subtitle_input: None,
+                converted: None,
+                text_input: None,
             };
             let command = downloader.command(&request, &info, &plan, "matroska", std::path::Path::new("out.part"));
             let arguments: Vec<_> =
@@ -877,6 +906,55 @@ mod tests {
                 "{arguments:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn converted_subtitle_document_is_a_loopback_webvtt_input_with_its_own_stream_map() {
+        let downloader = MediaDownloader::new(MediaConfig::default()).unwrap();
+        let request = MediaRequest {
+            source: MediaSource::new("https://example.org/stream.mpd"),
+            destination: "out.mp4".into(),
+            duration_limit: None,
+            selection: Default::default(),
+            overwrite: false,
+        };
+        let info = MediaInfo {
+            kind: MediaKind::Dash,
+            is_live: false,
+            is_master: false,
+            duration: None,
+            variant_count: 0,
+            uses_aes128: false,
+            variants: vec![],
+            audio_tracks: vec![],
+            subtitle_tracks: vec![],
+        };
+        let plan = selection::Plan {
+            inputs: vec!["http://127.0.0.1:9/token/a/asset.mpd".into(), "http://127.0.0.1:9/token/b/asset.vtt".into()],
+            maps: vec!["0:v:0?".into(), "1:s:0".into()],
+            subtitle: Some(SubtitleFormat::Ttml),
+            subtitle_language: Some("zho".into()),
+            subtitle_input: None,
+            converted: None,
+            text_input: Some(1),
+        };
+        let command = downloader.command(&request, &info, &plan, "mp4", std::path::Path::new("out.part"));
+        let arguments: Vec<_> =
+            command.as_std().get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
+        let formats: Vec<_> = arguments
+            .windows(4)
+            .filter(|window| window[0] == "-f" && window[2] == "-i")
+            .map(|window| (window[1].as_str(), window[3].as_str()))
+            .collect();
+        assert_eq!(
+            formats,
+            [("dash", "http://127.0.0.1:9/token/a/asset.mpd"), ("webvtt", "http://127.0.0.1:9/token/b/asset.vtt")]
+        );
+        // The document is fetched like any other input: no file protocol.
+        assert!(arguments.iter().all(|argument| !argument.contains("file")), "{arguments:?}");
+        assert!(arguments.windows(2).any(|pair| pair == ["-c:s", "mov_text"]));
+        assert!(arguments.windows(2).any(|pair| pair == ["-map", "1:s:0"]));
+        assert!(arguments.iter().any(|argument| argument == "language=zho"));
     }
 
     #[test]

@@ -29,6 +29,8 @@ pub(crate) enum Kind {
     Manifest,
     Key,
     Media,
+    /// A document produced by this process; it has no upstream address.
+    Text,
 }
 #[derive(Clone)]
 struct Resource {
@@ -99,7 +101,7 @@ impl Catalog {
         self.expanded.retain(|_, used| now.saturating_duration_since(*used) < stale_after);
         let before = self.resources.len();
         self.resources.retain(|resource| {
-            resource.kind == Kind::Manifest
+            matches!(resource.kind, Kind::Manifest | Kind::Text)
                 || resource.template.is_some()
                 || now.saturating_duration_since(resource.used) < stale_after
         });
@@ -161,6 +163,8 @@ impl Catalog {
                 }
             }
             Kind::Key => "key",
+            // Generated documents are added by `Gateway::serve_text` only.
+            Kind::Text => return Err(MediaError::UnsupportedGatewayMedia),
             Kind::Media => url
                 .path()
                 .rsplit('.')
@@ -373,7 +377,7 @@ impl Gateway {
     /// Serve this verified live window once before normal refreshes resume.
     /// Used to align independently collected text subtitles with FFmpeg's
     /// first video segment. The source text remains only in memory.
-    #[allow(dead_code)] // 字幕转换接入前只有测试调用
+    #[allow(dead_code)] // 转换字幕目前只支持点播，直播对齐尚未使用；只有测试调用
     pub fn pin_hls_manifest(&mut self, upstream: &str, text: &str) -> Result<(), MediaError> {
         if !text.trim_start().starts_with("#EXTM3U") {
             return Err(MediaError::InvalidManifest);
@@ -537,6 +541,33 @@ impl Gateway {
     pub fn failed(&self) -> bool {
         self.shared.failed.load(Ordering::Acquire)
     }
+    /// Publishes a converted WebVTT document under its own capability URL, so
+    /// FFmpeg reads it like every other input: over loopback HTTP, never from
+    /// a file. The text stays in memory and is not fetched from anywhere.
+    pub fn serve_text(&self, text: String) -> String {
+        let mut catalog = self.shared.catalog.lock().unwrap();
+        let route = format!("/{}/asset.vtt", uuid::Uuid::new_v4().simple());
+        let local = format!("{}{route}", catalog.base);
+        let url = Url::parse(&local).expect("gateway base is a valid URL");
+        let key = format!("text:{route}");
+        let index = catalog.resources.len();
+        catalog.urls.insert(key.clone(), index);
+        catalog.resources.push(Resource {
+            url,
+            key,
+            kind: Kind::Text,
+            depth: 0,
+            route,
+            body: Some(Bytes::from(text)),
+            template: None,
+            imports: Default::default(),
+            refresh: false,
+            pinned_once: false,
+            content_type: "text/vtt",
+            used: std::time::Instant::now(),
+        });
+        local
+    }
 }
 
 async fn bounded_body(
@@ -625,6 +656,14 @@ async fn respond(
     resource: &Resource,
     shared: Arc<Shared>,
 ) -> Result<Response<Body>, MediaError> {
+    if resource.kind == Kind::Text {
+        let bytes = resource.body.clone().unwrap_or_default();
+        let mut response =
+            full(StatusCode::OK, if request.method() == Method::HEAD { Bytes::new() } else { bytes.clone() });
+        response.headers_mut().insert(header::CONTENT_LENGTH, bytes.len().into());
+        response.headers_mut().insert(header::CONTENT_TYPE, resource.content_type.parse().unwrap());
+        return Ok(response);
+    }
     if resource.kind == Kind::Manifest {
         let empty = Bytes::new();
         let bytes = resource.body.as_ref().unwrap_or(&empty);
