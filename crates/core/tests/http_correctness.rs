@@ -419,6 +419,48 @@ fn part_files_are_sparse_while_downloading_and_ordinary_once_published() {
     assert!(std::fs::read(target).unwrap() == *data);
 }
 
+/// Windows：下载完成的文件带“来自互联网”标记，同步替换后的新文件也带；关掉选项后不再写，选项会持久化。
+#[cfg(windows)]
+#[test]
+fn finished_downloads_carry_the_internet_zone_mark_unless_it_is_turned_off() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (old, new) = (Arc::new(body(96 * 1024, 13)), Arc::new(body(96 * 1024, 14)));
+    let updated = Arc::new(AtomicBool::new(false));
+    let (v1, v2, switch) = (old.clone(), new.clone(), updated.clone());
+    let server = serve(move |range, _| honest(if switch.load(Ordering::SeqCst) { &v2 } else { &v1 }, range));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    let zone = |name: &str| std::fs::read_to_string(format!("{}:Zone.Identifier", dir.path().join(name).display()));
+    let named = |name: &str| AddOptions {
+        url: server.url.replace("http://", "http://user:secret@"),
+        dir: dir.path().into(),
+        file_name: Some(name.into()),
+        headers: vec![("Referer".into(), "https://me:pw@example.com/page#top".into())],
+    };
+    let expected =
+        format!("[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/page\r\nHostUrl={}\r\n", server.url);
+    {
+        let engine = stored_engine(&rt, 4, &store);
+        assert!(engine.mark_of_the_web());
+        let id = engine.add(named("marked.bin")).unwrap();
+        assert_eq!(settled(&engine, id), TaskStatus::Completed);
+        assert_eq!(zone("marked.bin").unwrap(), expected);
+        assert!(std::fs::read(dir.path().join("marked.bin")).unwrap() == *old);
+
+        updated.store(true, Ordering::SeqCst);
+        engine.sync_queue(swoop_core::MAIN_QUEUE_ID).unwrap();
+        wait_until("同步替换", || std::fs::read(dir.path().join("marked.bin")).is_ok_and(|bytes| bytes == *new));
+        assert_eq!(settled(&engine, id), TaskStatus::Completed);
+        assert_eq!(zone("marked.bin").unwrap(), expected, "替换后的新文件同样带标记");
+
+        engine.set_mark_of_the_web(false).unwrap();
+        let id = engine.add(named("plain.bin")).unwrap();
+        assert_eq!(settled(&engine, id), TaskStatus::Completed);
+        assert_eq!(zone("plain.bin").unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+    assert!(!stored_engine(&rt, 4, &store).mark_of_the_web(), "选项随数据库保存");
+}
+
 /// 关闭“自动续传”只影响上次正在下载的任务；停着等定时启动的队列，成员仍要随队列启动。
 #[test]
 fn without_auto_resume_tasks_waiting_in_a_stopped_queue_still_start_with_their_queue() {

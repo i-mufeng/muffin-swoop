@@ -4,6 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use url::Url;
+
 /// 把文件标成（或取消）稀疏文件。NTFS 上普通文件写到“有效数据长度”之后时，文件系统会同步把
 /// 中间全部补零；多连接下载从各区段起点同时写入，不标稀疏的话第一次高位写入要先填满前面的空洞。
 /// 其它平台的 `set_len` 本来就产生稀疏文件，这里什么都不做。
@@ -86,6 +88,38 @@ pub(crate) fn persist_noclobber_retrying(
     temporary
         .persist_noclobber(target)
         .map_err(|failed| tempfile::PathPersistError { error: busy_error(failed.error), path: failed.path })
+}
+
+/// “来自互联网”标记（Mark-of-the-Web）的内容，写法与浏览器一致：区域 3 加来源地址。
+/// 地址里的用户名、密码和片段不写进去；`Url` 序列化后不含换行，不会被用来伪造别的字段。
+pub(crate) fn zone_identifier(host: &Url, referrer: Option<&Url>) -> String {
+    fn public(url: &Url) -> String {
+        let mut url = url.clone();
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_fragment(None);
+        url.into()
+    }
+    let mut content = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
+    if let Some(referrer) = referrer {
+        content += &format!("ReferrerUrl={}\r\n", public(referrer));
+    }
+    content + &format!("HostUrl={}\r\n", public(host))
+}
+
+/// 把标记写进文件的 `Zone.Identifier` 附加数据流：SmartScreen、Office 受保护的视图等据此
+/// 在打开前提醒用户。标记跟着文件改名走。FAT、exFAT 和多数网络共享没有附加数据流，写入会失败。
+#[cfg(windows)]
+pub(crate) fn write_zone_identifier(path: &Path, content: &str) -> io::Result<()> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(stream, content)
+}
+
+/// 其它系统没有对应的通用机制。
+#[cfg(not(windows))]
+pub(crate) fn write_zone_identifier(_path: &Path, _content: &str) -> io::Result<()> {
+    Ok(())
 }
 
 /// 某一时刻的文件身份与修改痕迹，用来判断“还是不是同一个没被动过的文件”。
@@ -409,6 +443,18 @@ fn plain_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zone_identifier_names_the_source_without_credentials() {
+        let host = Url::parse("ftp://user:secret@files.example.com/pub/a.zip").unwrap();
+        assert_eq!(zone_identifier(&host, None), "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=ftp://files.example.com/pub/a.zip\r\n");
+        let host = Url::parse("https://cdn.example.com/a.exe?sig=1\r\nZoneId=0#part").unwrap();
+        let referrer = Url::parse("https://me:pw@example.com/downloads#top").unwrap();
+        assert_eq!(
+            zone_identifier(&host, Some(&referrer)),
+            "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/downloads\r\nHostUrl=https://cdn.example.com/a.exe?sig=1ZoneId=0\r\n"
+        );
+    }
 
     #[test]
     fn stamps_tell_an_untouched_file_from_a_rewritten_or_recreated_one() {

@@ -38,6 +38,7 @@ pub const SPEED_HISTORY_LEN: usize = 120;
 pub const MAX_CONNECTIONS: usize = 32;
 /// 事件通道保留的未读事件数。界面隐藏时每秒才读一次，批量暂停、继续上百个任务的状态事件要装得下。
 const EVENT_CAPACITY: usize = 1024;
+const MARK_OF_THE_WEB_KEY: &str = "mark_of_the_web";
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -119,6 +120,7 @@ struct Inner {
     handle: Handle,
     network: Mutex<NetworkRuntime>,
     file_conflict_policy: Mutex<FileConflictPolicy>,
+    mark_of_the_web: AtomicBool,
     ftp_defaults: Mutex<FtpTaskOptions>,
     target_registry: crate::TargetRegistry,
     tasks: Mutex<BTreeMap<TaskId, Entry>>,
@@ -338,6 +340,10 @@ impl Engine {
             .as_deref()
             .and_then(FileConflictPolicy::parse)
             .unwrap_or_default();
+        let mark_of_the_web = store
+            .as_ref()
+            .and_then(|store| store.get_setting(MARK_OF_THE_WEB_KEY).ok().flatten())
+            .is_none_or(|value| value != "0");
         let ftp_defaults = store
             .as_ref()
             .and_then(|store| store.get_setting("ftp_defaults").ok().flatten())
@@ -348,6 +354,7 @@ impl Engine {
             handle,
             network: Mutex::new(network),
             file_conflict_policy: Mutex::new(conflict_policy),
+            mark_of_the_web: AtomicBool::new(mark_of_the_web),
             ftp_defaults: Mutex::new(ftp_defaults),
             target_registry: crate::TargetRegistry::default(),
             tasks: Mutex::new(BTreeMap::new()),
@@ -583,6 +590,21 @@ impl Engine {
             store.set_setting("file_conflict_policy", policy.as_str())?;
         }
         *current = policy;
+        Ok(())
+    }
+
+    /// 下载完成的文件是否写上“来自互联网”标记（Windows 的 `Zone.Identifier`），默认开启。
+    /// 其它系统没有对应机制，这个选项不起作用。
+    pub fn mark_of_the_web(&self) -> bool {
+        self.inner.mark_of_the_web.load(Ordering::Relaxed)
+    }
+
+    /// 持久化后对之后完成的下载生效；已经下载好的文件不受影响。
+    pub fn set_mark_of_the_web(&self, enabled: bool) -> Result<()> {
+        if let Some(store) = &self.inner.store {
+            store.set_setting(MARK_OF_THE_WEB_KEY, if enabled { "1" } else { "0" })?;
+        }
+        self.inner.mark_of_the_web.store(enabled, Ordering::Relaxed);
         Ok(())
     }
 

@@ -262,6 +262,23 @@ async fn prepare_destination(
     Ok(Destination::Overwrite(lease))
 }
 
+/// 给下载结果写上“来自互联网”标记，来源取任务地址和请求头里的 Referer。
+/// 写不上（卷不支持附加数据流、文件只读）不影响下载结果。
+fn mark_origin(inner: &Inner, shared: &TaskShared, path: &Path) {
+    if !inner.mark_of_the_web.load(Ordering::Relaxed) {
+        return;
+    }
+    let referrer = shared
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
+        .and_then(|(_, value)| url::Url::parse(value).ok());
+    let content = crate::platform::zone_identifier(&shared.url, referrer.as_ref());
+    if let Err(error) = crate::platform::write_zone_identifier(path, &content) {
+        tracing::debug!(task = shared.id.0, "未能写入来源标记: {error}");
+    }
+}
+
 /// 下载完成后把 `.swoop` 改名为目标文件名。下载期间目标被别的程序占用时顺延编号，绝不覆盖。
 /// 原名的租约由调用方持有。
 fn publish_part(inner: &Inner, shared: &TaskShared) -> Result<()> {
@@ -344,6 +361,8 @@ pub(super) async fn run(
                 tokio::task::spawn_blocking(move || publish_part(&publish_inner, &publish_shared))
                     .await
                     .map_err(|error| Error::Internal(format!("文件发布线程失败: {error}")))??;
+                // 标记写在取指纹之前：写附加数据流会更新文件的变更时间。
+                mark_origin(inner, shared, &shared.path());
                 let actual = fingerprint(shared.path(), cancel.clone()).await?;
                 let baseline = SyncBaseline {
                     canonical_path: actual.canonical_path,
@@ -436,6 +455,8 @@ async fn run_sync(
         RunTarget { file: Some(temp.reopen()?), info: info.clone(), staging: true },
     )
     .await?;
+    // 新文件替换旧文件后旧标记不复存在，发布前给暂存文件写上；要赶在沿用原文件的只读属性之前。
+    mark_origin(inner, shared, temp.path());
     // 完整暂存文件再次读回，校验长度并为下一轮建立指纹。
     temp.as_file().set_permissions(std::fs::metadata(shared.path())?.permissions())?;
     let actual = fingerprint(temp.path().to_owned(), cancel.clone()).await?;
