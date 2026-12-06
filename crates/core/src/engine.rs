@@ -1209,6 +1209,8 @@ fn spawn_run(inner: Arc<Inner>, shared: Arc<TaskShared>, cancel: CancellationTok
                 }
             }
         }
+        // 运行期间磁盘上的流量账本是成批预留或定期落盘的，这里对齐到准确用量。
+        inner.quota.flush();
         // 下载中被移除：取消前刚创建或仍在写的临时文件，等运行退出、句柄关闭后再删一次。
         if shared.discard.load(Ordering::Relaxed) && shared.part_file.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(shared.write_path());
