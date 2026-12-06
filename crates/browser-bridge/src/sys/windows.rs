@@ -377,6 +377,7 @@ fn firefox_policy_registered(exe: &Path, xpi: &Path) -> bool {
 
 /// 用系统关联打开 URL 或路径。直接调 ShellExecuteW：不经过 cmd.exe，
 /// 目标里的 `&`、`^`、`%` 不会被再解析，GUI 进程也不会闪出控制台窗口。
+/// 设置页在后台线程里调用；ShellExecute 可能经 COM 委托给外壳扩展，所以先在本线程初始化 COM。
 fn open_in_default(target: &str) -> std::io::Result<()> {
     use std::ffi::c_void;
     #[link(name = "shell32")]
@@ -390,9 +391,18 @@ fn open_in_default(target: &str) -> std::io::Result<()> {
             show: i32,
         ) -> *mut c_void;
     }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *const c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
     const SW_SHOWNORMAL: i32 = 1;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let (operation, file) = (wide("open"), wide(target));
+    // S_OK / S_FALSE 都要配对 CoUninitialize；线程已按别的模式初始化（RPC_E_CHANGED_MODE）时沿用现状
+    let com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) } >= 0;
     let code = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
@@ -403,6 +413,9 @@ fn open_in_default(target: &str) -> std::io::Result<()> {
             SW_SHOWNORMAL,
         )
     } as isize;
+    if com {
+        unsafe { CoUninitialize() };
+    }
     match code {
         33.. => Ok(()),
         // 这几个返回值与同号的 Win32 错误码含义相同

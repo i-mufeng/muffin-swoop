@@ -1,5 +1,6 @@
 {
-  "浏览器集成已关闭": "Browser integration is off",
+  "正在扫描浏览器…": "Scanning browsers…",
+  "浏览器集成已关闭":"Browser integration is off",
   "端口 {port} 被系统保留（Hyper-V、WSL 等会保留部分端口段）": "Port {port} is reserved by the system (Hyper-V, WSL and similar services reserve port ranges)",
   "{reason}，建议改用 {free}": "{reason}; try port {free} instead",
   "浏览器 Cookie 无法用于媒体下载：{error}": "Browser cookies cannot be used for this media download: {error}",
