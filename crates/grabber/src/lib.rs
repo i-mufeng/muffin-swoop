@@ -261,6 +261,10 @@ pub struct ProjectSnapshot {
     pub page_limit_reached: bool,
     pub mirror_dir: Option<PathBuf>,
     pub entry_path: Option<PathBuf>,
+    /// Digest of the entries and options `mirror_dir` was generated from; a run
+    /// with the same digest keeps that mirror instead of writing a new one.
+    #[serde(default)]
+    pub mirror_source: Option<String>,
 }
 impl ProjectSnapshot {
     pub fn downloaded(&self) -> usize {
@@ -316,6 +320,7 @@ impl Grabber {
             page_limit_reached: false,
             mirror_dir: None,
             entry_path: None,
+            mirror_source: None,
         };
         let mut grabber = Self::from_state(state, index);
         grabber.save()?;
@@ -810,6 +815,13 @@ impl Grabber {
         if completed.is_empty() {
             return Ok(());
         }
+        let source = mirror_source(&completed, &self.state.config);
+        if self.state.mirror_source.as_deref() == Some(source.as_str())
+            && self.state.mirror_dir.as_ref().is_some_and(|dir| dir.is_dir())
+            && self.state.entry_path.as_ref().is_none_or(|entry| entry.is_file())
+        {
+            return Ok(());
+        }
         let mut generation = self.state.revision;
         let mirror = loop {
             let path = self.state.config.output_dir.join(format!("mirror-{generation:020}"));
@@ -819,6 +831,7 @@ impl Grabber {
                 Err(error) => return Err(error.into()),
             }
         };
+        let mut entry = None;
         let mut mapping = HashMap::new();
         for page in &completed {
             let file = mirror_name(page, &self.state.config.start_url);
@@ -851,12 +864,41 @@ impl Grabber {
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
             file.write_all(&content)?;
             if page.url == self.state.config.start_url {
-                self.state.entry_path = Some(path);
+                entry = Some(path);
             }
         }
         self.state.mirror_dir = Some(mirror);
+        self.state.entry_path = entry;
+        self.state.mirror_source = Some(source);
         Ok(())
     }
+}
+
+/// Mirror output depends on these entry fields and the capture options only
+/// (plus the format version, bumped when mirroring itself changes).
+fn mirror_source(completed: &[&PageRecord], config: &GrabberConfig) -> String {
+    const FORMAT: u32 = 1;
+    let mut digest = Sha256::new();
+    let mut field = |value: &str| {
+        digest.update(value.len().to_le_bytes());
+        digest.update(value.as_bytes());
+    };
+    field(&FORMAT.to_string());
+    field(&config.start_url);
+    field(&serde_json::to_string(&config.capture).expect("capture options serialize"));
+    for page in completed {
+        for value in [
+            Some(page.url.as_str()),
+            page.final_url.as_deref(),
+            page.content_type.as_deref(),
+            page.encoding.as_deref(),
+            page.sha256.as_deref(),
+            Some(if page.manifest { "manifest" } else { "-" }),
+        ] {
+            field(value.unwrap_or("\0"));
+        }
+    }
+    format!("{:x}", digest.finalize())
 }
 
 /// `state-<revision>.json` files of a project (symlinks ignored).
@@ -968,29 +1010,52 @@ fn mirror_name(page: &PageRecord, start: &str) -> String {
     if page.url == start && is_html(page.content_type.as_deref().unwrap_or("")) {
         return "index.html".into();
     }
-    let ext = if is_html(page.content_type.as_deref().unwrap_or("")) {
+    // Browsers pick the type of a file:// resource from its extension, so a
+    // stylesheet served from /style.php must be saved as .css. The URL
+    // extension only decides for generic or unknown types.
+    let mime = page.content_type.as_deref().unwrap_or("");
+    let ext = if is_html(mime) {
         "html".into()
     } else {
-        Url::parse(&page.url).ok().and_then(|url| extension(&url)).unwrap_or_else(|| {
-            match page.content_type.as_deref().unwrap_or("") {
-                "text/css" => "css",
-                "application/javascript" | "text/javascript" => "js",
-                "image/png" => "png",
-                "image/jpeg" => "jpg",
-                "image/webp" => "webp",
-                "image/gif" => "gif",
-                "image/svg+xml" => "svg",
-                "application/pdf" => "pdf",
-                "application/manifest+json" => "webmanifest",
-                "text/vtt" => "vtt",
-                "font/woff" => "woff",
-                "font/woff2" => "woff2",
-                _ => "bin",
-            }
-            .into()
-        })
+        mime_extension(mime)
+            .map(str::to_owned)
+            .or_else(|| Url::parse(&page.url).ok().and_then(|url| extension(&url)))
+            .unwrap_or_else(|| "bin".into())
     };
     format!("{}.{}", hash(page.url.as_bytes()), ext)
+}
+/// File extension for specific MIME types; `None` for generic ones such as
+/// text/plain or application/octet-stream.
+fn mime_extension(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "text/css" => "css",
+        "application/javascript" | "text/javascript" | "application/x-javascript" | "application/ecmascript"
+        | "text/ecmascript" => "js",
+        "application/json" => "json",
+        "application/manifest+json" => "webmanifest",
+        "application/xml" | "text/xml" => "xml",
+        "application/wasm" => "wasm",
+        "application/pdf" => "pdf",
+        "image/png" => "png",
+        "image/jpeg" | "image/pjpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/avif" => "avif",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+        "text/vtt" => "vtt",
+        "font/woff" | "application/font-woff" => "woff",
+        "font/woff2" => "woff2",
+        "font/ttf" | "application/x-font-ttf" => "ttf",
+        "font/otf" => "otf",
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        _ => return None,
+    })
 }
 fn ensure_real_dir(path: &Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;

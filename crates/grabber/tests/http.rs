@@ -633,6 +633,83 @@ async fn cancellation_is_prompt_and_restart_reuses_verified_completed_objects() 
     assert_eq!(std::fs::read(first_mirror).unwrap(), old_bytes);
 }
 
+fn mirror_dirs(root: &std::path::Path) -> usize {
+    std::fs::read_dir(root)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("mirror-")
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn mirror_names_follow_content_type_and_unchanged_runs_keep_the_mirror() {
+    let server = serve(HashMap::from([
+        (
+            "/".into(),
+            Reply::html(
+                r#"<link rel="stylesheet" href="/style.php"><script src="/app"></script>
+                <img src="/pic.php?id=1"><a href="/file.dat">file</a>"#,
+            ),
+        ),
+        ("/style.php".into(), Reply::data("text/css", b"body{color:red}")),
+        ("/app".into(), Reply::data("application/javascript", b"1")),
+        ("/pic.php?id=1".into(), Reply::data("image/png", b"png")),
+        ("/file.dat".into(), Reply::data("application/octet-stream", b"x")),
+    ]))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut grabber = Grabber::create(config(&server, dir.path())).unwrap();
+    let first = grabber.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(first.downloaded(), 5);
+    let mirror = first.mirror_dir.clone().unwrap();
+    let index = std::fs::read_to_string(first.entry_path.as_ref().unwrap()).unwrap();
+    // file:// pages take the resource type from the extension, not the URL.
+    assert!(attr(&index, "link", "href").ends_with(".css"));
+    assert!(attr(&index, "script", "src").ends_with(".js"));
+    assert!(attr(&index, "img", "src").ends_with(".png"));
+    // Generic types keep the URL extension.
+    assert!(attr(&index, "a", "href").ends_with(".dat"));
+    assert!(mirror.join(attr(&index, "link", "href")).is_file());
+
+    let requests = paths(&server).len();
+    let second = Grabber::open(dir.path())
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(paths(&server).len(), requests);
+    assert_eq!(second.mirror_dir.as_ref(), Some(&mirror));
+    assert_eq!(second.entry_path, first.entry_path);
+    assert_eq!(mirror_dirs(dir.path()), 1);
+
+    // A mirror removed by the user is written again.
+    std::fs::remove_dir_all(&mirror).unwrap();
+    let third = Grabber::open(dir.path())
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    let regenerated = third.mirror_dir.unwrap();
+    assert_ne!(regenerated, mirror);
+    assert!(third.entry_path.unwrap().is_file());
+    assert_eq!(mirror_dirs(dir.path()), 1);
+
+    // Changed mirror options produce a new generation.
+    let mut options = Grabber::open(dir.path()).unwrap();
+    let mut changed = options.snapshot().config;
+    changed.capture.strip_scripts_from_mirror = true;
+    options.update_config(changed).unwrap();
+    let fourth = options.run(CancellationToken::new()).await.unwrap();
+    assert_ne!(fourth.mirror_dir.as_ref(), Some(&regenerated));
+    assert_eq!(mirror_dirs(dir.path()), 2);
+}
+
 #[tokio::test]
 async fn page_and_byte_limits_bound_work_with_parallel_responses() {
     let index = (0..12)
