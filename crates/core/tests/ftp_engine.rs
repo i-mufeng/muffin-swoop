@@ -654,6 +654,54 @@ fn transient_final_failure_resumes_after_verifying_the_overlap() {
     );
 }
 
+#[test]
+fn changing_the_address_keeps_tls_port_and_saved_defaults_consistent() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&rt);
+    engine.stop_queue(MAIN_QUEUE_ID).unwrap();
+    let add = |url: &str, name: &str| AddOptions {
+        url: url.into(),
+        dir: dir.path().into(),
+        file_name: Some(name.into()),
+        ..Default::default()
+    };
+    let tls = |id| engine.ftp_task_options(id).unwrap().unwrap().tls;
+    // ftps:// 带来的隐式 TLS 随地址改回 ftp:// 而取消；手动选择的显式 TLS 保留。
+    let id = engine.add(add("ftps://127.0.0.1:1/a.bin", "a.bin")).unwrap();
+    assert_eq!(tls(id), FtpTlsMode::Implicit);
+    engine.update_task_url(id, "ftp://127.0.0.1:1/a.bin", None).unwrap();
+    assert_eq!(tls(id), FtpTlsMode::Plain);
+    let mut options = engine.ftp_task_options(id).unwrap().unwrap();
+    options.tls = FtpTlsMode::Explicit;
+    engine.configure_ftp_task(id, options, None).unwrap();
+    engine.update_task_url(id, "ftp://127.0.0.1:2/a.bin", None).unwrap();
+    assert_eq!(tls(id), FtpTlsMode::Explicit);
+    // HTTP 任务改成 FTP 地址：采用已保存的 FTP 默认配置（这里是直连），而不是库默认值。
+    let id = engine.add(add("http://127.0.0.1:1/b.bin", "b.bin")).unwrap();
+    engine.update_task_url(id, "ftp://127.0.0.1:1/b.bin", None).unwrap();
+    assert_eq!(
+        engine.ftp_task_options(id).unwrap().unwrap().proxy,
+        FtpProxyPolicy::Direct
+    );
+    // 隐式 TLS 写明的 :21 不会被换成 990。
+    let implicit = FtpTaskOptions {
+        tls: FtpTlsMode::Implicit,
+        proxy: FtpProxyPolicy::Direct,
+        ..Default::default()
+    };
+    for (written, stored) in [
+        ("ftp://127.0.0.1:21/c.bin", "ftps://127.0.0.1:21/c.bin"),
+        ("ftp://127.0.0.1/d.bin", "ftps://127.0.0.1/d.bin"),
+    ] {
+        let name = stored.rsplit('/').next().unwrap();
+        let id = engine
+            .enqueue_ftp(add(written, name), MAIN_QUEUE_ID, implicit.clone(), None)
+            .unwrap();
+        assert_eq!(engine.snapshot_one(id).unwrap().url, stored);
+    }
+}
+
 /// 用配额把任务停在 `written` 字节处并暂停，返回任务与部分文件路径。
 fn paused_at(engine: &Engine, server: &Server, dir: &Path, written: u64) -> TaskId {
     engine
