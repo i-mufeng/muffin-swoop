@@ -31,12 +31,21 @@ pub struct BrowserDef {
     pub name: String,
     #[serde(default)]
     pub uninstall_names: Vec<String>,
+    /// 卸载登记名含这些片段时不算该浏览器（如 Edge 的 WebView2 运行时）。
+    #[serde(default)]
+    pub uninstall_exclude: Vec<String>,
     #[serde(default)]
     pub protocols: Vec<String>,
     #[serde(default)]
     pub exe_candidates: Vec<String>,
+    /// 可执行文件名：已知路径都不存在时，按 App Paths 登记与卸载项的安装目录查找。
+    #[serde(default)]
+    pub exe_name: Option<String>,
     #[serde(default)]
     pub extensions_page: Option<String>,
+    /// 引导安装须使用“加载已解压的扩展程序”：浏览器拒绝商店外的 CRX。
+    #[serde(default)]
+    pub load_unpacked: bool,
     pub install: InstallStrategy,
     #[serde(default)]
     pub fallback: Option<InstallStrategy>,
@@ -50,6 +59,14 @@ pub struct BrowserDef {
     pub update_url: Option<String>,
 }
 
+impl BrowserDef {
+    /// 卸载登记的显示名是否属于该浏览器。
+    pub fn matches_uninstall_name(&self, display: &str) -> bool {
+        self.uninstall_names.iter().any(|name| display.contains(name.as_str()))
+            && !self.uninstall_exclude.iter().any(|name| display.contains(name.as_str()))
+    }
+}
+
 #[derive(Deserialize)]
 struct Config {
     #[serde(default)]
@@ -59,6 +76,32 @@ struct Config {
 pub(crate) fn load() -> Vec<BrowserDef> {
     let config: Config = toml::from_str(BROWSERS_TOML).expect("browsers.toml 必须可解析");
     config.browser
+}
+
+/// 从卸载登记的 InstallLocation / DisplayIcon 推出浏览器 exe：只认文件名等于 `exe_name` 且确实存在的路径。
+/// DisplayIcon 形如 `"C:\x\firefox.exe",0`，要去掉引号和图标序号。
+#[cfg(any(windows, test))]
+pub(crate) fn exe_from_uninstall(
+    install_location: Option<&str>,
+    display_icon: Option<&str>,
+    exe_name: &str,
+) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let located = install_location
+        .map(|dir| dir.trim().trim_matches('"'))
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join(exe_name));
+    let icon = display_icon
+        .map(|icon| {
+            let icon = icon.trim();
+            let path = match icon.rsplit_once(',') {
+                Some((path, index)) if index.trim().parse::<i32>().is_ok() => path,
+                _ => icon,
+            };
+            PathBuf::from(path.trim().trim_matches('"'))
+        })
+        .filter(|path| path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(exe_name)));
+    [located, icon].into_iter().flatten().find(|path| path.is_file())
 }
 
 /// 用真实环境变量展开 %VAR% 片段（Windows 环境变量不区分大小写）。

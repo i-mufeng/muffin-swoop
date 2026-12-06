@@ -15,7 +15,7 @@ mod install;
 mod sys;
 
 pub use config::{BrowserDef, InstallStrategy};
-pub use install::{CRX_FILE, ExtensionInfo, ExtensionStatus, INFO_FILE, XPI_FILE};
+pub use install::{CRX_FILE, ExtensionInfo, ExtensionStatus, INFO_FILE, XPI_FILE, xpi_is_signed};
 
 pub(crate) use install::load_extension;
 
@@ -60,6 +60,9 @@ pub enum BridgeError {
     /// 写浏览器策略被拒绝：HKCU\Software\Policies 默认只允许管理员写入，需要 UAC 提权。
     #[error("写入浏览器策略被拒绝（需要管理员权限）：{0}")]
     AccessDenied(String),
+    /// 随包的 XPI 没有 Mozilla 签名：正式版 Firefox 拒绝安装，登记策略也不会生效。
+    #[error("扩展安装包未经 Mozilla 签名，正式版 Firefox 不会安装：{0}")]
+    UnsignedXpi(String),
     #[error("当前平台不支持：{0}")]
     Unsupported(String),
     #[error("{0}")]
@@ -117,7 +120,7 @@ mod tests {
     #[test]
     fn embedded_config_parses_with_unique_ids() {
         let defs = browsers();
-        assert!(defs.len() >= 5, "策略表至少覆盖 Edge/Chrome/360x2/QQ/Firefox");
+        assert!(defs.len() >= 11, "策略表覆盖 Edge/Chrome/Brave/Vivaldi/Opera x2/360x2/QQ/搜狗/Firefox");
         let mut ids = std::collections::HashSet::new();
         for def in &defs {
             assert!(ids.insert(def.id.clone()), "重复的浏览器 id：{}", def.id);
@@ -150,24 +153,115 @@ mod tests {
 
     #[test]
     fn firefox_policy_merge_adds_and_dedupes() {
-        let merged = install::merge_firefox_policy(None, "C:\\x\\swoop-extension.xpi");
+        let merged = install::merge_firefox_policy(None, "C:\\x\\swoop-extension.xpi").unwrap();
         let list = install::firefox_install_list(&merged).expect("有新条目");
         assert_eq!(list, vec!["C:\\x\\swoop-extension.xpi"]);
 
-        let again = install::merge_firefox_policy(Some(merged.clone()), "C:\\x\\swoop-extension.xpi");
+        let again = install::merge_firefox_policy(Some(merged.clone()), "C:\\x\\swoop-extension.xpi").unwrap();
         assert_eq!(install::firefox_install_list(&again).unwrap(), list);
 
-        let other = install::merge_firefox_policy(Some(merged), "D:\\other.xpi");
+        let other = install::merge_firefox_policy(Some(merged), "D:\\other.xpi").unwrap();
         let list = install::firefox_install_list(&other).unwrap();
         assert_eq!(list.len(), 2);
         assert!(list.contains(&"D:\\other.xpi".to_string()));
     }
 
     #[test]
+    fn firefox_policy_merge_rejects_unexpected_shapes_without_panicking() {
+        for shape in [
+            serde_json::json!([]),
+            serde_json::json!({"policies": []}),
+            serde_json::json!({"policies": {"Extensions": "x"}}),
+            serde_json::json!({"policies": {"Extensions": {"Install": {"a": 1}}}}),
+        ] {
+            assert!(install::merge_firefox_policy(Some(shape), "C:\\x.xpi").is_err());
+        }
+    }
+
+    #[test]
+    fn firefox_policy_parse_tolerates_bom_and_rejects_garbage() {
+        let parsed = install::parse_firefox_policies(b"\xEF\xBB\xBF{\"policies\":{}}").unwrap();
+        assert_eq!(parsed, serde_json::json!({"policies": {}}));
+        assert!(install::parse_firefox_policies(b"{\"policies\":").is_err());
+    }
+
+    #[test]
     fn firefox_policy_remove_cleans_empty_containers() {
-        let merged = install::merge_firefox_policy(None, "C:\\x\\swoop-extension.xpi");
-        let cleaned = install::remove_firefox_policy(merged, "C:\\x\\swoop-extension.xpi");
+        let merged = install::merge_firefox_policy(None, "C:\\x\\swoop-extension.xpi").unwrap();
+        let (cleaned, changed) = install::remove_firefox_policy(merged, "C:\\x\\swoop-extension.xpi");
+        assert!(changed);
         assert!(install::firefox_install_list(&cleaned).is_none());
+        let (untouched, changed) = install::remove_firefox_policy(serde_json::json!({"policies": []}), "C:\\x.xpi");
+        assert!(!changed);
+        assert_eq!(untouched, serde_json::json!({"policies": []}));
+    }
+
+    fn write_zip(path: &Path, names: &[&str]) {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for name in names {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(b"x").unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn xpi_signature_is_detected_from_meta_inf() {
+        let dir = tempfile::tempdir().unwrap();
+        let unsigned = dir.path().join("unsigned.xpi");
+        write_zip(&unsigned, &["manifest.json", "background.js"]);
+        assert!(!xpi_is_signed(&unsigned).unwrap());
+        for signature in ["META-INF/mozilla.rsa", "META-INF/cose.sig"] {
+            let signed = dir.path().join("signed.xpi");
+            write_zip(&signed, &["manifest.json", "META-INF/manifest.mf", signature]);
+            assert!(xpi_is_signed(&signed).unwrap(), "{signature}");
+        }
+        std::fs::write(dir.path().join("broken.xpi"), b"not a zip").unwrap();
+        assert!(xpi_is_signed(&dir.path().join("broken.xpi")).is_err());
+    }
+
+    #[test]
+    fn uninstall_names_exclude_runtime_and_sibling_products() {
+        let defs = browsers();
+        let find = |id: &str| defs.iter().find(|d| d.id == id).unwrap();
+        let edge = find("edge");
+        assert!(edge.matches_uninstall_name("Microsoft Edge"));
+        assert!(edge.matches_uninstall_name("Microsoft Edge Beta"));
+        assert!(!edge.matches_uninstall_name("Microsoft Edge WebView2 Runtime"));
+        let (opera, gx) = (find("opera"), find("opera-gx"));
+        assert!(opera.matches_uninstall_name("Opera Stable 112.0.5197.30"));
+        assert!(!opera.matches_uninstall_name("Opera GX Stable 112.0.5197.30"));
+        assert!(gx.matches_uninstall_name("Opera GX Stable 112.0.5197.30"));
+        assert!(find("firefox").matches_uninstall_name("Mozilla Firefox (x64 zh-CN)"));
+        assert!(!find("qqbrowser").matches_uninstall_name("QQ音乐"));
+        assert!(find("brave").matches_uninstall_name("Brave"));
+        assert!(find("vivaldi").matches_uninstall_name("Vivaldi"));
+        assert!(find("sogou").matches_uninstall_name("搜狗高速浏览器 12.4"));
+    }
+
+    #[test]
+    fn exe_is_found_from_install_location_or_display_icon() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("firefox.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let location = dir.path().display().to_string();
+        assert_eq!(config::exe_from_uninstall(Some(&location), None, "firefox.exe"), Some(exe.clone()));
+        let icon = format!("\"{}\",0", exe.display());
+        assert_eq!(config::exe_from_uninstall(None, Some(&icon), "firefox.exe"), Some(exe.clone()));
+        assert_eq!(config::exe_from_uninstall(None, Some(&exe.display().to_string()), "FIREFOX.EXE"), Some(exe));
+        // 图标指向别的程序、目录里没有该 exe：都不算
+        assert_eq!(config::exe_from_uninstall(Some(&location), Some("C:\\x\\uninstall.exe,0"), "brave.exe"), None);
+        assert_eq!(config::exe_from_uninstall(Some(""), None, "firefox.exe"), None);
+    }
+
+    #[test]
+    fn unpacked_guides_point_at_an_extensions_page() {
+        for def in browsers().iter().filter(|d| d.load_unpacked) {
+            assert_eq!(def.install, InstallStrategy::GuidedDrag, "{}", def.id);
+            assert!(def.extensions_page.as_deref().is_some_and(|p| p.ends_with("://extensions/")), "{}", def.id);
+        }
     }
 
     #[test]
