@@ -14,6 +14,20 @@ use swoop_core::{
     TaskId, TaskProperties, TaskStatus,
 };
 
+/// 夹具解释器：`SWOOP_FTP_TEST_PYTHON` 优先，否则用文档约定的 target 内 venv（Windows 为 Scripts\python.exe）。
+fn fixture_python() -> PathBuf {
+    if let Some(path) = std::env::var_os("SWOOP_FTP_TEST_PYTHON") {
+        return PathBuf::from(path);
+    }
+    let venv = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ftp-fixture-venv");
+    let python = if cfg!(windows) { venv.join("Scripts/python.exe") } else { venv.join("bin/python") };
+    assert!(
+        python.is_file(),
+        "找不到测试夹具 Python：{}。先按 docs/ftp.md 创建 target/ftp-fixture-venv 并安装 crates/ftp/tests/requirements.txt，或设置 SWOOP_FTP_TEST_PYTHON",
+        python.display()
+    );
+    python
+}
 struct Server {
     child: Child,
     root: tempfile::TempDir,
@@ -24,9 +38,7 @@ impl Server {
     fn start(mode: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let python = std::env::var_os("SWOOP_FTP_TEST_PYTHON")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| manifest.join("../../target/ftp-fixture-venv/bin/python"));
+        let python = fixture_python();
         let mut child = Command::new(python)
             .arg(manifest.join("../ftp/tests/server.py"))
             .arg(root.path())

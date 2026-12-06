@@ -33,13 +33,28 @@ target/ftp-fixture-venv/bin/python -m pip install -r crates/ftp/tests/requiremen
 cargo test --workspace --locked
 ```
 
-Windows 使用 `target/ftp-fixture-venv/Scripts/python.exe`，并将 `SWOOP_FTP_TEST_PYTHON` 设置为其绝对路径。CI 已配置 Python 与夹具依赖；缺少依赖时测试会失败，不会静默跳过。
+Windows（PowerShell）：
+
+```powershell
+python -m venv target\ftp-fixture-venv
+target\ftp-fixture-venv\Scripts\python.exe -m pip install -r crates\ftp\tests\requirements.txt
+cargo test --workspace --locked
+```
+
+测试默认使用上述 venv（Windows 为 `Scripts\python.exe`），找不到时直接 panic 并提示路径；需要其他解释器时设置 `SWOOP_FTP_TEST_PYTHON`。CI 已配置 Python 与夹具依赖；缺少依赖时测试会失败，不会静默跳过。
 
 实际应用冒烟验证：
 
 ```bash
 cargo build -p swoop-app --bins --locked
 python3 scripts/smoke-ftp-desktop.py target/debug/swoop
+```
+
+Windows（PowerShell）：
+
+```powershell
+cargo build -p swoop-app --bins --locked
+python scripts\smoke-ftp-desktop.py target\debug\swoop.exe
 ```
 
 脚本使用独立数据目录和本地 FTP 服务，验证 CLI、队列、保存的 FTP 默认值、同名询问、覆盖以及最终失败保原件。它不代表原生弹窗手势、系统集成或 Windows 实机验收。

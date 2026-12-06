@@ -12,6 +12,15 @@ import tempfile
 import time
 
 
+def default_python():
+    """SWOOP_FTP_TEST_PYTHON, else the documented target-local venv for this OS."""
+    configured = os.environ.get("SWOOP_FTP_TEST_PYTHON")
+    if configured:
+        return Path(configured)
+    venv = Path("target/ftp-fixture-venv")
+    return venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
 def stop(process):
     if process is not None and process.poll() is None:
         process.terminate()
@@ -26,7 +35,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("--output-dir", type=Path, default=Path("target/iteration-validation"))
-    parser.add_argument("--python", type=Path, default=Path(os.environ.get("SWOOP_FTP_TEST_PYTHON", "target/ftp-fixture-venv/bin/python")))
+    parser.add_argument("--python", type=Path, default=default_python())
     args = parser.parse_args()
     executable = args.executable.resolve(strict=True)
     cli = executable.with_name("swoop-cli.exe" if os.name == "nt" else "swoop-cli")
@@ -74,7 +83,7 @@ def main():
     try:
         with (root / "ftp.log").open("w") as ftp_log, (root / "application.log").open("w") as app_log:
             server = Path(__file__).resolve().parent.parent / "crates/ftp/tests/server.py"
-            assert args.python.is_file(), args.python
+            assert args.python.is_file(), f"FTP fixture Python not found: {args.python}; create target/ftp-fixture-venv (docs/ftp.md) or pass --python"
             fixture = subprocess.Popen([str(args.python.absolute()), str(server), str(fixture_dir), "plain"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=ftp_log, text=True)
             ready = json.loads(fixture.stdout.readline())
             base = f"ftp://127.0.0.1:{ready['port']}"

@@ -8,13 +8,27 @@ use std::{
 use swoop_core::{AuthSecret, CredentialStorage, CredentialVault, Engine, ProxyAuthRule, ProxyAuthScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// 夹具解释器：`SWOOP_FTP_TEST_PYTHON` 优先，否则用文档约定的 target 内 venv（Windows 为 Scripts\python.exe）。
+fn fixture_python() -> PathBuf {
+    if let Some(path) = std::env::var_os("SWOOP_FTP_TEST_PYTHON") {
+        return PathBuf::from(path);
+    }
+    let venv = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ftp-fixture-venv");
+    let python = if cfg!(windows) { venv.join("Scripts/python.exe") } else { venv.join("bin/python") };
+    assert!(
+        python.is_file(),
+        "找不到测试夹具 Python：{}。先按 docs/ftp.md 创建 target/ftp-fixture-venv 并安装 crates/ftp/tests/requirements.txt，或设置 SWOOP_FTP_TEST_PYTHON",
+        python.display()
+    );
+    python
+}
 struct ProxyFixture {
     child: Child,
     ports: BTreeMap<String, u16>,
 }
 impl ProxyFixture {
     fn start() -> Self {
-        let mut child = Command::new(std::env::var("SWOOP_FTP_TEST_PYTHON").unwrap_or_else(|_| "python3".into()))
+        let mut child = Command::new(fixture_python())
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/proxy_auth_server.py"))
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
