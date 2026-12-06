@@ -1106,7 +1106,8 @@ async fn robots_follows_rfc_9309_status_redirect_and_size_rules() {
         ..Reply::data("text/plain", b"denied")
     };
     let large = format!("{rules}{}\nDisallow: /late\n", "#".repeat(600 * 1024));
-    let cases: Vec<(&str, Vec<(&str, Reply)>, bool)> = vec![
+    type Case<'a> = (&'a str, Vec<(&'a str, Reply)>, bool);
+    let cases: Vec<Case> = vec![
         // (case, extra routes, whether /blocked is allowed); None of the
         // denied-origin cases may fetch anything but robots.txt.
         (
@@ -1439,6 +1440,50 @@ async fn project_with_missing_browser_opens_and_reports_specific_config_errors()
     assert_eq!(result.downloaded(), 1);
 }
 
+/// Browser processes and temporary profiles a project's renders left behind.
+async fn render_leftovers(project: &Grabber) -> (usize, usize) {
+    use sha2::Digest;
+    let output = project.snapshot().config.output_dir;
+    let digest = format!(
+        "{:x}",
+        sha2::Sha256::digest(output.as_os_str().as_encoded_bytes())
+    );
+    let marker = format!("swoop-render-{}", &digest[..16]);
+    let profiles = std::fs::read_dir(std::env::temp_dir().join(&marker))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    let mut processes = usize::MAX;
+    for _ in 0..20 {
+        #[cfg(windows)]
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "@(Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne $PID -and $_.CommandLine -like '*{marker}*' }}).Count"
+                ),
+            ])
+            .output()
+            .unwrap();
+        #[cfg(not(windows))]
+        let output = std::process::Command::new("pgrep")
+            .args(["-f", &marker])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        processes = if cfg!(windows) {
+            text.trim().parse().unwrap()
+        } else {
+            text.lines().count()
+        };
+        if processes == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    (processes, profiles)
+}
+
 fn renderer_binary() -> std::path::PathBuf {
     std::env::var_os("SWOOP_GRABBER_CHROMIUM")
         .expect(
@@ -1485,6 +1530,12 @@ async fn real_chromium_renders_javascript_and_blocks_outside_origin() {
         swoop_grabber::PageSource::BrowserRendered
     );
     assert!(result.rendered_network_bytes > 0);
+    // Only the stored DOM and the image count; the static page body is not read.
+    assert_eq!(
+        result.received_bytes,
+        result.pages.iter().map(|page| page.bytes).sum::<u64>()
+    );
+    assert_eq!(render_leftovers(&project).await, (0, 0));
     assert!(
         paths(&outside).is_empty(),
         "renderer must not reach another origin: {:?}",
@@ -1553,6 +1604,7 @@ async fn real_chromium_timeout_dom_and_network_limits_fail_explicitly() {
             "{case}: {error}"
         );
         assert!(result.entry_path.is_none());
+        assert_eq!(render_leftovers(&project).await, (0, 0), "{case}");
     }
 }
 
@@ -1601,6 +1653,7 @@ async fn real_chromium_cancellation_stops_browser_and_releases_project() {
     assert_eq!(snapshot.status, ProjectStatus::Cancelled);
     assert!(start.elapsed() < Duration::from_secs(3));
     let mut reopened = Grabber::open(root.path()).unwrap();
+    assert_eq!(render_leftovers(&reopened).await, (0, 0));
     let mut config = reopened.snapshot().config;
     config.render.enabled = false;
     reopened.update_config(config).unwrap();

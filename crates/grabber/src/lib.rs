@@ -107,6 +107,19 @@ impl Default for RenderOptions {
     }
 }
 
+/// Upstream proxy for crawl requests and the renderer's HTTPS tunnels. It is
+/// an application network setting, so it is not stored in the project.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpstreamProxy {
+    /// Proxy environment variables, else the operating system's proxy settings.
+    #[default]
+    System,
+    Direct,
+    /// An http, socks5 or socks5h proxy URL and the hosts, domain suffixes or
+    /// IP ranges that bypass it.
+    Manual { url: String, bypass: Vec<String> },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GrabberConfig {
@@ -291,11 +304,25 @@ pub struct Grabber {
     frontier: BTreeSet<(u32, usize)>,
     persisted: Option<Instant>,
     published: Option<Instant>,
+    proxy: UpstreamProxy,
 }
 impl Grabber {
     fn from_state(state: ProjectSnapshot, index: HashMap<String, usize>) -> Self {
         let (updates, _) = watch::channel(state.clone());
-        Self { state, updates, index, frontier: BTreeSet::new(), persisted: None, published: None }
+        Self {
+            state,
+            updates,
+            index,
+            frontier: BTreeSet::new(),
+            persisted: None,
+            published: None,
+            proxy: UpstreamProxy::default(),
+        }
+    }
+
+    /// Proxy used by the following runs.
+    pub fn set_proxy(&mut self, proxy: UpstreamProxy) {
+        self.proxy = proxy;
     }
 
     /// 含文件系统访问，请在应用后台线程调用。
@@ -510,12 +537,32 @@ impl Grabber {
         self.index = reopened.index;
         let config = self.state.config.clone();
         let start = config.validate()?;
-        let client = Client::builder()
+        let mut client = Client::builder()
             .user_agent(USER_AGENT)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(config.request_timeout_secs))
-            .build()
-            .map_err(|error| Error::Config(error.to_string()))?;
+            .timeout(Duration::from_secs(config.request_timeout_secs));
+        let tunnel = match &self.proxy {
+            UpstreamProxy::System => Some(hyper_util::client::proxy::matcher::Matcher::from_system()),
+            UpstreamProxy::Direct => {
+                client = client.no_proxy();
+                None
+            }
+            UpstreamProxy::Manual { url, bypass } => {
+                let bypass = bypass.join(",");
+                let proxy = reqwest::Proxy::all(url.as_str())
+                    .map_err(|error| Error::Config(format!("代理地址无效：{error}")))?
+                    .no_proxy(reqwest::NoProxy::from_string(&bypass));
+                client = client.no_proxy().proxy(proxy);
+                Some(hyper_util::client::proxy::matcher::Matcher::builder().all(url.as_str()).no(bypass).build())
+            }
+        };
+        let client = client.build().map_err(|error| Error::Config(error.to_string()))?;
+        // Browser profiles of this project. Any left by an interrupted run are
+        // removed now that this run holds the project lock; files a stray
+        // process still holds are retried by the next run.
+        let profiles = render_profiles(&config.output_dir);
+        let _ = std::fs::remove_dir_all(&profiles);
+        let _remove_profiles = RemoveWhenEmpty(profiles.clone());
         let stop = cancel.child_token();
         // Whatever way run() ends, in-flight fetches and renderer proxies stop with it.
         let _stop_on_exit = stop.clone().drop_guard();
@@ -529,6 +576,9 @@ impl Grabber {
             limited: AtomicBool::new(false),
             robots: Mutex::new(HashMap::new()),
             pace: Default::default(),
+            renders: tokio::sync::Semaphore::new(renderer::MAX_RENDERS),
+            profiles,
+            tunnel,
         });
         for page in &mut self.state.pages {
             if page.source == PageSource::Network
@@ -1139,6 +1189,22 @@ struct Context {
     robots: Mutex<HashMap<String, std::result::Result<Arc<robots::Robots>, String>>>,
     /// Per origin: earliest start of the next request under its Crawl-delay.
     pace: std::sync::Mutex<HashMap<String, Instant>>,
+    renders: tokio::sync::Semaphore,
+    /// Parent of the temporary browser profiles of this project.
+    profiles: PathBuf,
+    /// Upstream proxy choice for renderer CONNECT tunnels; `None` connects directly.
+    tunnel: Option<hyper_util::client::proxy::matcher::Matcher>,
+}
+/// Removes a directory on drop if it is empty by then.
+struct RemoveWhenEmpty(PathBuf);
+impl Drop for RemoveWhenEmpty {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+/// Per-project parent of temporary browser profiles, in the user's temp directory.
+fn render_profiles(output_dir: &Path) -> PathBuf {
+    std::env::temp_dir().join(format!("swoop-render-{}", &hash(output_dir.as_os_str().as_encoded_bytes())[..16]))
 }
 fn allowed(context: &Context, url: &Url) -> bool {
     allowed_url(&context.config, &context.start, url)
@@ -1377,11 +1443,13 @@ async fn fetch(context: &Arc<Context>, raw: &str) -> std::result::Result<Fetched
             .unwrap_or("application/octet-stream");
         let charset = text_encoding::header_charset(raw_type);
         let content_type = raw_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        let bytes = body(context, &mut response, context.config.max_file_bytes).await?;
         if context.config.render.enabled
             && is_html(&content_type)
             && (context.config.render.every_html_page || raw == context.config.start_url)
         {
+            // The browser loads the page itself; only its DOM is stored and
+            // billed, so the static body is not read.
+            drop(response);
             let rendered = renderer::render(context, &url).await?;
             charge(context, rendered.len())?;
             return Ok(Fetched {
@@ -1392,6 +1460,7 @@ async fn fetch(context: &Arc<Context>, raw: &str) -> std::result::Result<Fetched
                 body: rendered,
             });
         }
+        let bytes = body(context, &mut response, context.config.max_file_bytes).await?;
         return Ok(Fetched { source: PageSource::Network, url, content_type, charset, body: bytes });
     }
     Err(FetchError::Failed(format!("重定向超过 {} 次", context.config.max_redirects)))
