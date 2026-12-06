@@ -272,7 +272,8 @@ impl SwoopApp {
             });
             dialog::footer(ui, &p, |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
-                    save = super::primary_button(ui, &p, swoop_i18n::tr!("保存")).clicked() || (!busy && dialog::enter_pressed(ui));
+                    save = super::primary_button(ui, &p, swoop_i18n::tr!("保存")).clicked()
+                        || (!busy && dialog::enter_pressed(ui));
                     close |= super::ghost_button(ui, &p, swoop_i18n::tr!("关闭")).clicked();
                 });
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {

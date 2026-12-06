@@ -218,7 +218,8 @@ impl SwoopApp {
                     }
                 });
                 dialog::footer(ui, &p, |ui| {
-                    save = super::primary_button(ui, &p, swoop_i18n::tr!("保存")).clicked() || dialog::enter_pressed(ui);
+                    save =
+                        super::primary_button(ui, &p, swoop_i18n::tr!("保存")).clicked() || dialog::enter_pressed(ui);
                     close |= super::ghost_button(ui, &p, swoop_i18n::tr!("取消")).clicked();
                 });
             });
@@ -247,7 +248,9 @@ impl SwoopApp {
                     self.completion.countdown.cancel();
                 }
                 dialog::footer(ui, &p, |ui| {
-                    if super::primary_button(ui, &p, swoop_i18n::tr!("取消本次动作")).clicked() || dialog::enter_pressed(ui) {
+                    if super::primary_button(ui, &p, swoop_i18n::tr!("取消本次动作")).clicked()
+                        || dialog::enter_pressed(ui)
+                    {
                         self.completion.countdown.cancel();
                     }
                 });

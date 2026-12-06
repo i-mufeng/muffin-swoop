@@ -122,7 +122,8 @@ impl SwoopApp {
                 }
             });
             dialog::footer(ui, &p, |ui| {
-                save = super::primary_button(ui, &p, swoop_i18n::tr!("保存属性")).clicked() || super::dialog::enter_pressed(ui);
+                save = super::primary_button(ui, &p, swoop_i18n::tr!("保存属性")).clicked()
+                    || super::dialog::enter_pressed(ui);
                 close |= super::ghost_button(ui, &p, swoop_i18n::tr!("关闭")).clicked();
             });
         });

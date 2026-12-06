@@ -218,7 +218,8 @@ impl CompletionActions {
                     continue;
                 }
                 let result = process_file(&work.path, &work.settings, &work.cancel);
-                let outcome = Outcome { path: work.path, result, show_dialog: work.settings.show_dialog, installed: false };
+                let outcome =
+                    Outcome { path: work.path, result, show_dialog: work.settings.show_dialog, installed: false };
                 if done.send(outcome).is_err() {
                     break;
                 }
@@ -512,7 +513,11 @@ fn install_and_trash(path: &Path, cancel: &CancellationToken) -> Result<(), Stri
 const INSTALLER_WAIT: Duration = Duration::from_secs(24 * 3600);
 
 #[cfg(target_os = "macos")]
-fn wait_until(cancel: &CancellationToken, timeout: Duration, mut done: impl FnMut() -> Result<bool, String>) -> Result<(), String> {
+fn wait_until(
+    cancel: &CancellationToken,
+    timeout: Duration,
+    mut done: impl FnMut() -> Result<bool, String>,
+) -> Result<(), String> {
     let started = Instant::now();
     loop {
         if done()? {
@@ -586,7 +591,9 @@ fn shell_wide(path: &Path) -> Vec<u16> {
 fn run_installer(path: &Path, cancel: &CancellationToken) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
-    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
     let file = shell_wide(path);
     let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
     let mut info = SHELLEXECUTEINFOW {
