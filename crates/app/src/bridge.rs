@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -16,21 +16,28 @@ use hyper::header::{CONTENT_TYPE, HOST, HeaderValue, ORIGIN};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use serde_json::json;
-use swoop_core::{AddOptions, Engine};
+use swoop_core::{AddOptions, Engine, ProbeInfo, TaskId};
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_PORT: u16 = 51230;
 const MAX_BODY: usize = 64 * 1024;
 /// 接管前的探测上限；扩展那边在等，超时就让浏览器自己下
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// 单连接总时长上限（含探测）
-const CONN_TIMEOUT: Duration = Duration::from_secs(15);
+/// 每个请求的请求头要在这么久内读完；空闲的 keep-alive 连接也按它关闭
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// 请求体读取上限
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 /// 询问模式下探测超过这么久还没结束，就先弹出新建对话框
 const ASK_GRACE: Duration = Duration::from_millis(100);
+/// 扩展声明 `await_user` 时，询问模式最多等用户在对话框里决定这么久；通过 /ping 告诉扩展
+pub const ASK_WAIT: Duration = Duration::from_secs(120);
+/// 停止桥接时等进行中的连接收尾的上限
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BridgeMode {
@@ -64,6 +71,8 @@ pub enum BridgeEvent {
     Control(crate::instance::ControlRequest),
     Media {
         source: swoop_media::MediaSource,
+        /// 浏览器交来的 Cookie，只对清单所在源生效；只在内存里，不持久化
+        auth: swoop_media::MediaSessionAuth,
     },
     /// 静默模式：任务已加入引擎
     Added {
@@ -76,11 +85,12 @@ pub enum BridgeEvent {
         url: String,
         headers: Vec<(String, String)>,
     },
-    /// 询问模式：探测成功，对话框补上文件名和大小
+    /// 询问模式：探测成功，对话框补上文件名和大小；提交时复用这次探测，不再请求一次
     Ask {
         token: u64,
-        file_name: String,
-        size: Option<u64>,
+        probe: ProbeInfo,
+        /// 浏览器还拿着这次下载、在等用户决定时才有；丢弃即视为取消，浏览器继续下载
+        reply: Option<AskReply>,
     },
     /// 询问模式：探测失败或不是同一份文件，交回浏览器下载，对话框撤下这条链接
     AskWithdrawn {
@@ -98,6 +108,8 @@ struct Shared {
     last_ping: Mutex<Option<SystemTime>>,
     /// 询问模式下每次交接的编号，对应 `AskPending` 与随后的 `Ask` / `AskWithdrawn`
     next_token: AtomicU64,
+    /// 询问模式等用户决定的上限；测试里调短
+    ask_wait: Duration,
     events: mpsc::Sender<BridgeEvent>,
     /// 有新事件时唤醒 UI（egui 空闲时不会自己重绘）
     wake: Box<dyn Fn() + Send + Sync>,
@@ -110,24 +122,53 @@ impl Shared {
     }
 }
 
-/// 已通知 UI 弹出对话框、还没给出结果的一次询问；连接超时等提前中断时补发 `AskWithdrawn`，
-/// 对话框不会一直停在"正在获取文件信息"
+/// 浏览器还拿着下载、等用户在新建对话框里决定。`accept` 告诉扩展已由 Swoop 接手；
+/// 不调用就丢弃（取消、撤下这条链接、关窗）等于拒绝，扩展让浏览器继续下载。
+pub struct AskReply(oneshot::Sender<TaskId>);
+
+impl AskReply {
+    /// 桥接还在等；等待超时或浏览器断开后为 false，这时浏览器已经自己在下，不能再建任务
+    pub fn waiting(&self) -> bool {
+        !self.0.is_closed()
+    }
+
+    pub fn accept(self, id: TaskId) -> bool {
+        self.0.send(id).is_ok()
+    }
+
+    #[cfg(test)]
+    pub fn pair() -> (Self, oneshot::Receiver<TaskId>) {
+        let (tx, rx) = oneshot::channel();
+        (Self(tx), rx)
+    }
+}
+
+/// 已通知 UI 弹出对话框、还没给出结果的一次询问；连接中断或桥接停止时补发 `AskWithdrawn`，
+/// 对话框不会一直停在"正在获取文件信息"，也不会留下浏览器已经自己在下的链接
 struct PendingAsk<'a> {
     shared: &'a Shared,
+    stopped: &'a CancellationToken,
     token: u64,
     settled: bool,
 }
 
 impl<'a> PendingAsk<'a> {
-    fn begin(shared: &'a Shared, url: &str, headers: &[(String, String)]) -> Self {
+    fn begin(shared: &'a Shared, stopped: &'a CancellationToken, url: &str, headers: &[(String, String)]) -> Self {
         let token = shared.next_token.fetch_add(1, Ordering::Relaxed);
         shared.emit(BridgeEvent::AskPending { token, url: url.to_string(), headers: headers.to_vec() });
-        Self { shared, token, settled: false }
+        Self { shared, stopped, token, settled: false }
     }
 
-    fn resolve(mut self, file_name: String, size: Option<u64>) {
+    /// 把探测结果交给对话框。带 `reply` 时还在等用户决定，之后由 `settle` / `withdraw` 收尾
+    fn resolve(mut self, probe: ProbeInfo, reply: Option<AskReply>) -> Self {
+        self.settled = reply.is_none();
+        self.shared.emit(BridgeEvent::Ask { token: self.token, probe, reply });
+        self
+    }
+
+    /// 用户已在对话框里决定，无需再撤下
+    fn settle(mut self) {
         self.settled = true;
-        self.shared.emit(BridgeEvent::Ask { token: self.token, file_name, size });
     }
 
     fn withdraw(mut self, reason: &str) {
@@ -139,10 +180,12 @@ impl<'a> PendingAsk<'a> {
 impl Drop for PendingAsk<'_> {
     fn drop(&mut self) {
         if !self.settled {
-            self.shared.emit(BridgeEvent::AskWithdrawn {
-                token: self.token,
-                reason: swoop_i18n::tr!("浏览器已断开连接").into(),
-            });
+            let reason = if self.stopped.is_cancelled() {
+                swoop_i18n::tr!("浏览器集成已关闭")
+            } else {
+                swoop_i18n::tr!("浏览器已断开连接")
+            };
+            self.shared.emit(BridgeEvent::AskWithdrawn { token: self.token, reason: reason.into() });
         }
     }
 }
@@ -175,6 +218,7 @@ impl Bridge {
             categories: Mutex::new(crate::categories::Categories::default()),
             last_ping: Mutex::new(None),
             next_token: AtomicU64::new(1),
+            ask_wait: ASK_WAIT,
             events: tx,
             wake: Box::new(wake),
         });
@@ -185,13 +229,7 @@ impl Bridge {
     /// 绑定在调用线程同步完成，所以失败能立刻反馈给 UI。
     pub fn start(&mut self, port: u16) -> Result<u16, String> {
         self.stop();
-        let std_listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AddrInUse {
-                swoop_i18n::trf!("端口 {port} 已被占用")
-            } else {
-                swoop_i18n::trf!("端口 {port}：{e}")
-            }
-        })?;
+        let std_listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|e| bind_error(port, &e))?;
         std_listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let port = std_listener.local_addr().map_err(|e| e.to_string())?.port();
         let listener = {
@@ -270,6 +308,31 @@ impl Drop for Bridge {
     }
 }
 
+/// 绑定失败的可读原因。Windows 上 Hyper-V、WSL、Docker 会把动态端口区的一段段端口保留下来，
+/// 绑定这些端口返回 WSAEACCES（权限不足）而不是“已被占用”；这两种都顺带给出一个现在能用的端口
+fn bind_error(port: u16, e: &std::io::Error) -> String {
+    let reason = match e.kind() {
+        std::io::ErrorKind::AddrInUse => swoop_i18n::trf!("端口 {port} 已被占用"),
+        std::io::ErrorKind::PermissionDenied => {
+            swoop_i18n::trf!("端口 {port} 被系统保留（Hyper-V、WSL 等会保留部分端口段）")
+        }
+        _ => return swoop_i18n::trf!("端口 {port}：{e}"),
+    };
+    match free_port_hint(port) {
+        Some(free) => swoop_i18n::trf!("{reason}，建议改用 {free}"),
+        None => reason,
+    }
+}
+
+/// 在动态端口区（49152 起）之下找一个现在能绑定的端口；那里不会被系统随机分配或批量保留
+fn free_port_hint(failed: u16) -> Option<u16> {
+    (49_000..49_152)
+        .rev()
+        .filter(|candidate| *candidate != failed)
+        .take(64)
+        .find(|candidate| std::net::TcpListener::bind(("127.0.0.1", *candidate)).is_ok())
+}
+
 async fn serve(listener: tokio::net::TcpListener, port: u16, shared: Arc<Shared>, cancel: CancellationToken) {
     loop {
         let stream = tokio::select! {
@@ -285,10 +348,25 @@ async fn serve(listener: tokio::net::TcpListener, port: u16, shared: Arc<Shared>
             },
         };
         let shared = shared.clone();
+        let cancel = cancel.clone();
         tokio::spawn(async move {
-            let svc = service_fn(move |req| handle(shared.clone(), port, req));
-            let conn = http1::Builder::new().serve_connection(TokioIo::new(stream), svc);
-            let _ = tokio::time::timeout(CONN_TIMEOUT, conn).await;
+            let stopped = cancel.clone();
+            let svc = service_fn(move |req| handle(shared.clone(), port, stopped.clone(), req));
+            // 超时按请求计：请求头 HEADER_TIMEOUT（也关闭空闲的 keep-alive 连接）、请求体 BODY_TIMEOUT、
+            // 探测 PROBE_TIMEOUT、等用户 ASK_WAIT；不给整条连接设寿命，复用连接的探测不会被半路截断
+            let conn = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT)
+                .serve_connection(TokioIo::new(stream), svc);
+            let mut conn = std::pin::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                _ = cancel.cancelled() => {
+                    // 停止后旧连接不再接收任务：进行中的请求已由 handle 回 503，回完即关
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(SHUTDOWN_GRACE, conn).await;
+                }
+            }
         });
     }
 }
@@ -311,28 +389,49 @@ fn authorize(host: Option<&str>, origin: Option<&str>, port: u16) -> Result<(), 
     }
 }
 
-async fn handle(shared: Arc<Shared>, port: u16, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+async fn handle(
+    shared: Arc<Shared>,
+    port: u16,
+    stopped: CancellationToken,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
     let header = |name| req.headers().get(name).and_then(|v: &HeaderValue| v.to_str().ok());
     if let Err(reason) = authorize(header(HOST), header(ORIGIN), port) {
         tracing::warn!(host = ?header(HOST), origin = ?header(ORIGIN), "拒绝桥接请求: {reason}");
         return Ok(error(StatusCode::FORBIDDEN, reason));
+    }
+    if stopped.is_cancelled() {
+        return Ok(error(StatusCode::SERVICE_UNAVAILABLE, swoop_i18n::tr!("浏览器集成已关闭")));
     }
     let resp = match (req.method(), req.uri().path()) {
         (&Method::GET, "/ping") => {
             *shared.last_ping.lock().unwrap() = Some(SystemTime::now());
             reply(
                 StatusCode::OK,
-                json!({ "app": "swoop", "version": env!("CARGO_PKG_VERSION"), "media_handoff": true }),
+                json!({
+                    "app": "swoop",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "media_handoff": true,
+                    "media_cookies": true,
+                    "ask_wait_secs": shared.ask_wait.as_secs(),
+                }),
             )
         }
-        (&Method::POST, "/tasks") => post_task(&shared, req).await,
+        // 用户关掉集成或改端口后，进行中的探测与等待不能再建任务
+        (&Method::POST, "/tasks") => tokio::select! {
+            resp = post_task(&shared, &stopped, req) => resp,
+            _ = stopped.cancelled() => error(StatusCode::SERVICE_UNAVAILABLE, swoop_i18n::tr!("浏览器集成已关闭")),
+        },
         (_, "/ping" | "/tasks") => error(StatusCode::METHOD_NOT_ALLOWED, swoop_i18n::tr!("不支持的方法")),
         _ => error(StatusCode::NOT_FOUND, swoop_i18n::tr!("未知路径")),
     };
     Ok(resp)
 }
 
+/// 协议字段见 `extension/src/api.ts`；测试里拒绝未知字段，扩展多发了桌面不认识的字段会被共享夹具测出来，
+/// 发布版仍忽略未知字段以兼容更新的扩展
 #[derive(Deserialize)]
+#[cfg_attr(test, serde(deny_unknown_fields))]
 struct TaskRequest {
     url: String,
     #[serde(default)]
@@ -349,7 +448,12 @@ struct TaskRequest {
     /// 下载跳转到的其他域名及其 Cookie：`[[origin, cookie], …]`，见 `swoop_core::network::REDIRECT_COOKIE`
     #[serde(default)]
     redirect_cookies: Vec<(String, String)>,
-    // suggested_name：协议里有，但 onCreated 时浏览器通常还没定文件名，v0.3 以探测结果为准
+    /// 媒体清单的浏览器 Cookie（带作用域），只在 `media` 存在时使用
+    #[serde(default)]
+    media_cookies: Vec<MediaCookie>,
+    /// 浏览器还拿着这次下载：询问模式下等用户确认或取消再回答，取消回 409 让浏览器继续下
+    #[serde(default)]
+    await_user: bool,
 }
 
 #[derive(Deserialize)]
@@ -357,6 +461,43 @@ struct TaskRequest {
 enum MediaFormat {
     Hls,
     Dash,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, serde(deny_unknown_fields))]
+struct MediaCookie {
+    name: String,
+    value: String,
+    path: String,
+    #[serde(default)]
+    secure: bool,
+    /// Unix 秒；会话 Cookie 没有
+    #[serde(default)]
+    expires: Option<f64>,
+}
+
+/// 浏览器 Cookie 只授予清单所在的精确源，路径、Secure 与过期时间由媒体下载按请求逐一核对
+fn media_auth(url: &str, cookies: &[MediaCookie]) -> Result<swoop_media::MediaSessionAuth, String> {
+    if cookies.is_empty() {
+        return Ok(swoop_media::MediaSessionAuth::default());
+    }
+    let origin = url::Url::parse(url).map_err(|_| swoop_i18n::tr!("媒体地址无效"))?.origin().ascii_serialization();
+    let scoped = cookies
+        .iter()
+        .map(|cookie| swoop_media::ScopedCookie {
+            name: cookie.name.clone(),
+            value: cookie.value.clone(),
+            path: cookie.path.clone(),
+            secure: cookie.secure,
+            expires_at: cookie
+                .expires
+                .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+                .and_then(|after| UNIX_EPOCH.checked_add(after)),
+        })
+        .collect();
+    let rejected = |error: swoop_media::MediaError| swoop_i18n::trf!("浏览器 Cookie 无法用于媒体下载：{error}");
+    let origin = swoop_media::OriginCredentials::new(&origin, None, scoped).map_err(rejected)?;
+    swoop_media::MediaSessionAuth::new(vec![origin]).map_err(rejected)
 }
 
 /// 只接受 HTTP(S) 的其他源和不含控制字符的 Cookie，规范成 `<origin> <cookie>` 的内部头
@@ -392,7 +533,7 @@ fn mismatch(expected_mime: Option<&str>, expected_size: Option<u64>, info: &swoo
     }
 }
 
-async fn post_task(shared: &Shared, req: Request<Incoming>) -> Response<Full<Bytes>> {
+async fn post_task(shared: &Shared, stopped: &CancellationToken, req: Request<Incoming>) -> Response<Full<Bytes>> {
     // 要求 JSON：网页的"简单请求"（text/plain 表单）无法带这个类型，多一道防线
     let is_json = req
         .headers()
@@ -402,9 +543,10 @@ async fn post_task(shared: &Shared, req: Request<Incoming>) -> Response<Full<Byt
     if !is_json {
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, swoop_i18n::tr!("需要 application/json"));
     }
-    let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, swoop_i18n::tr!("请求体过大或读取失败")),
+    let body = match tokio::time::timeout(BODY_TIMEOUT, Limited::new(req.into_body(), MAX_BODY).collect()).await {
+        Ok(Ok(b)) => b.to_bytes(),
+        Ok(Err(_)) => return error(StatusCode::PAYLOAD_TOO_LARGE, swoop_i18n::tr!("请求体过大或读取失败")),
+        Err(_) => return error(StatusCode::REQUEST_TIMEOUT, swoop_i18n::tr!("请求体读取超时")),
     };
     let task: TaskRequest = match serde_json::from_slice(&body) {
         Ok(t) => t,
@@ -423,8 +565,12 @@ async fn post_task(shared: &Shared, req: Request<Incoming>) -> Response<Full<Byt
         if let Err(reason) = source.validate() {
             return error(StatusCode::UNPROCESSABLE_ENTITY, &reason.to_string());
         }
+        let auth = match media_auth(&source.url, &task.media_cookies) {
+            Ok(auth) => auth,
+            Err(reason) => return error(StatusCode::UNPROCESSABLE_ENTITY, &reason),
+        };
         let name = crate::ui::media::suggested_name(&source.url);
-        shared.emit(BridgeEvent::Media { source });
+        shared.emit(BridgeEvent::Media { source, auth });
         return reply(StatusCode::OK, json!({ "id": null, "file_name": name, "size": null }));
     }
     headers.extend(redirect_cookie_headers(&task.url, &task.redirect_cookies));
@@ -440,7 +586,7 @@ async fn post_task(shared: &Shared, req: Request<Incoming>) -> Response<Full<Byt
             BridgeMode::Silent => None,
         };
         let pending = (mode == BridgeMode::Ask && matches!(early, None | Some(Ok(Ok(_)))))
-            .then(|| PendingAsk::begin(shared, &task.url, &headers));
+            .then(|| PendingAsk::begin(shared, stopped, &task.url, &headers));
         let probed = match early {
             Some(probed) => probed,
             None => probe.await,
@@ -484,11 +630,36 @@ async fn post_task(shared: &Shared, req: Request<Incoming>) -> Response<Full<Byt
             }
         }
         BridgeMode::Ask => {
-            let resp = json!({ "id": null, "file_name": info.file_name, "size": info.size });
-            if let Some(pending) = pending {
-                pending.resolve(info.file_name, info.size);
+            let accepted = |id: Option<TaskId>| {
+                reply(
+                    StatusCode::OK,
+                    json!({ "id": id.map(|id| id.0), "file_name": info.file_name, "size": info.size }),
+                )
+            };
+            let Some(pending) = pending else { return accepted(None) };
+            if !task.await_user {
+                // 旧扩展或手动提交：浏览器那边没有下载要放回，对话框交给用户后立即回答
+                pending.resolve(info.clone(), None);
+                return accepted(None);
             }
-            reply(StatusCode::OK, resp)
+            let (tx, rx) = oneshot::channel();
+            let pending = pending.resolve(info.clone(), Some(AskReply(tx)));
+            let handed_back = swoop_i18n::tr!("已在 Swoop 中取消，交回浏览器下载");
+            match tokio::time::timeout(shared.ask_wait, rx).await {
+                Ok(Ok(id)) => {
+                    pending.settle();
+                    accepted(Some(id))
+                }
+                Ok(Err(_)) => {
+                    pending.settle();
+                    error(StatusCode::CONFLICT, handed_back)
+                }
+                Err(_) => {
+                    let reason = swoop_i18n::tr!("等待确认超时，已交回浏览器下载");
+                    pending.withdraw(reason);
+                    error(StatusCode::CONFLICT, reason)
+                }
+            }
         }
     }
 }
@@ -572,11 +743,19 @@ mod tests {
 
     /// 只认 `cookie: token=1` 的最小文件服务器，返回文件 URL
     fn file_server(body: &'static [u8]) -> String {
+        counted_file_server(body).0
+    }
+
+    /// 同 `file_server`，另外返回收到的请求数
+    fn counted_file_server(body: &'static [u8]) -> (String, Arc<AtomicU64>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/f/report.pdf", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicU64::new(0));
+        let counter = requests.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
+                counter.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let (mut line, mut authed) = (String::new(), false);
@@ -596,7 +775,7 @@ mod tests {
                 });
             }
         });
-        url
+        (url, requests)
     }
 
     struct Fixture {
@@ -608,10 +787,15 @@ mod tests {
     }
 
     fn fixture(mode: BridgeMode) -> Fixture {
+        fixture_with(mode, ASK_WAIT)
+    }
+
+    fn fixture_with(mode: BridgeMode, ask_wait: Duration) -> Fixture {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let engine = Arc::new(Engine::new(rt.handle().clone(), Config::default()));
         let dir = tempfile::tempdir().unwrap();
         let mut bridge = Bridge::new(rt.handle().clone(), engine.clone(), mode, dir.path().to_path_buf(), || {});
+        Arc::get_mut(&mut bridge.shared).unwrap().ask_wait = ask_wait;
         let port = bridge.start(0).unwrap();
         Fixture { rt, engine, bridge, base: format!("http://127.0.0.1:{port}"), dir }
     }
@@ -631,16 +815,201 @@ mod tests {
         })
     }
 
+    /// 与扩展共用的协议夹具：扩展测试断言自己发出的请求等于这些样例，这里断言桌面认得每个字段、回得出约定的形状
+    fn protocol() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../extension/test-fixtures/bridge-protocol.json")).unwrap()
+    }
+
     #[test]
-    fn ping_records_heartbeat() {
+    fn ping_records_heartbeat_and_advertises_protocol_capabilities() {
         let f = fixture(BridgeMode::Silent);
         assert!(f.bridge.last_ping().is_none());
         let bytes =
             f.rt.block_on(async { reqwest::get(format!("{}/ping", f.base)).await.unwrap().bytes().await.unwrap() });
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["app"], "swoop");
-        assert_eq!(body["media_handoff"], true);
+        for (key, value) in protocol()["ping"].as_object().unwrap() {
+            assert_eq!(&body[key], value, "/ping 的 {key} 与协议夹具不一致");
+        }
         assert!(f.bridge.last_ping().is_some());
+    }
+
+    #[test]
+    fn protocol_fixture_requests_are_understood() {
+        let protocol = protocol();
+        for (name, request) in protocol["requests"].as_object().unwrap() {
+            let task: TaskRequest = serde_json::from_value(request.clone())
+                .unwrap_or_else(|error| panic!("夹具请求 {name} 含桌面不认识的字段：{error}"));
+            if task.media.is_some() {
+                assert!(!media_auth(&task.url, &task.media_cookies).unwrap().is_empty(), "{name}");
+            }
+            if !task.redirect_cookies.is_empty() {
+                assert_eq!(redirect_cookie_headers(&task.url, &task.redirect_cookies).len(), 1, "{name}");
+            }
+        }
+        assert_eq!(protocol["requests"]["auto"]["await_user"], true);
+        let declined = &protocol["responses"]["declined"];
+        assert_eq!(declined["status"], StatusCode::CONFLICT.as_u16());
+        assert_eq!(declined["body"]["error"], swoop_i18n::tr!("已在 Swoop 中取消，交回浏览器下载"));
+    }
+
+    #[test]
+    fn media_cookies_become_origin_scoped_session_auth() {
+        let cookie = |name: &str, value: &str| MediaCookie {
+            name: name.into(),
+            value: value.into(),
+            path: "/".into(),
+            secure: true,
+            expires: Some(1e30),
+        };
+        let auth = media_auth("https://cdn.example.test/v/master.m3u8", &[cookie("session", "a")]).unwrap();
+        assert!(!auth.is_empty());
+        assert!(media_auth("https://cdn.example.test/m.m3u8", &[]).unwrap().is_empty());
+        assert!(media_auth("https://cdn.example.test/m.m3u8", &[cookie("bad name", "a")]).is_err());
+        assert!(media_auth("https://cdn.example.test/m.m3u8", &[cookie("s", "a\r\nX: y")]).is_err());
+
+        let f = fixture(BridgeMode::Silent);
+        let (status, body) = post(&f, protocol()["requests"]["media"].clone(), Some("chrome-extension://abc"));
+        assert_eq!(status, 200, "{body}");
+        match f.bridge.try_recv() {
+            Some(BridgeEvent::Media { source, auth }) => {
+                assert!(source.headers.iter().all(|(name, _)| !name.eq_ignore_ascii_case("cookie")));
+                assert!(!auth.is_empty());
+            }
+            _ => panic!("应收到带 Cookie 的媒体事件"),
+        }
+        let mut invalid = protocol()["requests"]["media"].clone();
+        invalid["media_cookies"][0]["value"] = json!("a;b");
+        let (status, _) = post(&f, invalid, None);
+        assert_eq!(status, 422);
+        assert!(f.bridge.try_recv().is_none());
+    }
+
+    #[test]
+    fn reserved_port_error_names_the_cause_and_a_free_port() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let message = bind_error(51230, &denied);
+        assert!(message.contains("51230") && message.contains("保留"), "{message}");
+        let free: u16 = message.rsplit(' ').next().unwrap().parse().unwrap();
+        assert!(free < 49_152);
+        assert!(bind_error(1, &std::io::Error::other("x")).contains("x"));
+    }
+
+    /// 询问模式 + await_user：在后台线程提交（它会一直等到用户决定），返回探测事件和等待中的结果
+    fn post_awaiting(
+        f: &Fixture,
+        url: &str,
+    ) -> (std::thread::JoinHandle<(u16, serde_json::Value)>, u64, ProbeInfo, Option<AskReply>) {
+        let base = f.base.clone();
+        let body = json!({ "url": url, "headers": [["Cookie", "token=1"]], "await_user": true });
+        let waiting = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let resp = reqwest::Client::new()
+                    .post(format!("{base}/tasks"))
+                    .header("content-type", "application/json")
+                    .body(body.to_string())
+                    .send()
+                    .await
+                    .unwrap();
+                let status = resp.status().as_u16();
+                (status, serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap_or_default())
+            })
+        });
+        let until = Instant::now();
+        let event = loop {
+            match f.bridge.try_recv() {
+                Some(BridgeEvent::AskPending { .. }) => continue,
+                Some(event) => break event,
+                None => {
+                    assert!(until.elapsed() < Duration::from_secs(10), "没有收到 Ask 事件");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        let BridgeEvent::Ask { token, probe, reply } = event else { panic!("应收到 Ask 事件") };
+        (waiting, token, probe, reply)
+    }
+
+    #[test]
+    fn ask_mode_waits_for_user_and_reuses_the_probe() {
+        static BODY: &[u8] = b"one-time download body";
+        let (url, requests) = counted_file_server(BODY);
+        let f = fixture(BridgeMode::Ask);
+        let (waiting, _, probe, reply) = post_awaiting(&f, &url);
+        let reply = reply.expect("await_user 时应附带等待中的应答");
+        assert!(reply.waiting());
+        assert!(!waiting.is_finished(), "用户决定前不应回答扩展");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // 对话框提交：带上探测结果加入队列，再告诉扩展已接手
+        let options = AddOptions {
+            url: url.clone(),
+            dir: f.dir.path().to_path_buf(),
+            file_name: None,
+            headers: vec![("Cookie".into(), "token=1".into())],
+        };
+        let id = f.engine.enqueue_probed(options, swoop_core::MAIN_QUEUE_ID, probe).unwrap();
+        assert!(reply.accept(id));
+        let (status, body) = waiting.join().unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["id"], id.0);
+        let accepted = protocol()["responses"]["accepted"]["body"].clone();
+        let keys = |value: &serde_json::Value| value.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&body), keys(&accepted));
+        let t0 = Instant::now();
+        while f.engine.snapshot_one(id).unwrap().status != TaskStatus::Completed {
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "探测 1 次 + 下载 1 次，提交时不再探测");
+        assert!(f.bridge.try_recv().is_none());
+    }
+
+    #[test]
+    fn cancelling_the_dialog_hands_the_download_back_to_the_browser() {
+        let url = file_server(b"0123456789");
+        let f = fixture(BridgeMode::Ask);
+        let (waiting, _, _, reply) = post_awaiting(&f, &url);
+        drop(reply);
+        let (status, body) = waiting.join().unwrap();
+        assert_eq!(status, protocol()["responses"]["declined"]["status"], "{body}");
+        assert!(f.engine.snapshot().is_empty());
+        assert!(f.bridge.try_recv().is_none(), "用户自己取消的，不再撤一次");
+    }
+
+    #[test]
+    fn unanswered_dialog_times_out_and_is_withdrawn() {
+        let url = file_server(b"0123456789");
+        let f = fixture_with(BridgeMode::Ask, Duration::from_millis(300));
+        let (waiting, token, _, reply) = post_awaiting(&f, &url);
+        let (status, _) = waiting.join().unwrap();
+        assert_eq!(status, 409);
+        assert!(!reply.unwrap().waiting(), "超时后对话框不能再建任务");
+        assert!(matches!(f.bridge.try_recv(), Some(BridgeEvent::AskWithdrawn { token: t, .. }) if t == token));
+    }
+
+    #[test]
+    fn stop_ends_waiting_requests_and_keep_alive_connections() {
+        let url = file_server(b"0123456789");
+        let mut f = fixture(BridgeMode::Ask);
+        let client = reqwest::Client::new();
+        let ping = format!("{}/ping", f.base);
+        assert!(f.rt.block_on(client.get(&ping).send()).unwrap().status().is_success());
+        let (waiting, token, _, reply) = post_awaiting(&f, &url);
+        f.bridge.stop();
+        let (status, _) = waiting.join().unwrap();
+        assert_eq!(status, 503);
+        assert!(!reply.unwrap().waiting());
+        match f.bridge.try_recv() {
+            Some(BridgeEvent::AskWithdrawn { token: t, reason }) => {
+                assert_eq!(t, token);
+                assert_eq!(reason, swoop_i18n::tr!("浏览器集成已关闭"));
+            }
+            _ => panic!("停止时应撤下等待中的对话框"),
+        }
+        // 连接池里的旧 keep-alive 连接已被关闭，不会再被服务
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(f.rt.block_on(client.get(&ping).send()).is_err());
     }
 
     #[test]
@@ -691,10 +1060,11 @@ mod tests {
             _ => panic!("探测前应先收到 AskPending 事件"),
         };
         match f.bridge.try_recv() {
-            Some(BridgeEvent::Ask { token: t, file_name, size }) => {
+            Some(BridgeEvent::Ask { token: t, probe, reply }) => {
                 assert_eq!(t, token);
-                assert_eq!(file_name, "report.pdf");
-                assert_eq!(size, Some(10));
+                assert_eq!(probe.file_name, "report.pdf");
+                assert_eq!(probe.size, Some(10));
+                assert!(reply.is_none(), "没声明 await_user 的旧扩展不等用户");
             }
             _ => panic!("应收到 Ask 事件"),
         }
@@ -736,10 +1106,12 @@ mod tests {
             categories: Mutex::new(crate::categories::Categories::default()),
             last_ping: Mutex::new(None),
             next_token: AtomicU64::new(7),
+            ask_wait: ASK_WAIT,
             events: tx,
             wake: Box::new(|| {}),
         };
-        drop(PendingAsk::begin(&shared, "https://example.test/a.zip", &[]));
+        let running = CancellationToken::new();
+        drop(PendingAsk::begin(&shared, &running, "https://example.test/a.zip", &[]));
         assert!(matches!(rx.try_recv(), Ok(BridgeEvent::AskPending { token: 7, .. })));
         assert!(matches!(rx.try_recv(), Ok(BridgeEvent::AskWithdrawn { token: 7, .. })));
         assert!(rx.try_recv().is_err());
@@ -811,9 +1183,9 @@ mod tests {
             _ => panic!("应先收到 FTP AskPending 事件"),
         }
         match f.bridge.try_recv() {
-            Some(BridgeEvent::Ask { file_name, size, .. }) => {
-                assert_eq!(file_name, "archive.zip");
-                assert_eq!(size, Some(42));
+            Some(BridgeEvent::Ask { probe, .. }) => {
+                assert_eq!(probe.file_name, "archive.zip");
+                assert_eq!(probe.size, Some(42));
             }
             _ => panic!("应收到 FTP Ask 事件"),
         }

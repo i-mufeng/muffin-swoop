@@ -508,10 +508,10 @@ pub fn status_label(status: ExtensionStatus) -> &'static str {
 
 /// 逐个移除登记：一个浏览器失败不影响其它浏览器，失败项连同原因一起返回。
 #[cfg(windows)]
-fn uninstall_all<'a>(
-    detected: &'a [DetectedBrowser],
+fn uninstall_all(
+    detected: &[DetectedBrowser],
     mut remove: impl FnMut(&DetectedBrowser) -> Result<(), String>,
-) -> (Vec<&'a str>, Vec<serde_json::Value>) {
+) -> (Vec<&str>, Vec<serde_json::Value>) {
     let mut removed = Vec::new();
     let mut failed = Vec::new();
     for browser in detected {

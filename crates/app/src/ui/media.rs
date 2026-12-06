@@ -181,8 +181,10 @@ pub struct MediaWindow {
     info: Option<MediaInfo>,
     inspection: Option<Inspection>,
     preferences: Option<MediaPreferences>,
-    pending: std::collections::VecDeque<(swoop_media::MediaSource, std::path::PathBuf)>,
+    pending: std::collections::VecDeque<(swoop_media::MediaSource, std::path::PathBuf, MediaSessionAuth)>,
     login: LoginForm,
+    /// 浏览器随清单交来的 Cookie（只对清单所在源生效）；改了地址就作废
+    browser_auth: MediaSessionAuth,
     reauthenticate: Option<(u64, LoginForm)>,
 }
 impl Default for MediaWindow {
@@ -206,6 +208,7 @@ impl Default for MediaWindow {
             preferences: None,
             pending: Default::default(),
             login: Default::default(),
+            browser_auth: Default::default(),
             reauthenticate: None,
         }
     }
@@ -244,15 +247,21 @@ impl MediaWindow {
             Err(error) => self.error = Some(error),
         }
     }
+    #[cfg(test)]
     pub fn receive(&mut self, source: swoop_media::MediaSource, directory: &Path) {
+        self.receive_with_auth(source, directory, MediaSessionAuth::default());
+    }
+
+    pub fn receive_with_auth(&mut self, source: swoop_media::MediaSource, directory: &Path, auth: MediaSessionAuth) {
         self.open = true;
         if !self.url.trim().is_empty() {
-            self.pending.push_back((source, directory.into()));
+            self.pending.push_back((source, directory.into(), auth));
             return;
         }
         self.clear_inspection();
         self.login = LoginForm::default();
         self.login.bind_source(&source.url);
+        self.browser_auth = auth;
         self.rate_initialized = false;
         self.destination = directory.join(suggested_name(&source.url)).display().to_string();
         self.record = legacy_mms(&source.url);
@@ -261,8 +270,14 @@ impl MediaWindow {
         self.error = None;
     }
 
+    /// 手动填写的本次登录优先；没填时用浏览器交来的 Cookie
+    fn session_auth(&self, source: &str) -> Result<MediaSessionAuth, String> {
+        if self.login.enabled { self.login.build(source) } else { Ok(self.browser_auth.clone()) }
+    }
+
     fn source_edited(&mut self) {
         self.headers.clear();
+        self.browser_auth = MediaSessionAuth::default();
         self.login = LoginForm::default();
         self.login.bind_source(&self.url);
         self.clear_inspection();
@@ -279,9 +294,10 @@ impl MediaWindow {
         self.rate_initialized = false;
         self.url.clear();
         self.headers.clear();
+        self.browser_auth = MediaSessionAuth::default();
         self.login = LoginForm::default();
-        if let Some((source, directory)) = self.pending.pop_front() {
-            self.receive(source, &directory);
+        if let Some((source, directory, auth)) = self.pending.pop_front() {
+            self.receive_with_auth(source, &directory, auth);
         }
     }
 }
@@ -1043,7 +1059,7 @@ impl SwoopApp {
                 url: self.media_window.url.trim().to_owned(),
                 headers: self.media_window.headers.clone(),
             };
-            match self.media_window.login.build(&source.url) {
+            match self.media_window.session_auth(&source.url) {
                 Ok(auth) => {
                     let result = if auth.is_empty() {
                         self.media_tasks.inspect(source, cancel.clone(), ctx)
@@ -1063,7 +1079,7 @@ impl SwoopApp {
                 url: self.media_window.url.trim().to_string(),
                 headers: self.media_window.headers.clone(),
             };
-            let result = self.media_window.login.build(&source.url).and_then(|auth| {
+            let result = self.media_window.session_auth(&source.url).and_then(|auth| {
                 self.media_tasks.add_with_auth_and_limit(
                     source,
                     destination,
@@ -1244,6 +1260,46 @@ mod tests {
         assert!(window.login.token.is_empty());
         assert!(!window.login.enabled);
     }
+    #[test]
+    fn browser_cookies_follow_their_own_handoff_and_yield_to_manual_login() {
+        let auth = |origin: &str| {
+            let cookie = ScopedCookie {
+                name: "session".into(),
+                value: "browser".into(),
+                path: "/".into(),
+                secure: true,
+                expires_at: None,
+            };
+            MediaSessionAuth::new(vec![OriginCredentials::new(origin, None, vec![cookie]).unwrap()]).unwrap()
+        };
+        let mut window = MediaWindow::default();
+        window.receive_with_auth(
+            swoop_media::MediaSource::new("https://a.test/one.m3u8"),
+            Path::new("first"),
+            auth("https://a.test"),
+        );
+        window.receive(swoop_media::MediaSource::new("https://b.test/two.m3u8"), Path::new("second"));
+        assert!(!window.session_auth(&window.url).unwrap().is_empty());
+        window.login.enabled = true;
+        window.login.kind = LoginKind::Cookies;
+        window.login.cookies = "manual=1".into();
+        assert!(!window.session_auth(&window.url).unwrap().is_empty(), "手动登录优先");
+        window.next();
+        assert_eq!(window.url, "https://b.test/two.m3u8");
+        assert!(window.session_auth(&window.url).unwrap().is_empty(), "排队的下一个不继承上一个的 Cookie");
+        window.receive_with_auth(
+            swoop_media::MediaSource::new("https://c.test/three.m3u8"),
+            Path::new("third"),
+            auth("https://c.test"),
+        );
+        window.next();
+        assert_eq!(window.url, "https://c.test/three.m3u8");
+        assert!(!window.session_auth(&window.url).unwrap().is_empty());
+        window.url = "https://other.test/edited.m3u8".into();
+        window.source_edited();
+        assert!(window.session_auth(&window.url).unwrap().is_empty(), "改了地址就不再带浏览器 Cookie");
+    }
+
     #[test]
     fn multiple_browser_handoffs_preserve_each_url_and_source_directory() {
         let mut window = MediaWindow::default();

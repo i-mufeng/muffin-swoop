@@ -583,11 +583,16 @@ impl Engine {
     /// 同 [`Engine::add`]，但带上刚用 [`Engine::probe_url`] 拿到的探测结果，
     /// 任务首次开始时（短时间内）复用它而不再探测一次。
     pub fn add_probed(&self, opts: AddOptions, probe: ProbeInfo) -> Result<TaskId> {
+        self.enqueue_probed(opts, MAIN_QUEUE_ID, probe)
+    }
+
+    /// 同 [`Engine::add_probed`]，但加入指定队列（询问模式下用户在对话框里选的队列）。
+    pub fn enqueue_probed(&self, opts: AddOptions, queue: QueueId, probe: ProbeInfo) -> Result<TaskId> {
         let url = parse_download_url(&opts.url)?;
         if is_ftp(&url) {
-            return self.add(opts);
+            return self.enqueue(opts, queue);
         }
-        self.enqueue_transport(opts, MAIN_QUEUE_ID, None, None, Some((Instant::now(), probe)))
+        self.enqueue_transport(opts, queue, None, None, Some((Instant::now(), probe)))
     }
 
     /// FTP/FTPS 与普通下载共用队列。凭据只在本次会话内保留。

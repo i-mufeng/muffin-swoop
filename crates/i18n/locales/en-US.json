@@ -1,5 +1,12 @@
 {
-  "已跳过：扩展安装包未经 Mozilla 签名": "Skipped: the extension package is not signed by Mozilla",
+  "浏览器集成已关闭": "Browser integration is off",
+  "端口 {port} 被系统保留（Hyper-V、WSL 等会保留部分端口段）": "Port {port} is reserved by the system (Hyper-V, WSL and similar services reserve port ranges)",
+  "{reason}，建议改用 {free}": "{reason}; try port {free} instead",
+  "浏览器 Cookie 无法用于媒体下载：{error}": "Browser cookies cannot be used for this media download: {error}",
+  "请求体读取超时": "Timed out reading the request body",
+  "已在 Swoop 中取消，交回浏览器下载": "Cancelled in Swoop; the browser keeps the download",
+  "等待确认超时，已交回浏览器下载": "Not confirmed in time; the browser keeps the download",
+  "已跳过：扩展安装包未经 Mozilla 签名":"Skipped: the extension package is not signed by Mozilla",
   "启动项已登记，请到 Windows 设置确认是否启用": "Startup entry registered; check Windows Settings to confirm whether it is enabled",
   "启动项需更新，点击应用后将在后台启动": "Startup entry needs updating; click Apply to start in the background",
   "点击应用以更新启动项": "Click Apply to update the startup entry",
