@@ -1,4 +1,10 @@
 {
+  "检测到超过 {limit} 个链接": "More than {limit} links detected",
+  "链接未添加": "Links not added",
+  "已复制": "Copied",
+  "复制详情": "Copy details",
+  "收起详情": "Hide details",
+  "展开详情": "Show details",
   "请填写保存目录": "Enter a download folder",
   "保存目录需要填写完整路径": "The download folder must be a full path",
   "选择文件夹": "Choose folder",

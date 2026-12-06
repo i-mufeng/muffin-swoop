@@ -32,8 +32,8 @@ impl ClipboardWatcher {
         Ok(())
     }
 
-    /// 返回剪贴板里新出现的链接（空表示没有变化或没有链接）
-    pub fn poll(&mut self) -> Vec<String> {
+    /// 返回剪贴板里新出现的链接（空表示没有变化或没有链接），最多 `max` 个
+    pub fn poll(&mut self, max: usize) -> Vec<String> {
         if self.last_poll.elapsed() < Duration::from_secs(1) {
             return Vec::new();
         }
@@ -44,37 +44,34 @@ impl ClipboardWatcher {
         if self.last.as_deref() == Some(text.as_str()) {
             return Vec::new();
         }
-        self.last = Some(text.clone());
-        extract_urls(&text)
+        let urls = extract_urls(&text, max);
+        self.last = Some(text);
+        urls
     }
 }
 
 /// 从任意文本里挑出 HTTP(S)/FTP(S) 链接：允许和中文/标点紧挨着，遇到空白、引号、括号或非 ASCII 字符即结束，
-/// 再剥掉结尾的句读符号；按出现顺序去重。
-pub fn extract_urls(text: &str) -> Vec<String> {
+/// 再剥掉结尾的句读符号；按出现顺序去重，凑够 `max` 个就停。整段文本只扫一遍（在界面线程上跑，复制大段日志也不卡）。
+pub fn extract_urls(text: &str, max: usize) -> Vec<String> {
+    const SCHEMES: [&[u8]; 4] = [b"https", b"http", b"ftps", b"ftp"];
+    let bytes = text.as_bytes();
     let mut out: Vec<String> = Vec::new();
-    let lower = text.to_ascii_lowercase();
+    let mut seen = std::collections::HashSet::new();
     let mut from = 0;
-    while let Some(rel) =
-        ["http://", "https://", "ftp://", "ftps://"].iter().filter_map(|scheme| lower[from..].find(scheme)).min()
+    while out.len() < max
+        && let Some(rel) = text[from..].find("://")
     {
-        let start = from + rel;
-        let rest = &text[start..];
-        // 用字节比较，避免在多字节字符中间切片
-        let b = rest.as_bytes();
-        let scheme_len = if b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://") {
-            7
-        } else if b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://") {
-            8
-        } else if b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"ftp://") {
-            6
-        } else if b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"ftps://") {
-            7
-        } else {
-            from = start + 4;
+        let colon = from + rel;
+        from = colon + 3;
+        // 协议名紧挨在 `://` 前面；https / ftps 先于 http / ftp 比较
+        let Some(scheme) = SCHEMES
+            .iter()
+            .find(|scheme| colon >= scheme.len() && bytes[colon - scheme.len()..colon].eq_ignore_ascii_case(scheme))
+        else {
             continue;
         };
-        let body = &rest[scheme_len..];
+        let start = colon - scheme.len();
+        let body = &text[from..];
         let end = body
             .char_indices()
             .find(|(_, c)| {
@@ -84,11 +81,11 @@ pub fn extract_urls(text: &str) -> Vec<String> {
             })
             .map(|(i, _)| i)
             .unwrap_or(body.len());
-        let url = rest[..scheme_len + end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        if url.len() > scheme_len + 3 && crate::instance::download_url(url).is_ok() && !out.iter().any(|u| u == url) {
+        let url = text[start..from + end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        from += end;
+        if url.len() > scheme.len() + 6 && seen.insert(url) && crate::instance::download_url(url).is_ok() {
             out.push(url.to_string());
         }
-        from = start + scheme_len + end;
     }
     out
 }
@@ -97,19 +94,39 @@ pub fn extract_urls(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn all(text: &str) -> Vec<String> {
+        extract_urls(text, usize::MAX)
+    }
+
     #[test]
     fn extracts_and_cleans_urls() {
         let text = "看这个：<https://a.com/x.zip>，还有 'http://b.org/y?z=1' 以及 https://a.com/x.zip 重复了。";
-        assert_eq!(extract_urls(text), vec!["https://a.com/x.zip", "http://b.org/y?z=1"]);
-        assert_eq!(extract_urls("下载 ftp://x.y/z 和 http:/坏的"), vec!["ftp://x.y/z"]);
-        assert_eq!(extract_urls("FTPS://x.y/a ftp://user:secret@x.y/b"), vec!["FTPS://x.y/a"]);
+        assert_eq!(all(text), vec!["https://a.com/x.zip", "http://b.org/y?z=1"]);
+        assert_eq!(all("下载 ftp://x.y/z 和 http:/坏的"), vec!["ftp://x.y/z"]);
+        assert_eq!(all("FTPS://x.y/a ftp://user:secret@x.y/b"), vec!["FTPS://x.y/a"]);
+        assert_eq!(all("file://x/y smb://a/b 前https://a.io/x"), vec!["https://a.io/x"]);
+        assert_eq!(all("https:// http://a"), Vec::<String>::new());
     }
 
     #[test]
     fn handles_cjk_adjacent_and_trailing_punctuation() {
-        assert_eq!(extract_urls("链接：https://a.com/x.zip，谢谢"), vec!["https://a.com/x.zip"]);
-        assert_eq!(extract_urls("see https://a.com/x.zip."), vec!["https://a.com/x.zip"]);
-        assert_eq!(extract_urls("HTTPS://A.com/P%E6%96%87.iso?x=1&y=2"), vec!["HTTPS://A.com/P%E6%96%87.iso?x=1&y=2"]);
-        assert_eq!(extract_urls("a https://x.io/1\nhttps://x.io/2\n"), vec!["https://x.io/1", "https://x.io/2"]);
+        assert_eq!(all("链接：https://a.com/x.zip，谢谢"), vec!["https://a.com/x.zip"]);
+        assert_eq!(all("see https://a.com/x.zip."), vec!["https://a.com/x.zip"]);
+        assert_eq!(all("HTTPS://A.com/P%E6%96%87.iso?x=1&y=2"), vec!["HTTPS://A.com/P%E6%96%87.iso?x=1&y=2"]);
+        assert_eq!(all("a https://x.io/1\nhttps://x.io/2\n"), vec!["https://x.io/1", "https://x.io/2"]);
+        assert_eq!(all("https://x.io/a?next=ftp://y.io/b"), vec!["https://x.io/a?next=ftp://y.io/b"]);
+    }
+
+    #[test]
+    fn large_clipboard_text_is_scanned_once_and_stops_at_the_limit() {
+        let many: String = (0..200_000).map(|i| format!("https://example.com/{i}.bin\n")).collect();
+        let started = std::time::Instant::now();
+        let urls = extract_urls(&many, 1001);
+        assert_eq!(urls.len(), 1001);
+        assert_eq!(urls[1000], "https://example.com/1000.bin");
+        // 没有链接的长文本、只有重复链接的长文本都只扫一遍
+        let noise = "a://b ".repeat(500_000) + &"https://example.com/same.bin ".repeat(100_000);
+        assert_eq!(all(&noise), ["https://example.com/same.bin"]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 }

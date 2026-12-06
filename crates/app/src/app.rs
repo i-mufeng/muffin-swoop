@@ -139,7 +139,10 @@ impl SwoopApp {
         let mut toasts = Toasts::default();
         if crate::demo::enabled() {
             toasts.push_info(swoop_i18n::tr!("下载完成"), "rustup-init");
-            toasts.push_links(vec!["https://releases.ubuntu.com/24.04/ubuntu-24.04.3-desktop-amd64.iso".into()]);
+            toasts.push_links(
+                vec!["https://releases.ubuntu.com/24.04/ubuntu-24.04.3-desktop-amd64.iso".into()],
+                settings.batch_limit,
+            );
         }
         crate::tray::register_window(cc);
         let ctx = cc.egui_ctx.clone();
@@ -343,6 +346,11 @@ impl SwoopApp {
             }
             Err(error) => self.toasts.push_error(swoop_i18n::tr!("复制失败"), error),
         }
+    }
+
+    /// 写入系统剪贴板；自己写入的内容不触发剪贴板监听
+    pub(crate) fn copy_text(&mut self, text: &str) -> Result<(), String> {
+        self.clipboard.write(text)
     }
 
     /// 本帧来自引擎的任务快照（不含演示模式的假任务）
@@ -669,11 +677,12 @@ impl SwoopApp {
         if !self.clipboard_watch || self.hidden {
             return;
         }
-        let urls = self.clipboard.poll();
+        // 多取一个，用来判断超没超批量上限
+        let urls = self.clipboard.poll(self.batch_limit.saturating_add(1));
         if urls.is_empty() || self.add_dialog.open {
             return;
         }
-        self.toasts.push_links(urls);
+        self.toasts.push_links(urls, self.batch_limit);
     }
 }
 
