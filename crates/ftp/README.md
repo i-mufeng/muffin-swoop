@@ -78,6 +78,14 @@ cargo +stable test -p swoop-ftp -p swoop-core --locked
 cargo +stable clippy -p swoop-ftp -p swoop-core --locked --all-targets -- -D warnings
 ```
 
+Windows（PowerShell）：
+
+```powershell
+python -m venv target\ftp-fixture-venv
+target\ftp-fixture-venv\Scripts\python.exe -m pip install -r crates\ftp\tests\requirements.txt
+cargo test -p swoop-ftp -p swoop-core --locked
+```
+
 `crates/core/tests/ftp_engine.rs` 使用同一真实 FTP/FTPS fixture，并额外启动真实 HTTP 端点与 SQLite 库，验证：
 
 - 单连接匿名下载、零字节文件也必须取得最终 FTP 成功响应，短体和最终 426 不报完成。
@@ -95,7 +103,7 @@ cargo +stable clippy -p swoop-ftp -p swoop-core --locked --all-targets -- -D war
 `Engine::set_ftp_defaults` 拒绝用户名；任务用户名可以持久化，密码只保留会话内存。`configure_ftp_task` 一次应用配置与会话凭据，
 不自动继续任务。认证、配置和代理只对下一次运行生效。
 
-测试默认使用上述 venv；也可用 `SWOOP_FTP_TEST_PYTHON` 指定独立 Python 解释器（Windows 指向 venv 的 `Scripts/python.exe`）。
+测试默认使用上述 venv（Windows 自动取 `Scripts\python.exe`），找不到时 panic 并提示路径；也可用 `SWOOP_FTP_TEST_PYTHON` 指定独立 Python 解释器。
 缺少 fixture 依赖会明确失败，不静默跳过。每个测试启动临时 127.0.0.1 FTP 服务及代理，退出时清理进程；无系统服务。
 FTPS 使用现场生成的短期自签证书，只有显式信任该 CA 的路径能成功；也测试不受信证书和主机名不匹配。
 

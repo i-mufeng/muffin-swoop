@@ -1,6 +1,9 @@
 //! 浏览器扩展识别与安装：swoop-cli `browsers` 子命令与 GUI 设置页共用。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+#[cfg(windows)]
+use std::path::Path;
 
 #[cfg(windows)]
 use std::io::Read;

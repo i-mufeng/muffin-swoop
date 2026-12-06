@@ -21,6 +21,14 @@ import urllib.error
 import urllib.request
 
 
+def same_path(value):
+    """Windows canonicalization yields a `\\\\?\\` extended-length prefix; compare the plain path case-insensitively."""
+    text = str(value)
+    if os.name == "nt" and text.startswith("\\\\?\\") and not text.startswith("\\\\?\\UNC\\"):
+        text = text[4:]
+    return os.path.normcase(os.path.normpath(text))
+
+
 PAYLOAD = bytes(range(256)) * 4096 + b"swoop desktop smoke"
 
 
@@ -198,7 +206,7 @@ def main():
                         raise TimeoutError("completion scanner fixture did not finish")
                     time.sleep(0.05)
                 scans = [json.loads(line) for line in marker.read_text().splitlines()]
-                assert {item["file"] for item in scans} == {str(path), str(path2)}
+                assert {same_path(item["file"]) for item in scans} == {same_path(path), same_path(path2)}
                 assert all(item["sha256"] == hashlib.sha256(PAYLOAD).hexdigest() for item in scans)
             if args.with_cli_actions:
                 def project_done(operation):

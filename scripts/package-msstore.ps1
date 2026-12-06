@@ -160,7 +160,7 @@ try {
             if ($LASTEXITCODE -ne 0) { throw "extension build (chromium) failed: $LASTEXITCODE" }
             & npm run build:firefox
             if ($LASTEXITCODE -ne 0) { throw "extension build (firefox) failed: $LASTEXITCODE" }
-            & npm run package:crx -- "--out=$(Join-Path $metadata.target_directory 'packages')"
+            & npm run package:crx -- "--out=$(Join-Path $metadata.target_directory 'packages')" --require-key
             if ($LASTEXITCODE -ne 0) { throw "extension package:crx failed: $LASTEXITCODE" }
         }
         finally { Pop-Location }

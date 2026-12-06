@@ -2,7 +2,7 @@
 // 再按 Chromium 的解析路径完整走一遍（protobuf 解析 → 重建签名输入 → 验签）。
 import { generateKeyPairSync, createHash, createPublicKey, verify } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { buildCrx } from "./package-crx.mjs";
+import { buildCrx, loadSigningKey, parseArgs } from "./package-crx.mjs";
 import { zipDirectory } from "./zip.mjs";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -71,5 +71,37 @@ describe("buildCrx", () => {
       zip,
     ]);
     expect(verify("RSA-SHA256", toSign, createPublicKey({ key: pubDer, format: "der", type: "spki" }), sig)).toBe(true);
+  });
+});
+
+describe("loadSigningKey", () => {
+  it("没有密钥文件时生成可用的一次性密钥，并标记为临时", () => {
+    const missing = join(tmpdir(), "swoop-crx-no-such-key.pem");
+    const { pem, ephemeral } = loadSigningKey({ keyPath: missing });
+    expect(ephemeral).toBe(true);
+    expect(buildCrx(Buffer.from("zip"), pem).id).toHaveLength(32);
+  });
+
+  it("要求固定密钥时缺文件直接报错", () => {
+    const missing = join(tmpdir(), "swoop-crx-no-such-key.pem");
+    expect(() => loadSigningKey({ keyPath: missing, requireKey: true })).toThrow(/缺少 CRX 签名密钥/);
+  });
+
+  it("存在密钥文件时原样读取", () => {
+    const dir = mkdtempSync(join(tmpdir(), "swoop-crx-key-"));
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const keyPath = join(dir, "dist.pem");
+    writeFileSync(keyPath, privateKey.export({ type: "pkcs8", format: "pem" }));
+    const { ephemeral } = loadSigningKey({ keyPath, requireKey: true });
+    rmSync(dir, { recursive: true, force: true });
+    expect(ephemeral).toBe(false);
+  });
+});
+
+describe("parseArgs", () => {
+  it("解析 --out 与 --require-key，环境变量也能要求密钥", () => {
+    expect(parseArgs(["--out=x", "--require-key"], {})).toMatchObject({ requireKey: true });
+    expect(parseArgs([], { SWOOP_REQUIRE_CRX_KEY: "1" }).requireKey).toBe(true);
+    expect(parseArgs([], {}).requireKey).toBe(false);
   });
 });

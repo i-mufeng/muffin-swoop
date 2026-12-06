@@ -1,12 +1,26 @@
 """生成 GB2312 + ASCII + 常用标点的码位表，用 pyftsubset 把本机安装的阿里巴巴普惠体 Regular 子集化到 assets/fonts/；
 另把 Bold 字重只抽出侧栏字标「Swoop」用到的字母，单独生成一个几 KB 的字标字体。
-用法：python3 scripts/make_font_subset.py [输出目录]（需要 fonttools：pip install fonttools）"""
+用法：python scripts/make_font_subset.py [输出目录] [字体目录]（需要 fonttools：pip install fonttools）。
+字体目录默认按系统查找：macOS ~/Library/Fonts，Windows %LOCALAPPDATA%/Microsoft/Windows/Fonts，Linux ~/.local/share/fonts；也可用环境变量 SWOOP_FONT_DIR。"""
 import os
 import subprocess
 import sys
 
-src = os.path.expanduser("~/Library/Fonts/AlibabaPuHuiTi-3-55-Regular.otf")
+def default_font_dir():
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Fonts")
+    if sys.platform == "win32":
+        return os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Windows", "Fonts")
+    return os.path.expanduser("~/.local/share/fonts")
+
+
 out_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "assets", "fonts")
+font_dir = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("SWOOP_FONT_DIR") or default_font_dir()
+src = os.path.join(font_dir, "AlibabaPuHuiTi-3-55-Regular.otf")
+brand_src = os.path.join(font_dir, "AlibabaPuHuiTi-3-85-Bold.otf")
+for font in (src, brand_src):
+    if not os.path.isfile(font):
+        sys.exit(f"找不到字体文件 {font}；把字体目录作为第二个参数传入，或设置 SWOOP_FONT_DIR")
 os.makedirs(out_dir, exist_ok=True)
 out = os.path.join(out_dir, "AlibabaPuHuiTi-3-55-Regular.subset.otf")
 
@@ -31,7 +45,7 @@ for hi in range(0xB0, 0xF8):
         cps.add(ord(ch))
 
 unicodes_path = os.path.join(out_dir, "unicodes.txt")
-with open(unicodes_path, "w") as f:
+with open(unicodes_path, "w", encoding="utf-8") as f:
     f.write("\n".join(f"U+{cp:04X}" for cp in sorted(cps)))
 
 cmd = [
@@ -50,7 +64,6 @@ os.remove(unicodes_path)
 print(f"codepoints={len(cps)} output={out} size={os.path.getsize(out)}")
 
 # 侧栏字标：Bold 字重，只含 "Swoop" 的字母
-brand_src = os.path.expanduser("~/Library/Fonts/AlibabaPuHuiTi-3-85-Bold.otf")
 brand_out = os.path.join(out_dir, "AlibabaPuHuiTi-3-85-Bold.brand.otf")
 subprocess.run(
     [
