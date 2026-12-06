@@ -129,7 +129,7 @@ impl SwoopApp {
                 ui.add_space(6.0);
             });
             dialog::footer(ui, &p, |ui| {
-                if super::primary_button(ui, &p, swoop_i18n::tr!("重命名")).clicked() {
+                if super::primary_button(ui, &p, swoop_i18n::tr!("重命名")).clicked() || dialog::enter_pressed(ui) {
                     choice = Some(FileConflictPolicy::Rename);
                 }
                 if super::ghost_button(ui, &p, swoop_i18n::tr!("取消")).clicked() {

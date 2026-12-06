@@ -357,15 +357,6 @@ impl SwoopApp {
             self.add_dialog.queue = self.queue_filter.unwrap_or(swoop_core::MAIN_QUEUE_ID);
             self.add_dialog.open_with(None);
         }
-        // Esc 收起详情面板；弹窗打开或输入框聚焦时 Esc 归它们
-        if self.selected.is_some()
-            && !self.add_dialog.open
-            && !self.show_settings
-            && !ctx.egui_wants_keyboard_input()
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        {
-            self.selected = None;
-        }
         // 没有输入框聚焦时，⌘V 粘贴链接直接打开新建对话框
         if !ctx.egui_wants_keyboard_input() && !self.add_dialog.open {
             let pasted: Vec<String> = ctx.input(|i| {
@@ -918,6 +909,8 @@ impl eframe::App for SwoopApp {
             return;
         }
         self.handle_shortcuts(&ctx);
+        // 输入框、下拉菜单在本帧开始时占着 Esc 的话，Esc 归它们（输入框处理 Esc 时会交出焦点，帧末已看不出来）
+        let esc_owned = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(&ctx);
 
         // 面板顺序决定布局：侧栏占满左侧，状态栏横跨右侧，详情面板在状态栏之上贴右，顶栏只占列表宽度
         self.sidebar(ui);
@@ -943,6 +936,14 @@ impl eframe::App for SwoopApp {
         self.popups_ui(&ctx);
         #[cfg(windows)]
         self.welcome_ui(&ctx);
+        // 所有弹窗都画过、各自取走了 Esc 之后，剩下的 Esc 才用来收起详情面板
+        if self.selected.is_some()
+            && !esc_owned
+            && ctx.memory(|m| m.top_modal_layer()).is_none()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.selected = None;
+        }
     }
 }
 

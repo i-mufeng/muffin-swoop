@@ -155,7 +155,7 @@ impl SwoopApp {
             });
             dialog::footer(ui, &p, |ui| {
                 let response = super::primary_button(ui, &p, swoop_i18n::tr!("安装扩展"));
-                install = accessible_button(ui, &p, response, swoop_i18n::tr!("安装扩展"));
+                install = accessible_button(ui, &p, response, swoop_i18n::tr!("安装扩展")) || dialog::enter_pressed(ui);
                 let response = super::ghost_button(ui, &p, swoop_i18n::tr!("开始使用"));
                 close |= accessible_button(ui, &p, response, swoop_i18n::tr!("开始使用"));
             });

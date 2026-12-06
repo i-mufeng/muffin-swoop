@@ -218,7 +218,7 @@ impl SwoopApp {
                     }
                 });
                 dialog::footer(ui, &p, |ui| {
-                    save = super::primary_button(ui, &p, swoop_i18n::tr!("保存")).clicked();
+                    save = super::primary_button(ui, &p, swoop_i18n::tr!("保存")).clicked() || dialog::enter_pressed(ui);
                     close |= super::ghost_button(ui, &p, swoop_i18n::tr!("取消")).clicked();
                 });
             });
@@ -247,7 +247,7 @@ impl SwoopApp {
                     self.completion.countdown.cancel();
                 }
                 dialog::footer(ui, &p, |ui| {
-                    if super::primary_button(ui, &p, swoop_i18n::tr!("取消本次动作")).clicked() {
+                    if super::primary_button(ui, &p, swoop_i18n::tr!("取消本次动作")).clicked() || dialog::enter_pressed(ui) {
                         self.completion.countdown.cancel();
                     }
                 });
@@ -300,7 +300,7 @@ impl SwoopApp {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    if super::primary_button(ui, &p, swoop_i18n::tr!("打开")).clicked() {
+                    if super::primary_button(ui, &p, swoop_i18n::tr!("打开")).clicked() || dialog::enter_pressed(ui) {
                         action = Some(FileAction::Open);
                     }
                     if super::ghost_button(ui, &p, swoop_i18n::tr!("打开文件夹")).clicked() {

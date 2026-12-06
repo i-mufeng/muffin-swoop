@@ -257,7 +257,7 @@ impl SwoopApp {
                 }
             });
             dialog::footer(ui, &p, |ui| {
-                if primary_button(ui, &p, swoop_i18n::tr!("保存")).clicked() {
+                if primary_button(ui, &p, swoop_i18n::tr!("保存")).clicked() || dialog::enter_pressed(ui) {
                     save = true;
                 }
                 if ghost_button(ui, &p, swoop_i18n::tr!("关闭")).clicked() {
