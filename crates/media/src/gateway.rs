@@ -377,7 +377,7 @@ impl Gateway {
     /// Serve this verified live window once before normal refreshes resume.
     /// Used to align independently collected text subtitles with FFmpeg's
     /// first video segment. The source text remains only in memory.
-    #[allow(dead_code)] // 转换字幕目前只支持点播，直播对齐尚未使用；只有测试调用
+    #[cfg(test)] // 转换字幕目前只支持点播，直播对齐尚未接入下载流程
     pub fn pin_hls_manifest(&mut self, upstream: &str, text: &str) -> Result<(), MediaError> {
         if !text.trim_start().starts_with("#EXTM3U") {
             return Err(MediaError::InvalidManifest);
