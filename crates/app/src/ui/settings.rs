@@ -218,8 +218,11 @@ impl SwoopApp {
                     .data_mut(|d| d.get_temp::<String>(draft_id))
                     .unwrap_or_else(|| self.default_dir.display().to_string());
                 let invalid = super::add_dialog::download_dir(&text).err();
-                let width = ui.available_width() - browse::button_width(ui);
-                let mut edit = field(&mut text).desired_width(width);
+                // 行内控件从右往左排：先放按钮，让它在输入框右侧，和新建下载对话框一致
+                if browse::button(ui, &p, &self.browse, true).clicked() {
+                    self.browse.folder(ui.ctx(), Field::DefaultDir, &self.default_dir);
+                }
+                let mut edit = field(&mut text).desired_width(ui.available_width());
                 if invalid.is_some() {
                     edit = edit.text_color(p.danger);
                 }
@@ -236,9 +239,6 @@ impl SwoopApp {
                     ui.data_mut(|d| d.insert_temp(draft_id, text));
                 } else {
                     ui.data_mut(|d| d.remove::<String>(draft_id));
-                }
-                if browse::button(ui, &p, &self.browse, true).clicked() {
-                    self.browse.folder(ui.ctx(), Field::DefaultDir, &self.default_dir);
                 }
                 if let Some(dir) = picked
                     && dir != self.default_dir

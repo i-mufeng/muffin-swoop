@@ -165,108 +165,111 @@ impl SwoopApp {
                                 .shadow(p.toast_shadow);
                             let resp = frame.show(ui, |ui| {
                                 ui.set_width(width - 28.0);
-                                ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                    let (icon, color) = match t.kind {
-                                        ToastKind::Links(_) => (egui_phosphor::fill::LINK, p.accent),
-                                        ToastKind::Completed(_) | ToastKind::Info => {
-                                            (egui_phosphor::fill::CHECK_CIRCLE, p.success)
-                                        }
-                                        ToastKind::Error => (egui_phosphor::fill::WARNING_CIRCLE, p.danger),
-                                    };
-                                    let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                                    let painter = ui.painter();
-                                    painter.rect_filled(rect, CornerRadius::same(8), p.soft(color));
-                                    painter.text(
-                                        rect.center(),
-                                        Align2::CENTER_CENTER,
-                                        icon,
-                                        fonts::icon_fill(16.0),
-                                        color,
-                                    );
-
-                                    // 错误详情可复制；多行或一行放不下时可展开
-                                    let error = matches!(t.kind, ToastKind::Error) && !t.body.is_empty();
-                                    let body_font = FontId::proportional(12.0);
-                                    let icon_width = 28.0 + ui.spacing().item_spacing.x;
-                                    let mut text_width = ui.available_width();
-                                    let mut expandable = false;
-                                    if error {
-                                        let full = ui
-                                            .painter()
-                                            .layout_no_wrap(t.body.clone(), body_font.clone(), p.text_muted)
-                                            .size()
-                                            .x;
-                                        expandable = t.body.contains('\n') || full > text_width - 2.0 * icon_width;
-                                        text_width -= if expandable { 2.0 } else { 1.0 } * icon_width;
-                                    }
-                                    ui.allocate_ui_with_layout(
-                                        vec2(text_width, 0.0),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            ui.set_width(text_width);
-                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                            ui.add(
-                                                Label::new(RichText::new(&t.title).size(13.5).strong().color(p.text))
-                                                    .truncate(),
-                                            );
-                                            let body = RichText::new(&t.body).font(body_font).color(p.text_muted);
-                                            if t.expanded {
-                                                egui::ScrollArea::vertical()
-                                                    .id_salt(("toast_body", t.id))
-                                                    .max_height(160.0)
-                                                    .show(ui, |ui| ui.add(Label::new(body).wrap().selectable(true)));
-                                            } else {
-                                                ui.add(Label::new(body).truncate());
-                                            }
-                                        },
-                                    );
-                                    if error {
-                                        let (glyph, tip) = if t.copied.is_some() {
-                                            (egui_phosphor::regular::CHECK, swoop_i18n::tr!("已复制"))
-                                        } else {
-                                            (egui_phosphor::regular::COPY, swoop_i18n::tr!("复制详情"))
-                                        };
-                                        if super::icon_button(ui, &p, glyph, tip).clicked() {
-                                            actions.push(Action::Copy(t.id));
-                                        }
-                                        if expandable {
-                                            let (glyph, tip) = if t.expanded {
-                                                (egui_phosphor::regular::CARET_UP, swoop_i18n::tr!("收起详情"))
-                                            } else {
-                                                (egui_phosphor::regular::CARET_DOWN, swoop_i18n::tr!("展开详情"))
-                                            };
-                                            if super::icon_button(ui, &p, glyph, tip).clicked() {
-                                                actions.push(Action::Expand(t.id));
-                                            }
-                                        }
-                                    }
-                                });
-                                match &t.kind {
-                                    ToastKind::Links(urls) => {
-                                        ui.add_space(10.0);
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                // 按钮先从右往左排，正文只占剩下的宽度，长链接截断在按钮前
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    match &t.kind {
+                                        ToastKind::Links(urls) => {
                                             if primary_button(ui, &p, swoop_i18n::tr!("下载")).clicked() {
                                                 actions.push(Action::Download(t.id, urls.clone()));
                                             }
                                             if ghost_button(ui, &p, swoop_i18n::tr!("忽略")).clicked() {
                                                 actions.push(Action::Close(t.id));
                                             }
-                                        });
-                                    }
-                                    ToastKind::Completed(path) => {
-                                        ui.add_space(10.0);
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.add_space(10.0);
+                                        }
+                                        ToastKind::Completed(path) => {
                                             if primary_button(ui, &p, swoop_i18n::tr!("打开")).clicked() {
                                                 actions.push(Action::Open(t.id, path.clone(), FileAction::Open));
                                             }
                                             if ghost_button(ui, &p, swoop_i18n::tr!("打开文件夹")).clicked() {
                                                 actions.push(Action::Open(t.id, path.clone(), FileAction::Reveal));
                                             }
-                                        });
+                                            ui.add_space(10.0);
+                                        }
+                                        ToastKind::Info | ToastKind::Error => {}
                                     }
-                                    ToastKind::Info | ToastKind::Error => {}
-                                }
+                                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        let (icon, color) = match t.kind {
+                                            ToastKind::Links(_) => (egui_phosphor::fill::LINK, p.accent),
+                                            ToastKind::Completed(_) | ToastKind::Info => {
+                                                (egui_phosphor::fill::CHECK_CIRCLE, p.success)
+                                            }
+                                            ToastKind::Error => (egui_phosphor::fill::WARNING_CIRCLE, p.danger),
+                                        };
+                                        let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                                        let painter = ui.painter();
+                                        painter.rect_filled(rect, CornerRadius::same(8), p.soft(color));
+                                        painter.text(
+                                            rect.center(),
+                                            Align2::CENTER_CENTER,
+                                            icon,
+                                            fonts::icon_fill(16.0),
+                                            color,
+                                        );
+
+                                        // 错误详情可复制；多行或一行放不下时可展开
+                                        let error = matches!(t.kind, ToastKind::Error) && !t.body.is_empty();
+                                        let body_font = FontId::proportional(12.0);
+                                        let icon_width = 28.0 + ui.spacing().item_spacing.x;
+                                        let mut text_width = ui.available_width();
+                                        let mut expandable = false;
+                                        if error {
+                                            let full = ui
+                                                .painter()
+                                                .layout_no_wrap(t.body.clone(), body_font.clone(), p.text_muted)
+                                                .size()
+                                                .x;
+                                            expandable = t.body.contains('\n') || full > text_width - 2.0 * icon_width;
+                                            text_width -= if expandable { 2.0 } else { 1.0 } * icon_width;
+                                        }
+                                        ui.allocate_ui_with_layout(
+                                            vec2(text_width, 0.0),
+                                            Layout::top_down(Align::Min),
+                                            |ui| {
+                                                ui.set_width(text_width);
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                ui.add(
+                                                    Label::new(
+                                                        RichText::new(&t.title).size(13.5).strong().color(p.text),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                let body = RichText::new(&t.body).font(body_font).color(p.text_muted);
+                                                if t.expanded {
+                                                    egui::ScrollArea::vertical()
+                                                        .id_salt(("toast_body", t.id))
+                                                        .max_height(160.0)
+                                                        .show(ui, |ui| {
+                                                            ui.add(Label::new(body).wrap().selectable(true))
+                                                        });
+                                                } else {
+                                                    ui.add(Label::new(body).truncate());
+                                                }
+                                            },
+                                        );
+                                        if error {
+                                            let (glyph, tip) = if t.copied.is_some() {
+                                                (egui_phosphor::regular::CHECK, swoop_i18n::tr!("已复制"))
+                                            } else {
+                                                (egui_phosphor::regular::COPY, swoop_i18n::tr!("复制详情"))
+                                            };
+                                            if super::icon_button(ui, &p, glyph, tip).clicked() {
+                                                actions.push(Action::Copy(t.id));
+                                            }
+                                            if expandable {
+                                                let (glyph, tip) = if t.expanded {
+                                                    (egui_phosphor::regular::CARET_UP, swoop_i18n::tr!("收起详情"))
+                                                } else {
+                                                    (egui_phosphor::regular::CARET_DOWN, swoop_i18n::tr!("展开详情"))
+                                                };
+                                                if super::icon_button(ui, &p, glyph, tip).clicked() {
+                                                    actions.push(Action::Expand(t.id));
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
                             });
                             if resp.response.hovered() {
                                 hovered.push(t.id);
