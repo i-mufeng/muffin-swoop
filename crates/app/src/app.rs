@@ -479,6 +479,9 @@ impl SwoopApp {
                 BridgeEvent::Control(request) => request.respond(|command| {
                     if self.quitting || self.updates.installing() {
                         Err(swoop_i18n::tr!("界面正在退出").into())
+                    } else if command == crate::instance::Command::Quit {
+                        self.request_quit(ctx);
+                        Ok(serde_json::json!({"quitting":true}))
                     } else {
                         execute_desktop_control(command, &mut self.media_tasks, &mut self.grabber, ctx, &self.engine)
                     }
