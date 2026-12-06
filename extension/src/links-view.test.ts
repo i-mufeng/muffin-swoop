@@ -104,4 +104,14 @@ describe("链接选择页面", () => {
     expect(capture.links[0]?.referrerPolicy).toBe("no-referrer");
     expect(capture.truncated).toBe(false);
   });
+  it("页面 meta 策略只查一次，后出现的生效，链接属性优先", () => {
+    document.head.innerHTML = '<meta name="referrer" content="origin"><meta name="referrer" content="same-origin"><meta name="referrer" content="">';
+    document.body.innerHTML = '<a href="https://example.com/a">A</a><a href="https://example.com/b" referrerpolicy="no-referrer">B</a>';
+    const spy = vi.spyOn(document, "querySelector");
+    const capture = collectDocumentLinks(10);
+    expect(capture.links.map((link) => link.referrerPolicy)).toEqual(["same-origin", "no-referrer"]);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+    document.head.innerHTML = "";
+  });
 });

@@ -21,6 +21,8 @@ pub struct AddDialog {
     browser_note: Option<String>,
     /// 浏览器交来、Swoop 还在探测的链接：桥接令牌 →（原样链接，预览里的键）；探测完之前不能开始下载
     browser_pending: HashMap<u64, (String, String)>,
+    /// 浏览器交来、已探测完的链接，按预览里的键：提交时复用探测结果；关窗或撤下时丢弃应答，浏览器继续下载
+    browser_probed: HashMap<String, BrowserProbe>,
     /// 收到浏览器下载的时刻，窗口真正画出来时记一条耗时日志
     shown_since: Option<Instant>,
     /// 点了「开始下载」、正缩进右下角变成下载卡片
@@ -33,6 +35,20 @@ pub struct AddDialog {
     /// 独立窗口的位置（打开时按屏幕居中算一次）；`raise` 让已打开的窗口回到前台
     pos: Option<egui::Pos2>,
     raise: bool,
+}
+
+struct BrowserProbe {
+    token: u64,
+    url: String,
+    probe: swoop_core::ProbeInfo,
+    reply: Option<crate::bridge::AskReply>,
+}
+
+impl BrowserProbe {
+    /// 桥接已不再等（超时或浏览器断开），浏览器正在自己下载，不能再建一份
+    fn abandoned(&self) -> bool {
+        self.reply.as_ref().is_some_and(|reply| !reply.waiting())
+    }
 }
 
 fn viewport_id() -> egui::ViewportId {
@@ -75,6 +91,7 @@ impl AddDialog {
             browser_names: HashMap::new(),
             browser_note: None,
             browser_pending: HashMap::new(),
+            browser_probed: HashMap::new(),
             shown_since: None,
             shrink: None,
             preview: None,
@@ -99,17 +116,28 @@ impl AddDialog {
         self.shown_since.get_or_insert_with(Instant::now);
     }
 
-    /// 探测成功：补上文件名和大小。对话框已被关掉（令牌不在了）就什么都不做
-    pub fn finish_from_browser(&mut self, token: u64, file_name: &str, size: Option<u64>) {
-        let Some((_, key)) = self.browser_pending.remove(&token) else { return };
-        let size = size.map(|s| format!(" · {}", super::format::bytes(s))).unwrap_or_default();
+    /// 探测成功：补上文件名和大小。对话框已被关掉（令牌不在了）就丢弃应答，浏览器继续下载
+    pub fn finish_from_browser(
+        &mut self,
+        token: u64,
+        probe: swoop_core::ProbeInfo,
+        reply: Option<crate::bridge::AskReply>,
+    ) {
+        let Some((url, key)) = self.browser_pending.remove(&token) else { return };
+        let file_name = probe.file_name.clone();
+        let size = probe.size.map(|s| format!(" · {}", super::format::bytes(s))).unwrap_or_default();
         self.browser_note = Some(swoop_i18n::trf!("来自浏览器：{file_name}{size}"));
-        self.browser_names.insert(key, file_name.to_string());
+        self.browser_names.insert(key.clone(), file_name);
+        self.browser_probed.insert(key, BrowserProbe { token, url, probe, reply });
     }
 
-    /// 探测失败、浏览器自己下：撤下这条链接，草稿里没别的链接就关窗。返回是否撤下了
+    /// 探测失败、等待超时或浏览器断开，浏览器自己下：撤下这条链接，草稿里没别的链接就关窗。返回是否撤下了
     pub fn withdraw_from_browser(&mut self, token: u64) -> bool {
-        let Some((url, key)) = self.browser_pending.remove(&token) else { return false };
+        let found = self.browser_pending.remove(&token).or_else(|| {
+            let key = self.browser_probed.iter().find(|(_, probed)| probed.token == token)?.0.clone();
+            self.browser_probed.remove(&key).map(|probed| (probed.url, key))
+        });
+        let Some((url, key)) = found else { return false };
         self.browser_headers.remove(&key);
         self.browser_names.remove(&key);
         self.text = self.text.lines().filter(|line| line.trim() != url.trim()).collect::<Vec<_>>().join("\n");
@@ -133,6 +161,8 @@ impl AddDialog {
         self.browser_names.clear();
         self.browser_note = None;
         self.browser_pending.clear();
+        // 丢弃还在等的应答：用户取消了，浏览器继续自己下载
+        self.browser_probed.clear();
         self.shown_since = None;
         self.ftp.clear_credentials();
     }
@@ -529,6 +559,10 @@ impl SwoopApp {
         let mut retry = Vec::new();
         let mut started = Vec::new();
         for url in urls {
+            let probed = self.add_dialog.browser_probed.remove(&url);
+            if probed.as_ref().is_some_and(BrowserProbe::abandoned) {
+                continue;
+            }
             let headers = self.add_dialog.browser_headers.get(&url).cloned().unwrap_or_default();
             let file_name = self.add_dialog.browser_names.get(&url).cloned();
             let (target_dir, route_base) = self.categories.placement(&dir, &url, file_name.as_deref());
@@ -537,12 +571,24 @@ impl SwoopApp {
                 self.add_dialog.ftp.prepare(&url).and_then(|(ftp, credentials)| {
                     self.engine.enqueue_ftp(options, self.add_dialog.queue, ftp, credentials).map_err(|e| e.to_string())
                 })
+            } else if let Some(probed) = &probed {
+                // 复用桥接刚做的探测：一次性或限次链接经不起再请求一次
+                self.engine.enqueue_probed(options, self.add_dialog.queue, probed.probe.clone()).map_err(|e| e.to_string())
             } else {
                 self.engine.enqueue(options, self.add_dialog.queue).map_err(|e| e.to_string())
             };
             match result {
-                Ok(id) => started.push(id),
+                Ok(id) => {
+                    if let Some(BrowserProbe { reply: Some(reply), .. }) = probed {
+                        reply.accept(id);
+                    }
+                    started.push(id)
+                }
                 Err(e) => {
+                    // 浏览器那边仍在等，用户可以重试或取消
+                    if let Some(probed) = probed {
+                        self.add_dialog.browser_probed.insert(url.clone(), probed);
+                    }
                     failed.push(format!("{url}\n  {e}"));
                     retry.push(url);
                 }
@@ -717,6 +763,43 @@ mod tests {
         assert_eq!(mid.size(), (from.size() + super::super::download_card::SIZE) / 2.0);
         let end = shrink_rect(from, to, 1.2);
         assert_eq!(end, Rect::from_min_size(to, super::super::download_card::SIZE));
+    }
+
+    #[test]
+    fn browser_downloads_are_handed_back_when_cancelled_withdrawn_or_late() {
+        use crate::bridge::AskReply;
+        use tokio::sync::oneshot::error::TryRecvError;
+        let probe = |name: &str| swoop_core::ProbeInfo {
+            final_url: "https://a.test/x".parse().unwrap(),
+            file_name: name.into(),
+            size: Some(3),
+            resumable: false,
+            etag: None,
+            last_modified: None,
+            content_type: None,
+        };
+        let mut dialog = AddDialog::new(Path::new("."));
+        let (reply, mut answer) = AskReply::pair();
+        dialog.begin_from_browser(1, "https://a.test/x.zip".into(), vec![]);
+        dialog.finish_from_browser(1, probe("x.zip"), Some(reply));
+        assert!(dialog.browser_probed.contains_key("https://a.test/x.zip"));
+        assert!(matches!(answer.try_recv(), Err(TryRecvError::Empty)), "用户决定前一直等着");
+        dialog.close();
+        assert!(matches!(answer.try_recv(), Err(TryRecvError::Closed)), "取消即交回浏览器");
+
+        // 桥接等待超时：已探测完的链接也按令牌撤下，提交时不会再建一份
+        let (reply, answer) = AskReply::pair();
+        dialog.begin_from_browser(2, "https://a.test/y.zip".into(), vec![]);
+        dialog.finish_from_browser(2, probe("y.zip"), Some(reply));
+        drop(answer);
+        assert!(dialog.browser_probed["https://a.test/y.zip"].abandoned());
+        assert!(dialog.withdraw_from_browser(2));
+        assert!(!dialog.open && dialog.browser_probed.is_empty());
+
+        // 对话框关掉后才到的探测结果：应答直接丢弃
+        let (reply, mut answer) = AskReply::pair();
+        dialog.finish_from_browser(3, probe("z.zip"), Some(reply));
+        assert!(matches!(answer.try_recv(), Err(TryRecvError::Closed)));
     }
 
     #[test]

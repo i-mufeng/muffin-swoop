@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { contextHeaders, redirectTarget, safeReferrer } from "./request-context";
+import { contextHeaders, parseReferrerPolicy, RedirectLog, redirectTarget, safeReferrer } from "./request-context";
 
 describe("提交请求的上下文", () => {
   it("同源保留路径但删除凭据和片段，跨源仅保留来源站点", () => {
@@ -21,6 +21,26 @@ describe("提交请求的上下文", () => {
     expect(safeReferrer("https://example.com/file", "https://example.com/page", "no-referrer")).toBeUndefined();
     expect(safeReferrer("https://cdn.example.com/file", "https://example.com/page", "same-origin")).toBeUndefined();
     expect(safeReferrer("https://example.com/file", "https://example.com/page", "origin")).toBe("https://example.com/");
+  });
+  it("策略取最后一个可识别值，兼容 meta 旧关键字与大小写", () => {
+    expect(parseReferrerPolicy("unsafe-url, No-Referrer, bogus")).toBe("no-referrer");
+    expect(parseReferrerPolicy("never")).toBe("no-referrer");
+    expect(parseReferrerPolicy("origin-when-crossorigin")).toBe("origin-when-cross-origin");
+    expect(parseReferrerPolicy("bogus")).toBeUndefined();
+    expect(parseReferrerPolicy(undefined)).toBeUndefined();
+    expect(safeReferrer("https://cdn.example.com/file", "https://example.com/page", "same-origin, bogus")).toBeUndefined();
+  });
+  it("重定向记录按原链接还原最终地址，过期、成环与超量记录不会误用", () => {
+    const log = new RedirectLog(1000, 3);
+    log.record("https://a.test/1", "https://b.test/2", 0);
+    log.record("https://b.test/2", "https://c.test/3", 10);
+    expect(log.finalUrl("https://a.test/1", 20)).toBe("https://c.test/3");
+    expect(log.finalUrl("https://c.test/3", 20)).toBeUndefined();
+    expect(log.finalUrl("https://a.test/1", 2000)).toBeUndefined();
+    log.record("https://c.test/3", "https://a.test/1", 30);
+    expect(log.finalUrl("https://a.test/1", 40)).toBe("https://c.test/3");
+    log.record("https://d.test/", "https://e.test/", 50);
+    expect(log.finalUrl("https://a.test/1", 60)).toBeUndefined();
   });
   it("下载跳到其他源时才返回跳转目标", () => {
     const zip = "https://download.oracle.com/otn/jdk.zip";

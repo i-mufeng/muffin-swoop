@@ -515,17 +515,17 @@ impl SwoopApp {
                     // 新建对话框是独立窗口，主窗口隐藏时也不必调出来
                     self.add_dialog.begin_from_browser(token, url, headers);
                 }
-                BridgeEvent::Ask { token, file_name, size } => {
-                    self.add_dialog.finish_from_browser(token, &file_name, size);
+                BridgeEvent::Ask { token, probe, reply } => {
+                    self.add_dialog.finish_from_browser(token, probe, reply);
                 }
                 BridgeEvent::AskWithdrawn { token, reason } => {
                     if self.add_dialog.withdraw_from_browser(token) {
                         self.toasts.push_info(swoop_i18n::tr!("已交还浏览器下载"), reason);
                     }
                 }
-                BridgeEvent::Media { source } => {
+                BridgeEvent::Media { source, auth } => {
                     self.show_window(ctx);
-                    self.media_window.receive(source, &self.default_dir);
+                    self.media_window.receive_with_auth(source, &self.default_dir, auth);
                 }
             }
         }

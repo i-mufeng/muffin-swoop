@@ -248,8 +248,9 @@ fn unpack_crx(crx: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 准备“加载已解压的扩展程序”所需的文件夹（Chrome、Brave 等拒绝商店外 CRX 的浏览器）。
 #[cfg(windows)]
-fn chrome_guide_ext(ext: &ExtensionInfo) -> Result<(ExtensionInfo, PathBuf), String> {
+fn unpacked_guide_ext(ext: &ExtensionInfo) -> Result<(ExtensionInfo, PathBuf), String> {
     let source = ext.crx.parent().ok_or(swoop_i18n::tr!("无法确定扩展目录"))?;
     let bundled = source.join("swoop-extension");
     if manifest_matches_version(&bundled, &ext.version) {
@@ -283,8 +284,8 @@ fn manifest_matches_version(dir: &Path, version: &str) -> bool {
 
 #[cfg(windows)]
 fn guide_browser(browser: &DetectedBrowser, ext: &ExtensionInfo) -> Result<(InstallOutcome, Option<PathBuf>), String> {
-    if browser.id() == "chrome" {
-        let (guided_ext, folder) = chrome_guide_ext(ext)?;
+    if browser.def.load_unpacked {
+        let (guided_ext, folder) = unpacked_guide_ext(ext)?;
         let outcome = swoop_browser_bridge::guide(browser, &guided_ext).map_err(|e| e.to_string())?;
         Ok((outcome, Some(folder)))
     } else {
@@ -313,14 +314,21 @@ fn scan_rows_impl() -> Vec<BrowserRow> {
                 name: b.name().to_string(),
                 version: b.version.clone(),
                 status,
-                action: action_for(b, status),
+                action: action_for(b, status, ext.as_ref()),
             }
         })
         .collect()
 }
 
+/// Firefox 策略安装只对 Mozilla 签名的 XPI 有效；未签名或缺包时只能引导。
 #[cfg(windows)]
-fn action_for(browser: &DetectedBrowser, status: ExtensionStatus) -> RowAction {
+fn firefox_policy_usable(ext: Option<&ExtensionInfo>) -> bool {
+    ext.and_then(|ext| ext.xpi.as_deref())
+        .is_some_and(|xpi| swoop_browser_bridge::xpi_is_signed(xpi).unwrap_or(false))
+}
+
+#[cfg(windows)]
+fn action_for(browser: &DetectedBrowser, status: ExtensionStatus, ext: Option<&ExtensionInfo>) -> RowAction {
     use swoop_browser_bridge::InstallStrategy;
     if status == ExtensionStatus::Installed {
         return RowAction::None;
@@ -328,6 +336,7 @@ fn action_for(browser: &DetectedBrowser, status: ExtensionStatus) -> RowAction {
     match browser.def.install {
         InstallStrategy::StoreLink => RowAction::Store,
         InstallStrategy::GuidedDrag => RowAction::Guide,
+        InstallStrategy::FirefoxPolicy if !firefox_policy_usable(ext) => RowAction::Guide,
         InstallStrategy::FirefoxPolicy | InstallStrategy::ChromiumExternalExt | InstallStrategy::StoreForceList => {
             RowAction::Install
         }
@@ -500,6 +509,23 @@ pub fn status_label(status: ExtensionStatus) -> &'static str {
     }
 }
 
+/// 逐个移除登记：一个浏览器失败不影响其它浏览器，失败项连同原因一起返回。
+#[cfg(windows)]
+fn uninstall_all(
+    detected: &[DetectedBrowser],
+    mut remove: impl FnMut(&DetectedBrowser) -> Result<(), String>,
+) -> (Vec<&str>, Vec<serde_json::Value>) {
+    let mut removed = Vec::new();
+    let mut failed = Vec::new();
+    for browser in detected {
+        match remove(browser) {
+            Ok(()) => removed.push(browser.id()),
+            Err(error) => failed.push(serde_json::json!({ "id": browser.id(), "error": error })),
+        }
+    }
+    (removed, failed)
+}
+
 /// CLI 入口。返回进程退出码。
 pub fn run(action: Action, json: bool) -> u8 {
     match run_inner(action, json) {
@@ -572,22 +598,25 @@ fn run_inner(action: Action, json: bool) -> Result<u8, String> {
                 };
                 let mut results = Vec::new();
                 let mut code = 0u8;
+                let firefox_usable = firefox_policy_usable(Some(&ext));
                 for browser in targets {
+                    use swoop_browser_bridge::InstallStrategy;
+                    // 未签名的 XPI 写进策略也装不上，Firefox 只能和引导类一样处理
+                    let unsigned_firefox = browser.def.install == InstallStrategy::FirefoxPolicy && !firefox_usable;
                     // 静默模式不弹任何窗口：引导类策略直接跳过
                     if silent
-                        && matches!(
-                            browser.def.install,
-                            swoop_browser_bridge::InstallStrategy::StoreLink
-                                | swoop_browser_bridge::InstallStrategy::GuidedDrag
-                        )
+                        && (unsigned_firefox
+                            || matches!(browser.def.install, InstallStrategy::StoreLink | InstallStrategy::GuidedDrag))
                     {
-                        results.push(serde_json::json!({
-                            "id": browser.id(),
-                            "outcome": swoop_i18n::tr!("已跳过"),
-                        }));
+                        let outcome = if unsigned_firefox {
+                            swoop_i18n::tr!("已跳过：扩展安装包未经 Mozilla 签名")
+                        } else {
+                            swoop_i18n::tr!("已跳过")
+                        };
+                        results.push(serde_json::json!({ "id": browser.id(), "outcome": outcome }));
                         continue;
                     }
-                    let outcome = if browser.id() == "chrome" && !silent {
+                    let outcome = if !silent && (browser.def.load_unpacked || unsigned_firefox) {
                         guide_browser(browser, &ext).map(|(outcome, _)| outcome)
                     } else {
                         swoop_browser_bridge::install_extension(browser, &ext).map_err(|e| e.to_string())
@@ -619,14 +648,12 @@ fn run_inner(action: Action, json: bool) -> Result<u8, String> {
             }
             Action::Uninstall { ext_dir } => {
                 let ext = load_ext(&ext_dir)?;
-                for browser in &detected {
-                    let _ = swoop_browser_bridge::uninstall_extension(browser, &ext);
-                }
-                println!(
-                    "{}",
-                    serde_json::json!({"ok": true, "data": {"removed": detected.iter().map(|b| b.id()).collect::<Vec<_>>()}})
-                );
-                Ok(0)
+                let (removed, failed) = uninstall_all(&detected, |browser| {
+                    swoop_browser_bridge::uninstall_extension(browser, &ext).map_err(|e| e.to_string())
+                });
+                let ok = failed.is_empty();
+                println!("{}", serde_json::json!({"ok": ok, "data": {"removed": removed, "failed": failed}}));
+                Ok(if ok { 0 } else { 1 })
             }
             Action::Guide { id, ext_dir } => {
                 let ext = load_ext(&ext_dir)?;
@@ -679,6 +706,45 @@ mod payload_tests {
         std::fs::write(source.path().join(CRX_FILE), "crx").unwrap();
         assert!(sync_payload(source.path(), target.path()).is_err());
         assert!(!target.path().join(INFO_FILE).exists());
+    }
+
+    fn detected(id: &str) -> DetectedBrowser {
+        let def = swoop_browser_bridge::browsers().into_iter().find(|def| def.id == id).unwrap();
+        DetectedBrowser { def, version: None, exe: None }
+    }
+
+    #[test]
+    fn uninstall_reports_each_failure_instead_of_claiming_success() {
+        let browsers = [detected("edge"), detected("firefox"), detected("360se")];
+        let (removed, failed) = uninstall_all(&browsers, |browser| match browser.id() {
+            "edge" => Err("写入浏览器策略被拒绝（需要管理员权限）".into()),
+            _ => Ok(()),
+        });
+        assert_eq!(removed, ["firefox", "360se"]);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["id"], "edge");
+        assert!(failed[0]["error"].as_str().unwrap().contains("管理员"));
+    }
+
+    #[test]
+    fn unsigned_firefox_package_is_guided_instead_of_registered() {
+        let dir = tempfile::tempdir().unwrap();
+        let xpi = dir.path().join(XPI_FILE);
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&xpi).unwrap());
+        writer.start_file("manifest.json", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"{}").unwrap();
+        writer.finish().unwrap();
+        let ext = ExtensionInfo {
+            chromium_id: "eljhiocjhkdacpekjnhloomccicdedng".into(),
+            version: "0.8.2".into(),
+            crx: dir.path().join(CRX_FILE),
+            xpi: Some(xpi),
+        };
+        let firefox = detected("firefox");
+        assert_eq!(action_for(&firefox, ExtensionStatus::NotInstalled, Some(&ext)), RowAction::Guide);
+        assert_eq!(action_for(&firefox, ExtensionStatus::NotInstalled, None), RowAction::Guide);
+        assert_eq!(action_for(&detected("edge"), ExtensionStatus::NotInstalled, Some(&ext)), RowAction::Install);
+        assert_eq!(action_for(&detected("brave"), ExtensionStatus::Unknown, Some(&ext)), RowAction::Guide);
     }
 
     #[test]

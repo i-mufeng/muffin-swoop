@@ -4,23 +4,33 @@
 #   从商店强制静默安装，主策略 store-force-list。注意：HKCU\Software\Policies 的
 #   默认 ACL 只给普通用户读取权限（实测 Windows 11 专业版），写入需 UAC 提权，
 #   GUI 会在权限被拒时自动请求管理员授权，再不行降级为打开商店页。
+#   “Microsoft Edge WebView2 Runtime”与 Edge 同名前缀，必须排除。
 # - Chrome：商店外强制安装被官方封禁（ExtensionInstallForcelist 仅对商店内
-#   扩展有效，Swoop 未上架 Chrome Web Store），只能引导拖拽。
+#   扩展有效，Swoop 未上架 Chrome Web Store），只能引导“加载已解压的扩展程序”。
+# - Brave / Vivaldi / Opera / Opera GX：与 Chrome 同样拒绝商店外 CRX，按 Chrome
+#   的方式引导加载已解压的文件夹。路径与扩展页按各自官方安装布局填写，未经实机验证。
 # - 360 极速/安全：官方确认不支持任何静默安装（360 社区 2025-04 版主回复），
 #   注册表外部扩展（chromium-external-ext）属于内核遗留行为，写了无害、可能无效，
 #   所以 fallback 必须指向引导拖拽。
-# - QQ/搜狗等国产 Chromium：无文档，同 360 策略，实测后回填本表。
+# - QQ/搜狗等国产 Chromium：无文档。QQ 同 360 策略；搜狗只做引导拖拽，
+#   扩展页地址未经实机验证，实测后回填本表。
 # - Firefox：官方企业策略支持静默安装（distribution/policies.json，写浏览器安装目录；
-#   Firefox 装在 Program Files 时需要提权，GUI 被拒后同样自动请求 UAC）。
+#   Firefox 装在 Program Files 时需要提权，GUI 被拒后同样自动请求 UAC）。正式版
+#   只接受 Mozilla 签名的 XPI，安装包里的 XPI 未签名时不登记策略，改为引导。
+#
+# exe 查找顺序：exe_candidates → 卸载登记的 InstallLocation / DisplayIcon → App Paths
+# （后两者按 exe_name 匹配，只用于定位已识别的浏览器，不单独作为识别依据）。
 
 [[browser]]
 id = "edge"
 name = "Microsoft Edge"
 uninstall_names = ["Microsoft Edge"]
+uninstall_exclude = ["WebView2"]
 exe_candidates = [
   "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe",
   "%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe",
 ]
+exe_name = "msedge.exe"
 install = "store-force-list"
 store_url = "https://microsoftedge.microsoft.com/addons/detail/swoop/ecoapkmgaijhekboiplkojnpefddffkh"
 policy_root = "Software\\Policies\\Microsoft\\Edge"
@@ -35,8 +45,62 @@ exe_candidates = [
   "%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe",
   "%LOCALAPPDATA%\\Google\\Chrome\\Application\\chrome.exe",
 ]
+exe_name = "chrome.exe"
 extensions_page = "chrome://extensions/"
 install = "guided-drag"
+load_unpacked = true
+
+[[browser]]
+id = "brave"
+name = "Brave"
+uninstall_names = ["Brave"]
+exe_candidates = [
+  "%ProgramFiles%\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+  "%ProgramFiles(x86)%\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+  "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+]
+exe_name = "brave.exe"
+extensions_page = "brave://extensions/"
+install = "guided-drag"
+load_unpacked = true
+
+[[browser]]
+id = "vivaldi"
+name = "Vivaldi"
+uninstall_names = ["Vivaldi"]
+exe_candidates = [
+  "%LOCALAPPDATA%\\Vivaldi\\Application\\vivaldi.exe",
+  "%ProgramFiles%\\Vivaldi\\Application\\vivaldi.exe",
+]
+exe_name = "vivaldi.exe"
+extensions_page = "vivaldi://extensions/"
+install = "guided-drag"
+load_unpacked = true
+
+[[browser]]
+id = "opera"
+name = "Opera"
+uninstall_names = ["Opera Stable"]
+exe_candidates = [
+  "%LOCALAPPDATA%\\Programs\\Opera\\opera.exe",
+  "%ProgramFiles%\\Opera\\opera.exe",
+]
+exe_name = "opera.exe"
+extensions_page = "opera://extensions/"
+install = "guided-drag"
+load_unpacked = true
+
+[[browser]]
+id = "opera-gx"
+name = "Opera GX"
+uninstall_names = ["Opera GX Stable"]
+exe_candidates = [
+  "%LOCALAPPDATA%\\Programs\\Opera GX\\opera.exe",
+]
+exe_name = "opera.exe"
+extensions_page = "opera://extensions/"
+install = "guided-drag"
+load_unpacked = true
 
 [[browser]]
 id = "360chrome"
@@ -47,6 +111,7 @@ exe_candidates = [
   "%ProgramFiles(x86)%\\360\\360Chrome\\Chrome\\Application\\360chrome.exe",
   "%LOCALAPPDATA%\\360Chrome\\Chrome\\Application\\360chrome.exe",
 ]
+exe_name = "360chrome.exe"
 extensions_page = "chrome://myextensions/"
 install = "chromium-external-ext"
 fallback = "guided-drag"
@@ -60,6 +125,7 @@ exe_candidates = [
   "%ProgramFiles(x86)%\\360\\360se6\\Application\\360se.exe",
   "%ProgramFiles(x86)%\\360\\360SafeBrowser\\Application\\360se.exe",
 ]
+exe_name = "360se.exe"
 extensions_page = "se://extensions/"
 install = "chromium-external-ext"
 fallback = "guided-drag"
@@ -73,9 +139,22 @@ exe_candidates = [
   "%ProgramFiles(x86)%\\Tencent\\QQBrowser\\QQBrowser.exe",
   "%ProgramFiles%\\Tencent\\QQBrowser\\QQBrowser.exe",
 ]
+exe_name = "QQBrowser.exe"
 extensions_page = "qqbrowser://extensions/"
 install = "chromium-external-ext"
 fallback = "guided-drag"
+
+[[browser]]
+id = "sogou"
+name = "搜狗高速浏览器"
+uninstall_names = ["搜狗高速浏览器"]
+exe_candidates = [
+  "%ProgramFiles(x86)%\\SogouExplorer\\SogouExplorer.exe",
+  "%ProgramFiles%\\SogouExplorer\\SogouExplorer.exe",
+]
+exe_name = "SogouExplorer.exe"
+extensions_page = "se://extensions/"
+install = "guided-drag"
 
 [[browser]]
 id = "firefox"
@@ -85,5 +164,6 @@ exe_candidates = [
   "%ProgramFiles%\\Mozilla Firefox\\firefox.exe",
   "%ProgramFiles(x86)%\\Mozilla Firefox\\firefox.exe",
 ]
+exe_name = "firefox.exe"
 extensions_page = "about:addons"
 install = "firefox-policy"

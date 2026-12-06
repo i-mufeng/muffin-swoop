@@ -41,51 +41,81 @@ pub(crate) fn load_extension(dir: &Path) -> Result<ExtensionInfo, BridgeError> {
     Ok(ExtensionInfo { chromium_id: file.chromium_id, version: file.version, crx, xpi: xpi.is_file().then_some(xpi) })
 }
 
+/// XPI 是否带 Mozilla 签名（AMO 签名后会加入 `META-INF/mozilla.rsa` 或 `META-INF/cose.sig`）。
+/// 只看签名文件是否存在，不做密码学校验：用来识别打包脚本产出的未签名 zip，
+/// 正式版 Firefox 一律拒绝安装这类附加组件。
+pub fn xpi_is_signed(xpi: &Path) -> Result<bool, BridgeError> {
+    let file = std::fs::File::open(xpi)?;
+    let archive = zip::ZipArchive::new(std::io::BufReader::new(file))
+        .map_err(|e| BridgeError::Other(format!("{} 不是有效的 XPI：{e}", xpi.display())))?;
+    let signed = archive.file_names().any(|name| {
+        name.eq_ignore_ascii_case("META-INF/mozilla.rsa") || name.eq_ignore_ascii_case("META-INF/cose.sig")
+    });
+    Ok(signed)
+}
+
 // ---- Firefox distribution/policies.json 合并（纯函数） ----
 
-/// 把 xpi 路径合并进已有的 policies.json 内容（None 表示文件不存在）。
+/// 解析 policies.json 的原始字节：容忍 UTF-8 BOM（PowerShell 5 默认写法，Firefox 也接受）；
+/// 无法解析时报错而不是当作空文件，否则写回会抹掉已有的企业策略。
 #[cfg(any(windows, test))]
-pub(crate) fn merge_firefox_policy(existing: Option<serde_json::Value>, xpi: &str) -> serde_json::Value {
+pub(crate) fn parse_firefox_policies(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    serde_json::from_slice(bytes).map_err(|e| e.to_string())
+}
+
+/// 把 xpi 路径合并进已有的 policies.json 内容（None 表示文件不存在）。
+/// 已有内容的结构不是 Firefox 约定的形状时报错，不改动文件。
+#[cfg(any(windows, test))]
+pub(crate) fn merge_firefox_policy(
+    existing: Option<serde_json::Value>,
+    xpi: &str,
+) -> Result<serde_json::Value, String> {
     let mut root = existing.unwrap_or_else(|| serde_json::json!({}));
-    let root = root.as_object_mut().expect("policies.json 根必须是对象");
+    let object = root.as_object_mut().ok_or("policies.json 顶层不是对象")?;
     let policies =
-        root.entry("policies").or_insert_with(|| serde_json::json!({})).as_object_mut().expect("policies 必须是对象");
+        object.entry("policies").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("policies 不是对象")?;
     let extensions = policies
         .entry("Extensions")
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
-        .expect("Extensions 必须是对象");
+        .ok_or("policies.Extensions 不是对象")?;
     let list = extensions
         .entry("Install")
         .or_insert_with(|| serde_json::json!([]))
         .as_array_mut()
-        .expect("Install 必须是数组");
+        .ok_or("policies.Extensions.Install 不是数组")?;
     if !list.iter().any(|v| v.as_str() == Some(xpi)) {
         list.push(serde_json::Value::String(xpi.to_string()));
     }
-    root.clone().into()
+    Ok(root)
 }
 
-/// 从 policies 内容里移除指定 xpi 路径；返回清理后的内容（可能已无 Swoop 痕迹）。
+/// 从 policies 内容里移除指定 xpi 路径；返回清理后的内容和是否真的改动过。
+/// 结构与约定不符时视为其中没有 Swoop 的条目，原样返回。
 #[cfg(any(windows, test))]
-pub(crate) fn remove_firefox_policy(mut root: serde_json::Value, xpi: &str) -> serde_json::Value {
+pub(crate) fn remove_firefox_policy(mut root: serde_json::Value, xpi: &str) -> (serde_json::Value, bool) {
     let Some(policies) = root.get_mut("policies").and_then(|v| v.as_object_mut()) else {
-        return root;
+        return (root, false);
     };
     let Some(extensions) = policies.get_mut("Extensions").and_then(|v| v.as_object_mut()) else {
-        return root;
+        return (root, false);
     };
     let Some(list) = extensions.get_mut("Install").and_then(|v| v.as_array_mut()) else {
-        return root;
+        return (root, false);
     };
+    let before = list.len();
     list.retain(|v| v.as_str() != Some(xpi));
+    if list.len() == before {
+        return (root, false);
+    }
     if list.is_empty() {
         extensions.remove("Install");
     }
     if extensions.is_empty() {
         policies.remove("Extensions");
     }
-    root
+    (root, true)
 }
 
 /// 读取当前 Install 列表（仅当结构完整时）。

@@ -1,5 +1,15 @@
 // Swoop 本地服务的两个接口：GET /ping 与 POST /tasks。协议见 docs/browser-extension.md。
 
+/** 交给媒体窗口的浏览器 Cookie；只授予清单所在的源，不拼成 Cookie 头。 */
+export interface MediaCookie {
+  name: string;
+  value: string;
+  path: string;
+  secure: boolean;
+  /** 过期时间（Unix 秒）；会话 Cookie 不带 */
+  expires?: number;
+}
+
 export interface TaskBody {
   /** 自动接管仅 HTTP(S)；手动入口也支持 FTP(S)，此时 headers 为空且不传 referrer。 */
   url: string;
@@ -12,9 +22,24 @@ export interface TaskBody {
   redirect_cookies?: [string, string][];
   /** 清单候选交给桌面媒体窗口，不作为普通文件下载。 */
   media?: "hls" | "dash";
+  /** 媒体候选的结构化 Cookie；仅在桌面声明 media_cookies 时发送 */
+  media_cookies?: MediaCookie[];
+  /** 浏览器还拿着这次下载：询问模式下桌面等用户确认或取消后再回答，取消时浏览器继续下载 */
+  await_user?: boolean;
 }
 
 export type HandoffResult = { ok: true; fileName: string; size: number | null } | { ok: false; error: string };
+
+/** /ping 声明的能力；旧桌面缺的字段按不支持处理。 */
+export interface DesktopInfo {
+  mediaHandoff: boolean;
+  mediaCookies: boolean;
+  /** 询问模式最多等用户多少秒；0 表示桌面不支持等待 */
+  askWaitSecs: number;
+}
+
+/** 桌面探测上限 10 秒，再留出连接与排队的余量 */
+const PROBE_BUDGET_MS = 15_000;
 
 const base = (port: number) => `http://127.0.0.1:${port}`;
 
@@ -28,30 +53,39 @@ async function fetchWithTimeout(url: string, init: RequestInit, ms: number): Pro
   }
 }
 
-/** Swoop 是否在线。本机连接被拒是瞬时的，所以每次接管前都可以现问 */
-export async function ping(port: number, ms = 1500): Promise<boolean> {
+/** Swoop 在线时返回它声明的能力。本机连接被拒是瞬时的，所以每次接管前都可以现问 */
+export async function desktopInfo(port: number, ms = 1500): Promise<DesktopInfo | undefined> {
   try {
     const resp = await fetchWithTimeout(`${base(port)}/ping`, {}, ms);
-    if (!resp.ok) return false;
-    const body = (await resp.json()) as { app?: string };
-    return body.app === "swoop";
+    if (!resp.ok) return undefined;
+    const body = (await resp.json()) as { app?: string; media_handoff?: unknown; media_cookies?: unknown; ask_wait_secs?: unknown };
+    if (body.app !== "swoop") return undefined;
+    const wait = body.ask_wait_secs;
+    return {
+      mediaHandoff: body.media_handoff === true,
+      mediaCookies: body.media_cookies === true,
+      askWaitSecs: typeof wait === "number" && Number.isInteger(wait) && wait > 0 && wait <= 600 ? wait : 0,
+    };
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+export async function ping(port: number, ms = 1500): Promise<boolean> {
+  return (await desktopInfo(port, ms)) !== undefined;
 }
 
 /** 旧桌面会忽略未知 JSON 字段，先确认能力以免误下载清单文本。 */
 export async function supportsMedia(port: number): Promise<boolean> {
-  try {
-    const response = await fetchWithTimeout(`${base(port)}/ping`, {}, 1500);
-    if (!response.ok) return false;
-    const body = await response.json() as { app?: string; media_handoff?: boolean };
-    return body.app === "swoop" && body.media_handoff === true;
-  } catch { return false; }
+  return (await desktopInfo(port))?.mediaHandoff === true;
 }
 
-/** Swoop 那边先探测（上限 10 秒）再回答，所以超时给足 15 秒 */
-export async function sendTask(port: number, body: TaskBody, ms = 15_000): Promise<HandoffResult> {
+/** 等用户确认时，超时要比桌面那边的等待上限更长，否则浏览器会先放行、和 Swoop 重复下载 */
+export function handoffTimeout(body: TaskBody, info?: DesktopInfo): number {
+  return body.await_user && info?.askWaitSecs ? PROBE_BUDGET_MS + info.askWaitSecs * 1000 : PROBE_BUDGET_MS;
+}
+
+export async function sendTask(port: number, body: TaskBody, ms = PROBE_BUDGET_MS): Promise<HandoffResult> {
   try {
     const resp = await fetchWithTimeout(
       `${base(port)}/tasks`,

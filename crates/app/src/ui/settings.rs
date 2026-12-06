@@ -8,12 +8,49 @@ use crate::bridge::BridgeMode;
 use crate::notifications::NotificationTiming;
 use crate::theme::Mode;
 
-/// 浏览器扩展一键安装的后台任务（可能弹 UAC 等用户操作，不能卡在 UI 线程上）
+/// 浏览器扩展的后台任务：扫描要枚举卸载注册表（MSIX 下还要同步扩展包），一键安装可能弹 UAC，
+/// 引导会解压扩展、启动浏览器和资源管理器；都不能卡在 UI 线程上
 #[cfg(windows)]
 #[derive(Default)]
 struct ExtInstallJob {
     running: std::sync::atomic::AtomicBool,
     result: std::sync::Mutex<Option<Result<String, String>>>,
+    /// 引导准备好后由 UI 弹出说明窗口
+    guide: std::sync::Mutex<Option<crate::browsers::GuideInfo>>,
+    scanning: std::sync::atomic::AtomicBool,
+    rows: std::sync::Mutex<Option<Vec<crate::browsers::BrowserRow>>>,
+}
+
+#[cfg(windows)]
+impl ExtInstallJob {
+    fn rescan(self: &std::sync::Arc<Self>, ctx: &egui::Context) {
+        if self.scanning.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let (job, ctx) = (self.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let rows = crate::browsers::scan_rows();
+            *job.rows.lock().unwrap() = Some(rows);
+            job.scanning.store(false, std::sync::atomic::Ordering::Relaxed);
+            ctx.request_repaint();
+        });
+    }
+
+    /// 在后台执行安装或引导，完成后唤醒界面
+    fn run(
+        self: &std::sync::Arc<Self>,
+        ctx: &egui::Context,
+        work: impl FnOnce(&Self) -> Result<String, String> + Send + 'static,
+    ) {
+        self.running.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (job, ctx) = (self.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = work(&job);
+            *job.result.lock().unwrap() = Some(result);
+            job.running.store(false, std::sync::atomic::Ordering::Relaxed);
+            ctx.request_repaint();
+        });
+    }
 }
 
 /// 设置页左侧分类
@@ -477,22 +514,28 @@ impl SwoopApp {
                         Err(message) => Some((message, true, std::time::Instant::now())),
                     };
                     ui.data_mut(|d| d.insert_temp(feedback_id, entry));
+                    if let Some(guide) = job.guide.lock().unwrap().take() {
+                        self.extension_guide = Some(guide);
+                    }
                     // 操作完成后立刻重扫，刷新登记状态
-                    rows = crate::browsers::scan_rows();
+                    job.rescan(ui.ctx());
+                }
+                if let Some(fresh) = job.rows.lock().unwrap().take() {
+                    rows = fresh;
                     ui.data_mut(|d| d.insert_temp(rows_id, rows.clone()));
                 }
-                if running {
-                    ui.ctx().request_repaint_after(Duration::from_millis(200));
-                }
-                if ui.button(swoop_i18n::tr!("重新扫描")).clicked() || !scanned {
-                    rows = crate::browsers::scan_rows();
-                    ui.data_mut(|d| {
-                        d.insert_temp(rows_id, rows.clone());
-                        d.insert_temp(scanned_id, true);
-                    });
+                let scanning = job.scanning.load(std::sync::atomic::Ordering::Relaxed);
+                if ui.add_enabled(!scanning, egui::Button::new(swoop_i18n::tr!("重新扫描"))).clicked() || !scanned {
+                    job.rescan(ui.ctx());
+                    ui.data_mut(|d| d.insert_temp(scanned_id, true));
                 }
                 if rows.is_empty() {
-                    if scanned {
+                    if scanning {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(swoop_i18n::tr!("正在扫描浏览器…"));
+                        });
+                    } else if scanned {
                         dialog::note(ui, &p, swoop_i18n::tr!("未检测到支持的浏览器"));
                     }
                 } else {
@@ -523,36 +566,20 @@ impl SwoopApp {
                             if row_action != crate::browsers::RowAction::None
                                 && ui.add_enabled(!running, egui::Button::new(action_label)).clicked()
                             {
+                                ui.data_mut(|d| {
+                                    d.insert_temp::<Option<(String, bool, std::time::Instant)>>(feedback_id, None)
+                                });
                                 match row_action {
                                     crate::browsers::RowAction::Install => {
-                                        job.running.store(true, std::sync::atomic::Ordering::Relaxed);
-                                        ui.data_mut(|d| {
-                                            d.insert_temp::<Option<(String, bool, std::time::Instant)>>(
-                                                feedback_id,
-                                                None,
-                                            )
-                                        });
-                                        let job = job.clone();
-                                        std::thread::spawn(move || {
-                                            let result = crate::browsers::install_by_id(&row_id);
-                                            *job.result.lock().unwrap() = Some(result);
-                                            job.running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                        });
+                                        job.run(ui.ctx(), move |_| crate::browsers::install_by_id(&row_id));
                                     }
                                     _ => {
-                                        // 引导类只是打开页面，同步执行即可
-                                        let entry = match crate::browsers::guide_by_id(&row_id) {
-                                            Ok(guide) => {
-                                                self.extension_guide = Some(guide);
-                                                Some((
-                                                    swoop_i18n::tr!("已打开引导，请按提示完成安装").into(),
-                                                    false,
-                                                    std::time::Instant::now(),
-                                                ))
-                                            }
-                                            Err(error) => Some((error, true, std::time::Instant::now())),
-                                        };
-                                        ui.data_mut(|d| d.insert_temp(feedback_id, entry));
+                                        // 引导会准备扩展文件夹、打开浏览器扩展页和资源管理器
+                                        job.run(ui.ctx(), move |job| {
+                                            let guide = crate::browsers::guide_by_id(&row_id)?;
+                                            *job.guide.lock().unwrap() = Some(guide);
+                                            Ok(swoop_i18n::tr!("已打开引导，请按提示完成安装").into())
+                                        });
                                     }
                                 }
                             }
