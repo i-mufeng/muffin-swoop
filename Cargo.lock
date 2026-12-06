@@ -5032,6 +5032,7 @@ name = "swoop-grabber"
 version = "0.8.2"
 dependencies = [
  "cssparser",
+ "dunce",
  "encoding_rs",
  "fs2",
  "html-escape",
