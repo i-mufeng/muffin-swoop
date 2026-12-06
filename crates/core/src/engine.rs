@@ -167,7 +167,7 @@ struct TaskShared {
     ftp_options: Mutex<Option<FtpTaskOptions>>,
     ftp_credentials: Mutex<Option<FtpCredentials>>,
     conflict_resolution: Mutex<Option<FileConflictPolicy>>,
-    conflict_target: Mutex<Option<std::fs::Metadata>>,
+    conflict_target: Mutex<Option<crate::platform::FileStamp>>,
     dir: PathBuf,
     file_name: Mutex<String>,
     /// 未完成数据写在 `<文件名>.swoop`；完成改名后清除。旧任务为 false，直接写目标文件。
@@ -482,7 +482,7 @@ impl Engine {
                 ftp_credentials: Mutex::new(None),
                 conflict_resolution: Mutex::new(None),
                 conflict_target: Mutex::new(if status == TaskStatus::FileConflict {
-                    std::fs::symlink_metadata(rec.dir.join(&rec.file_name)).ok()
+                    crate::platform::FileStamp::of_path(&rec.dir.join(&rec.file_name)).ok()
                 } else {
                     None
                 }),

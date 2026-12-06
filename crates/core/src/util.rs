@@ -165,34 +165,7 @@ fn rename_noclobber_once(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// 续传只能打开已存在的普通文件；不创建零洞文件，也不跟随目标符号链接。
-pub fn open_resume_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "续传目标不能是链接"));
-        }
-    }
-    if !metadata.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "续传目标不是普通文件"));
-    }
-    Ok(file)
-}
+pub(crate) use crate::platform::open_resume_file;
 
 #[cfg(test)]
 mod tests {
@@ -217,12 +190,26 @@ mod tests {
         assert_eq!(sanitize_file_name("../bad\\name:stream"), "_bad_name_stream");
     }
 
-    #[cfg(unix)]
+    /// 建一个指向文件的符号链接。Windows 上需要管理员权限或开发者模式，没有时返回 false。
+    fn symlink_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+            true
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+    }
+
     #[test]
     fn dangling_links_are_occupied_and_resume_does_not_follow_links() {
         let dir = tempfile::tempdir().unwrap();
         let external = dir.path().join("missing.bin");
-        std::os::unix::fs::symlink(&external, dir.path().join("file.bin")).unwrap();
+        if !symlink_file(&external, &dir.path().join("file.bin")) {
+            return;
+        }
         let (name, _, _lease) = reserve_file(dir.path(), "file.bin", &crate::TargetRegistry::default()).unwrap();
         assert_eq!(name, "file (1).bin");
         assert!(dir.path().join("file (1).bin.swoop").is_file());
@@ -231,6 +218,22 @@ mod tests {
         std::fs::write(&external, b"preserve").unwrap();
         assert!(open_resume_file(&dir.path().join("file.bin")).is_err());
         assert_eq!(std::fs::read(external).unwrap(), b"preserve");
+    }
+
+    /// 目录联接不需要特权，任何 Windows 环境都能验证：名字被联接占着就顺延，续传也不会穿过它。
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_at_the_target_name_is_occupied_and_never_opened_for_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.bin"), b"preserve").unwrap();
+        let link = dir.path().join("file.bin");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(outside.path()).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let (name, _, _lease) = reserve_file(dir.path(), "file.bin", &crate::TargetRegistry::default()).unwrap();
+        assert_eq!(name, "file (1).bin");
+        assert!(open_resume_file(&link).is_err());
+        assert_eq!(std::fs::read(outside.path().join("keep.bin")).unwrap(), b"preserve");
     }
 
     /// 被删除但句柄未关的临时文件处于“等待删除”：名字仍被占着，新建得到拒绝访问。
