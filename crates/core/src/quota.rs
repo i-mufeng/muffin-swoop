@@ -1,6 +1,8 @@
-//! 全任务共享的滚动时间窗口额度。探测不计费，定位写入前持久化预留，重启不清账。
+//! 全任务共享的滚动时间窗口额度。探测不计费，重启不清账。
+//! 设有额度时，定位写入前磁盘账本必须已经记下预留（成批记录，见 [`LEASE_BLOCK`]）；
+//! 不设额度时用量只在内存里累计并定期落盘，下载路径上没有 SQLite 写入。
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -57,8 +59,20 @@ struct Ledger {
 struct State {
     ledger: Ledger,
     reserved: u64,
+    /// 正在落盘、尚未结算的字节：写入在锁外进行，调低额度时仍要把它们算在内。
+    writing: u64,
+    /// 磁盘账本上的已用量。设有额度时始终不小于 `used_bytes + reserved`，
+    /// 多出的部分是提前记下的一批预留，免得每个网络块都写一次 SQLite。
+    durable_charged: u64,
+    /// 不设额度时用量只需定期落盘。
+    flushed_at: Instant,
     error: Option<String>,
 }
+
+/// 设有额度时每次向磁盘账本多预留的字节数；崩溃后最多多算这么多，绝不少算。
+const LEASE_BLOCK: u64 = 4 * 1024 * 1024;
+/// 不设额度时用量落盘的最小间隔。
+const UNLIMITED_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) struct Quota {
     state: Mutex<State>,
@@ -103,8 +117,11 @@ impl Quota {
             ),
         };
         let state = State {
+            durable_charged: ledger.used_bytes,
             ledger,
             reserved: 0,
+            writing: 0,
+            flushed_at: Instant::now(),
             error,
         };
         let cached_snapshot = Self::snapshot_of(&state, now);
@@ -117,16 +134,40 @@ impl Quota {
         })
     }
 
-    fn persist(&self, ledger: &Ledger, reserved: u64) -> Result<()> {
+    /// 把账本连同 `reserved` 字节的预留写入磁盘，返回磁盘上记下的已用量。
+    fn persist(&self, ledger: &Ledger, reserved: u64) -> Result<u64> {
+        let charged = ledger
+            .used_bytes
+            .checked_add(reserved)
+            .ok_or_else(|| Error::InvalidQuota("额度计数超出范围".into()))?;
         if let Some(store) = &self.store {
             let mut durable = ledger.clone();
-            durable.used_bytes = durable
-                .used_bytes
-                .checked_add(reserved)
-                .ok_or_else(|| Error::InvalidQuota("额度计数超出范围".into()))?;
+            durable.used_bytes = charged;
             store.set_setting(SETTING_KEY, &serde_json::to_string(&durable)?)?;
         }
-        Ok(())
+        Ok(charged)
+    }
+
+    /// 把磁盘账本对齐到内存中的准确用量，放掉提前预留但没用上的部分。
+    /// 每次下载运行结束时调用：没有任务在跑时，磁盘上的数字就是真实用量。
+    pub fn flush(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.error.is_some() {
+            return;
+        }
+        self.flush_locked(&mut state);
+    }
+
+    fn flush_locked(&self, state: &mut State) {
+        state.flushed_at = Instant::now();
+        if state.durable_charged == state.ledger.used_bytes.saturating_add(state.reserved) {
+            return;
+        }
+        // 设有额度时磁盘上只会多记不会少记，失败无损于额度；不设额度时只影响统计。
+        match self.persist(&state.ledger, state.reserved) {
+            Ok(charged) => state.durable_charged = charged,
+            Err(error) => tracing::warn!("保存流量用量失败: {error}"),
+        }
     }
 
     fn refresh(&self, state: &mut State) -> Result<()> {
@@ -142,7 +183,8 @@ impl Quota {
                 .window_started_at
                 .saturating_add((elapsed / period) * period);
             updated.used_bytes = 0;
-            self.persist(&updated, 0)?;
+            state.durable_charged = self.persist(&updated, 0)?;
+            state.flushed_at = Instant::now();
             state.ledger = updated;
             state.reserved = 0;
             self.changed.notify_waiters();
@@ -196,7 +238,8 @@ impl Quota {
         self.refresh(&mut state)?;
         let mut updated = state.ledger.clone();
         updated.policy = policy;
-        self.persist(&updated, state.reserved)?;
+        state.durable_charged = self.persist(&updated, state.reserved)?;
+        state.flushed_at = Instant::now();
         state.ledger = updated;
         self.cache(&state);
         drop(state);
@@ -232,7 +275,14 @@ impl Quota {
                         .reserved
                         .checked_add(granted)
                         .ok_or_else(|| Error::InvalidQuota("额度预留超出范围".into()))?;
-                    self.persist(&state.ledger, reserved)?;
+                    let limit = state.ledger.policy.max_bytes;
+                    let needed = state.ledger.used_bytes.saturating_add(reserved);
+                    // 不设额度时没有需要守住的上限，用量定期落盘即可。设有额度时写入前磁盘账本必须
+                    // 已经记下这些字节：一次多记一批，用完再记下一批；记不下去就不发放，绝不出现未计费的写入。
+                    if limit > 0 && needed > state.durable_charged {
+                        let lease = needed.saturating_add(LEASE_BLOCK).min(limit) - state.ledger.used_bytes;
+                        state.durable_charged = self.persist(&state.ledger, lease)?;
+                    }
                     state.reserved = reserved;
                     self.cache(&state);
                     return Ok(Permit {
@@ -240,6 +290,7 @@ impl Quota {
                         bytes: granted,
                         window: state.ledger.window_started_at,
                         settled: false,
+                        writing: 0,
                     });
                 }
             }
@@ -259,16 +310,13 @@ impl Quota {
             .used_bytes
             .checked_add(written)
             .ok_or_else(|| Error::InvalidQuota("额度计数超出范围".into()))?;
-        // 全量写入只把预留转成已用，磁盘总额不变。
-        if written < bytes
-            && let Err(error) = self.persist(&updated, reserved)
-        {
-            state.error = Some(format!("返还未写入额度失败: {error}"));
-            self.cache(state);
-            return Err(error);
-        }
+        // 结算只在内存里把预留转成已用、退回没写的部分：磁盘账本此时只多不少，
+        // 由下一批预留、运行结束时的 flush 或窗口切换对齐。
         state.ledger = updated;
         state.reserved = reserved;
+        if state.ledger.policy.max_bytes == 0 && state.flushed_at.elapsed() >= UNLIMITED_FLUSH_INTERVAL {
+            self.flush_locked(state);
+        }
         self.cache(state);
         self.changed.notify_waiters();
         Ok(())
@@ -288,47 +336,65 @@ pub(crate) struct Permit {
     bytes: u64,
     window: i64,
     settled: bool,
+    /// 已获准、正在锁外落盘的字节
+    writing: u64,
 }
 impl Permit {
     pub fn bytes(&self) -> usize {
         self.bytes as usize
     }
-    /// 写入和结算与窗口切换互斥；若等待限速时窗口过期，调用者重新取得本窗口配额。
+    /// 许可在加锁时按当前窗口和当前额度重新核定，落盘本身在锁外进行：各连接、各任务的磁盘写入
+    /// 互不排队。若等待限速时窗口过期，返回 None，调用者重新取得本窗口配额。
     pub fn write(
         mut self,
         write: impl FnOnce(usize) -> (usize, std::io::Result<()>),
     ) -> Result<Option<std::io::Result<()>>> {
-        let mut state = self.quota.state.lock().unwrap();
-        self.quota.refresh(&mut state)?;
-        if state.ledger.window_started_at != self.window {
-            return Ok(None);
-        }
-        // 等待限速期间可能调低额度：旧许可也必须遵守当前上限，不能超支新策略。
-        let allowed = if state.ledger.policy.max_bytes == 0 {
-            self.bytes
-        } else {
-            self.bytes.min(
-                state
-                    .ledger
-                    .policy
-                    .max_bytes
-                    .saturating_sub(state.ledger.used_bytes),
-            )
+        let allowed = {
+            let mut state = self.quota.state.lock().unwrap();
+            self.quota.refresh(&mut state)?;
+            if state.ledger.window_started_at != self.window {
+                return Ok(None);
+            }
+            // 等待限速期间可能调低额度：旧许可也必须遵守当前上限，连同其它正在落盘的写入一起不能超支新策略。
+            let allowed = if state.ledger.policy.max_bytes == 0 {
+                self.bytes
+            } else {
+                self.bytes.min(
+                    state
+                        .ledger
+                        .policy
+                        .max_bytes
+                        .saturating_sub(state.ledger.used_bytes.saturating_add(state.writing)),
+                )
+            };
+            if allowed == 0 {
+                self.settled = true;
+                self.quota.settle_locked(&mut state, self.bytes, 0)?;
+                return Ok(None);
+            }
+            state.writing += allowed;
+            self.writing = allowed;
+            allowed
         };
-        if allowed == 0 {
-            self.settled = true;
-            self.quota.settle_locked(&mut state, self.bytes, 0)?;
-            return Ok(None);
-        }
         let (written, result) = write(allowed as usize);
+        let mut state = self.quota.state.lock().unwrap();
+        state.writing -= std::mem::take(&mut self.writing);
         self.settled = true;
-        self.quota
-            .settle_locked(&mut state, self.bytes, written as u64)?;
+        // 写入期间窗口切换：这些字节凭旧窗口的许可写入，记在旧窗口，不占新窗口的额度。
+        if state.ledger.window_started_at == self.window {
+            self.quota
+                .settle_locked(&mut state, self.bytes, written as u64)?;
+        }
         Ok(Some(result))
     }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
+        if self.writing > 0 {
+            // 写入回调 panic 时也要放掉占位，否则之后的许可会被永久压低。
+            let mut state = self.quota.state.lock().unwrap();
+            state.writing -= std::mem::take(&mut self.writing);
+        }
         if !self.settled
             && let Err(error) = self.quota.settle(self.bytes, 0, self.window)
         {
@@ -473,6 +539,100 @@ mod tests {
         );
         assert_eq!(quota.snapshot().used_bytes, 0);
         assert_eq!(quota.snapshot().remaining_bytes, Some(4));
+    }
+
+    fn durable_used(store: &Store) -> Option<u64> {
+        let value = store.get_setting(SETTING_KEY).unwrap()?;
+        Some(serde_json::from_str::<Ledger>(&value).unwrap().used_bytes)
+    }
+
+    #[tokio::test]
+    async fn limited_reservations_are_durable_before_writes_in_batches_and_flush_to_the_exact_usage() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let quota = Quota::new(Some(store.clone()), Arc::new(Clock(AtomicI64::new(1000))));
+        let limit = 3 * LEASE_BLOCK;
+        quota
+            .set_policy(QuotaPolicy {
+                max_bytes: limit,
+                window_secs: 3600,
+            })
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let permit = quota.acquire(1000, &cancel).await.unwrap();
+        let leased = durable_used(&store).unwrap();
+        assert_eq!(leased, 1000 + LEASE_BLOCK, "写入前磁盘账本已记下这次预留和一批余量");
+        permit.write(|bytes| (bytes, Ok(()))).unwrap().unwrap().unwrap();
+        // 余量之内的后续网络块不再触发账本写入。
+        for _ in 0..1000 {
+            let permit = quota.acquire(1000, &cancel).await.unwrap();
+            permit.write(|bytes| (bytes, Ok(()))).unwrap().unwrap().unwrap();
+            assert_eq!(durable_used(&store).unwrap(), leased);
+        }
+        assert_eq!(quota.snapshot().used_bytes, 1_001_000);
+        // 余量用完后先记下一批再发放，磁盘上的数字始终不小于内存中的已用加预留。
+        let big = quota.acquire(LEASE_BLOCK as usize, &cancel).await.unwrap();
+        assert!(durable_used(&store).unwrap() >= 1_001_000 + LEASE_BLOCK);
+        drop(big);
+        quota.flush();
+        assert_eq!(durable_used(&store).unwrap(), 1_001_000, "没有任务在跑时磁盘账本是准确用量");
+        // 接近上限时预留不超过额度。
+        let rest = quota.acquire(usize::MAX, &cancel).await.unwrap();
+        assert_eq!(rest.bytes() as u64, limit - 1_001_000);
+        assert_eq!(durable_used(&store).unwrap(), limit);
+    }
+
+    #[tokio::test]
+    async fn usage_without_a_limit_is_tracked_in_memory_and_reaches_disk_on_flush() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let quota = Quota::new(Some(store.clone()), Arc::new(Clock(AtomicI64::new(1000))));
+        let cancel = CancellationToken::new();
+        for _ in 0..100 {
+            let permit = quota.acquire(4096, &cancel).await.unwrap();
+            permit.write(|bytes| (bytes, Ok(()))).unwrap().unwrap().unwrap();
+        }
+        assert_eq!(quota.snapshot().used_bytes, 409_600);
+        assert_eq!(durable_used(&store), None, "不设额度时不为每个网络块写 SQLite");
+        quota.flush();
+        assert_eq!(durable_used(&store), Some(409_600));
+    }
+
+    #[tokio::test]
+    async fn disk_writes_run_outside_the_quota_lock_and_still_respect_a_lowered_limit() {
+        let quota = Quota::new(None, Arc::new(Clock(AtomicI64::new(1000))));
+        quota
+            .set_policy(QuotaPolicy {
+                max_bytes: 8,
+                window_secs: 10,
+            })
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let first = quota.acquire(4, &cancel).await.unwrap();
+        let second = quota.acquire(4, &cancel).await.unwrap();
+        quota
+            .set_policy(QuotaPolicy {
+                max_bytes: 6,
+                window_secs: 10,
+            })
+            .unwrap();
+        // 第一个写入尚未返回时，第二个写入照常进行（旧实现在这里自锁），且两者合计不超过新上限。
+        first
+            .write(|allowed| {
+                assert_eq!(allowed, 4);
+                second
+                    .write(|allowed| {
+                        assert_eq!(allowed, 2);
+                        (allowed, Ok(()))
+                    })
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                (allowed, Ok(()))
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(quota.snapshot().used_bytes, 6);
+        assert_eq!(quota.snapshot().remaining_bytes, Some(0));
     }
 
     #[tokio::test]

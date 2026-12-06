@@ -37,6 +37,8 @@ struct ServerOpts {
     /// 设置后，请求必须带这一行头（小写，如 `cookie: token=1`），否则 403
     require: Option<String>,
     etag: Option<String>,
+    /// 设置后模拟下载脚本：地址是 `/dl.php?id=1`，响应只带这个 Content-Type，没有 Content-Disposition
+    script_type: Option<String>,
 }
 
 fn start_server(body: Arc<Vec<u8>>, support_range: bool, file_name: &str) -> Server {
@@ -46,7 +48,14 @@ fn start_server(body: Arc<Vec<u8>>, support_range: bool, file_name: &str) -> Ser
 fn start_paced_server(body: Arc<Vec<u8>>, support_range: bool, file_name: &str, chunk_delay: Duration) -> Server {
     start_server_with(
         body,
-        ServerOpts { support_range, file_name: file_name.to_string(), chunk_delay, require: None, etag: None },
+        ServerOpts {
+            support_range,
+            file_name: file_name.to_string(),
+            chunk_delay,
+            require: None,
+            etag: None,
+            script_type: None,
+        },
     )
 }
 
@@ -55,7 +64,10 @@ fn start_server_with(body: Arc<Vec<u8>>, opts: ServerOpts) -> Server {
     let addr = listener.local_addr().unwrap();
     let counter = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let url = format!("http://{addr}/files/{}", opts.file_name);
+    let url = match &opts.script_type {
+        Some(_) => format!("http://{addr}/dl.php?id=1"),
+        None => format!("http://{addr}/files/{}", opts.file_name),
+    };
     let (counter2, requests2) = (counter.clone(), requests.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -110,10 +122,11 @@ fn handle(
         _ => ("200 OK", 0, total - 1),
     };
     let slice = &body[start as usize..=end as usize];
-    let mut head = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{file_name}\"\r\nConnection: close\r\n",
-        slice.len()
-    );
+    let mut head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", slice.len());
+    match &opts.script_type {
+        Some(content_type) => head.push_str(&format!("Content-Type: {content_type}\r\n")),
+        None => head.push_str(&format!("Content-Disposition: attachment; filename=\"{file_name}\"\r\n")),
+    }
     if support_range {
         head.push_str("Accept-Ranges: bytes\r\n");
     }
@@ -427,6 +440,7 @@ fn custom_headers_reach_every_request() {
             chunk_delay: Duration::from_millis(2),
             require: Some("cookie: token=1".into()),
             etag: None,
+            script_type: None,
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1073,6 +1087,7 @@ fn refreshed_urls_resume_only_with_matching_strong_etag_and_size_after_restart()
                 chunk_delay: Duration::from_millis(25),
                 require: None,
                 etag: old_etag.map(str::to_owned),
+                script_type: None,
             },
         );
         let new_body = if preserve {
@@ -1093,6 +1108,7 @@ fn refreshed_urls_resume_only_with_matching_strong_etag_and_size_after_restart()
                 chunk_delay: Duration::from_millis(1),
                 require: None,
                 etag: new_etag.map(str::to_owned),
+                script_type: None,
             },
         );
         let dir = tempfile::tempdir().unwrap();
@@ -1630,4 +1646,166 @@ fn overwrite_does_not_replace_another_tasks_paused_partial_file() {
     engine.resume(original).unwrap();
     assert_eq!(wait_done(&engine, original, Duration::from_secs(10)), TaskStatus::Completed);
     assert_eq!(std::fs::read(&path).unwrap(), *body);
+}
+
+/// `/dl.php?id=1`：地址里看不出类型，响应只有 Content-Type。
+fn script_server(body: Arc<Vec<u8>>, content_type: &str, chunk_delay: Duration) -> Server {
+    start_server_with(
+        body,
+        ServerOpts {
+            support_range: true,
+            file_name: String::new(),
+            chunk_delay,
+            require: None,
+            etag: None,
+            script_type: Some(content_type.into()),
+        },
+    )
+}
+
+/// PDF 进 `folder`，其余不改目录；`calls` 记录被调用的次数。
+fn pdf_router(calls: Arc<AtomicUsize>, folder: &'static str) -> swoop_core::DestinationRouter {
+    Arc::new(move |input| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        assert!(input.url.as_str().ends_with("/dl.php?id=1"), "路由拿到的是任务地址");
+        (input.content_type == Some("application/pdf") && input.file_name == "dl.pdf").then(|| input.base.join(folder))
+    })
+}
+
+fn routed_options(server: &Server, base: &std::path::Path) -> AddOptions {
+    AddOptions { url: server.url.clone(), dir: base.into(), route_base: Some(base.into()), ..Default::default() }
+}
+
+#[test]
+fn script_link_is_routed_by_response_once_and_resumes_in_the_same_folder() {
+    use swoop_core::Store;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let body = Arc::new(make_body(2 * 1024 * 1024));
+    let server = script_server(body.clone(), "application/pdf", Duration::from_millis(15));
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("Downloads");
+    let target = base.join("Documents").join("dl.pdf");
+    let store = Arc::new(Store::open(&dir.path().join("test.db")).unwrap());
+    let engine = Engine::with_store(rt.handle().clone(), Config { connections: 1, ..Default::default() }, store.clone());
+    let first = Arc::new(AtomicUsize::new(0));
+    engine.set_destination_router(Some(pdf_router(first.clone(), "Documents")));
+    let id = engine.add(routed_options(&server, &base)).unwrap();
+    assert_eq!(store.load_tasks().unwrap()[0].route_base.as_deref(), Some(base.as_path()));
+    wait_until("开始写入", || engine.snapshot_one(id).unwrap().downloaded > 64 * 1024);
+    assert_eq!(engine.snapshot_one(id).unwrap().path, target);
+    assert!(base.join("Documents").join("dl.pdf.swoop").is_file());
+    let record = store.load_tasks().unwrap().remove(0);
+    assert_eq!(record.dir, base.join("Documents"));
+    assert!(record.route_base.is_none(), "选定的目录随任务记录落盘");
+
+    engine.pause(id).unwrap();
+    wait_until("运行退出", || engine.queues()[0].active_count == 0);
+    // 规则之后变了，已经开始的下载也不换目录。
+    let second = Arc::new(AtomicUsize::new(0));
+    engine.set_destination_router(Some(pdf_router(second.clone(), "Elsewhere")));
+    engine.resume(id).unwrap();
+    assert_eq!(wait_done(&engine, id, Duration::from_secs(30)), TaskStatus::Completed);
+    assert!(std::fs::read(&target).unwrap() == *body);
+    assert!(!base.join("Elsewhere").exists() && !base.join("dl.pdf").exists());
+    assert_eq!((first.load(Ordering::Relaxed), second.load(Ordering::Relaxed)), (1, 0));
+
+    drop(engine);
+    let restored = Engine::with_store(rt.handle().clone(), Config::default(), store);
+    restored.load(true).unwrap();
+    assert_eq!(restored.snapshot_one(id).unwrap().path, target);
+}
+
+#[test]
+fn routing_waits_for_the_first_run_across_restart_and_leaves_named_tasks_alone() {
+    use swoop_core::Store;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let body = Arc::new(make_body(96 * 1024));
+    let server = script_server(body.clone(), "application/pdf", Duration::from_millis(1));
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("Downloads");
+    let store = Arc::new(Store::open(&dir.path().join("test.db")).unwrap());
+    let (queue, routed, named) = {
+        let engine = Engine::with_store(rt.handle().clone(), Config::default(), store.clone());
+        let queue = engine.create_queue("稍后", 1).unwrap();
+        let routed = engine.enqueue(routed_options(&server, &base), queue).unwrap();
+        let named = engine
+            .enqueue(AddOptions { file_name: Some("named.pdf".into()), ..routed_options(&server, &base) }, queue)
+            .unwrap();
+        (queue, routed, named)
+    };
+    let records = store.load_tasks().unwrap();
+    assert_eq!(records[0].route_base.as_deref(), Some(base.as_path()));
+    assert!(records[1].route_base.is_none(), "调用方定了名字的任务不重新选目录");
+
+    let restored = Engine::with_store(rt.handle().clone(), Config::default(), store);
+    restored.load(true).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    restored.set_destination_router(Some(pdf_router(calls.clone(), "Documents")));
+    restored.start_queue(queue).unwrap();
+    for id in [routed, named] {
+        assert_eq!(wait_done(&restored, id, Duration::from_secs(10)), TaskStatus::Completed);
+    }
+    assert_eq!(restored.snapshot_one(routed).unwrap().path, base.join("Documents").join("dl.pdf"));
+    assert_eq!(restored.snapshot_one(named).unwrap().path, base.join("named.pdf"));
+    assert!(std::fs::read(base.join("Documents").join("dl.pdf")).unwrap() == *body);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn same_name_question_is_asked_in_the_routed_folder() {
+    use swoop_core::{FileConflictPolicy, Store};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let body = Arc::new(make_body(96 * 1024));
+    let server = script_server(body.clone(), "application/pdf", Duration::from_millis(1));
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("Downloads");
+    let existing = base.join("Documents").join("dl.pdf");
+    std::fs::create_dir_all(existing.parent().unwrap()).unwrap();
+    std::fs::write(&existing, b"preserve original").unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("test.db")).unwrap());
+    let engine = Engine::with_store(rt.handle().clone(), Config::default(), store.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    engine.set_destination_router(Some(pdf_router(calls.clone(), "Documents")));
+    let id = engine.add(routed_options(&server, &base)).unwrap();
+    wait_for_status(&engine, id, TaskStatus::FileConflict);
+    assert_eq!(engine.snapshot_one(id).unwrap().path, existing);
+    assert!(!base.join("dl.pdf").exists() && !base.join("dl.pdf.swoop").exists(), "暂定目录里不留文件");
+    let record = store.load_tasks().unwrap().remove(0);
+    assert_eq!((record.dir, record.route_base), (base.join("Documents"), None));
+
+    drop(engine);
+    let restored = Engine::with_store(rt.handle().clone(), Config::default(), store);
+    restored.load(true).unwrap();
+    restored.set_destination_router(Some(pdf_router(calls.clone(), "Elsewhere")));
+    assert_eq!(restored.snapshot_one(id).unwrap().status, TaskStatus::FileConflict);
+    restored.resolve_file_conflict(id, FileConflictPolicy::Rename).unwrap();
+    assert_eq!(wait_done(&restored, id, Duration::from_secs(10)), TaskStatus::Completed);
+    assert_eq!(restored.snapshot_one(id).unwrap().path, base.join("Documents").join("dl (1).pdf"));
+    assert_eq!(std::fs::read(&existing).unwrap(), b"preserve original");
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "回答同名问题后不再选目录");
+}
+
+#[test]
+fn tasks_keep_the_provisional_folder_when_nothing_routes_them() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let body = Arc::new(make_body(96 * 1024));
+    let pdf = script_server(body.clone(), "application/pdf", Duration::from_millis(1));
+    let zip = script_server(body.clone(), "application/zip", Duration::from_millis(1));
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("Downloads");
+    let provisional = base.join("Provisional");
+    let options = |server: &Server| AddOptions { dir: provisional.clone(), ..routed_options(server, &base) };
+    let engine = Engine::new(rt.handle().clone(), Config::default());
+    // 没有设置路由
+    let unrouted = engine.add(options(&pdf)).unwrap();
+    assert_eq!(wait_done(&engine, unrouted, Duration::from_secs(10)), TaskStatus::Completed);
+    assert_eq!(engine.snapshot_one(unrouted).unwrap().path, provisional.join("dl.pdf"));
+    // 路由对这个响应没有意见
+    let calls = Arc::new(AtomicUsize::new(0));
+    engine.set_destination_router(Some(pdf_router(calls.clone(), "Documents")));
+    let declined = engine.add(options(&zip)).unwrap();
+    assert_eq!(wait_done(&engine, declined, Duration::from_secs(10)), TaskStatus::Completed);
+    assert_eq!(engine.snapshot_one(declined).unwrap().path, provisional.join("dl.zip"));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(!base.join("Documents").exists());
 }

@@ -1048,7 +1048,7 @@ mod control_tests {
             engine,
             runtime.handle(),
             Arc::new(|| true),
-            Arc::new(move |_, _| output.clone()),
+            Arc::new(move |_, _| (output.clone(), None)),
             Arc::new(move |request| tx.send(request).is_ok()),
         )
         .unwrap();

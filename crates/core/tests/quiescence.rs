@@ -12,7 +12,7 @@ fn removed_task_must_finish_its_worker_before_idle_guard_can_be_acquired() {
             url: "http://127.0.0.1:1/file".into(),
             dir: root.path().into(),
             file_name: Some("file".into()),
-            headers: vec![],
+            ..Default::default()
         })
         .unwrap();
     engine.tick_queues().unwrap();
@@ -43,7 +43,7 @@ fn idle_guard_blocks_concurrent_admission_and_resumes_without_changing_saved_que
         url: "http://127.0.0.1:1/file".into(),
         dir: root.path().into(),
         file_name: Some("file".into()),
-        headers: vec![],
+        ..Default::default()
     };
     let task = engine.add(options()).unwrap();
     assert!(engine.try_quiesce().is_none());

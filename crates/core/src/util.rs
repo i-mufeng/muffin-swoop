@@ -118,17 +118,33 @@ pub fn reserve_file(
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        match OpenOptions::new().create_new(true).read(true).write(true).open(part_path(&target)) {
+        let part = part_path(&target);
+        match OpenOptions::new().create_new(true).read(true).write(true).open(&part) {
             Ok(file) => return Ok((candidate, file, lease)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) if part_name_taken(&error, &part) => {}
             Err(error) => return Err(error),
         }
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "同名文件过多，请更换下载文件名"))
 }
 
+/// `create_new` 失败是不是因为这个临时文件名已经有主。Windows 上被删除但仍有句柄未关闭的文件
+/// （exFAT、网络共享上刚移除的下载）处于“等待删除”，此时新建同名文件得到的是拒绝访问而不是已存在；
+/// 目录本身不可写时名字并不存在，仍按错误处理。
+pub fn part_name_taken(error: &io::Error, part: &Path) -> bool {
+    error.kind() == io::ErrorKind::AlreadyExists
+        || (cfg!(windows)
+            && error.kind() == io::ErrorKind::PermissionDenied
+            && !matches!(std::fs::symlink_metadata(part), Err(missing) if missing.kind() == io::ErrorKind::NotFound))
+}
+
 /// 不覆盖地改名；目标已存在返回 `AlreadyExists`，源文件保持原样。
+/// 文件被别的程序短暂占用（Windows 上刚关闭的文件常被杀毒软件扫描）时等待后重试，会阻塞当前线程。
 pub fn rename_noclobber(from: &Path, to: &Path) -> io::Result<()> {
+    crate::platform::retry_busy(crate::platform::BUSY_RETRY, || rename_noclobber_once(from, to))
+}
+
+fn rename_noclobber_once(from: &Path, to: &Path) -> io::Result<()> {
     let error = match tempfile::TempPath::try_from_path(from)?.persist_noclobber(to) {
         Ok(()) => return Ok(()),
         Err(error) => {
@@ -137,7 +153,8 @@ pub fn rename_noclobber(from: &Path, to: &Path) -> io::Result<()> {
             error.error
         }
     };
-    if error.kind() == io::ErrorKind::AlreadyExists {
+    // 文件被占用不代表文件系统不支持原子改名：交给调用方重试，不走下面会覆盖目标的普通改名。
+    if error.kind() == io::ErrorKind::AlreadyExists || crate::platform::is_transient_busy(&error) {
         return Err(error);
     }
     // exFAT 等不支持原子不覆盖改名（也不支持硬链接）的文件系统：先确认目标不存在再普通改名。
@@ -148,34 +165,7 @@ pub fn rename_noclobber(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// 续传只能打开已存在的普通文件；不创建零洞文件，也不跟随目标符号链接。
-pub fn open_resume_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "续传目标不能是链接"));
-        }
-    }
-    if !metadata.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "续传目标不是普通文件"));
-    }
-    Ok(file)
-}
+pub(crate) use crate::platform::open_resume_file;
 
 #[cfg(test)]
 mod tests {
@@ -200,12 +190,26 @@ mod tests {
         assert_eq!(sanitize_file_name("../bad\\name:stream"), "_bad_name_stream");
     }
 
-    #[cfg(unix)]
+    /// 建一个指向文件的符号链接。Windows 上需要管理员权限或开发者模式，没有时返回 false。
+    fn symlink_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+            true
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+    }
+
     #[test]
     fn dangling_links_are_occupied_and_resume_does_not_follow_links() {
         let dir = tempfile::tempdir().unwrap();
         let external = dir.path().join("missing.bin");
-        std::os::unix::fs::symlink(&external, dir.path().join("file.bin")).unwrap();
+        if !symlink_file(&external, &dir.path().join("file.bin")) {
+            return;
+        }
         let (name, _, _lease) = reserve_file(dir.path(), "file.bin", &crate::TargetRegistry::default()).unwrap();
         assert_eq!(name, "file (1).bin");
         assert!(dir.path().join("file (1).bin.swoop").is_file());
@@ -214,6 +218,58 @@ mod tests {
         std::fs::write(&external, b"preserve").unwrap();
         assert!(open_resume_file(&dir.path().join("file.bin")).is_err());
         assert_eq!(std::fs::read(external).unwrap(), b"preserve");
+    }
+
+    /// 目录联接不需要特权，任何 Windows 环境都能验证：名字被联接占着就顺延，续传也不会穿过它。
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_at_the_target_name_is_occupied_and_never_opened_for_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.bin"), b"preserve").unwrap();
+        let link = dir.path().join("file.bin");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(outside.path()).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let (name, _, _lease) = reserve_file(dir.path(), "file.bin", &crate::TargetRegistry::default()).unwrap();
+        assert_eq!(name, "file (1).bin");
+        assert!(open_resume_file(&link).is_err());
+        assert_eq!(std::fs::read(outside.path().join("keep.bin")).unwrap(), b"preserve");
+    }
+
+    /// 被删除但句柄未关的临时文件处于“等待删除”：名字仍被占着，新建得到拒绝访问。
+    #[cfg(windows)]
+    #[test]
+    fn a_delete_pending_part_file_counts_as_taken_but_an_unwritable_name_is_still_an_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("file.bin.swoop");
+        let still_open = File::create(&part).unwrap();
+        {
+            const DELETE: u32 = 0x0001_0000;
+            let deleter = OpenOptions::new().access_mode(DELETE).open(&part).unwrap();
+            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: 句柄有效，缓冲区是与信息类匹配的定长结构。
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    deleter.as_raw_handle(),
+                    FileDispositionInfo,
+                    (&raw const info).cast(),
+                    size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            };
+            assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+        }
+        let denied = OpenOptions::new().create_new(true).write(true).open(&part).unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        let (name, _, _lease) = reserve_file(dir.path(), "file.bin", &crate::TargetRegistry::default()).unwrap();
+        assert_eq!(name, "file (1).bin");
+        drop(still_open);
+        assert!(!part.exists());
+        assert!(!part_name_taken(&denied, &part), "名字不存在时的拒绝访问是真正的权限错误");
     }
 
     #[test]

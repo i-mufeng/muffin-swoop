@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     source_changed INTEGER NOT NULL DEFAULT 0,
     sync_state TEXT NOT NULL DEFAULT '{}',
     ftp_options TEXT DEFAULT NULL,
-    part_file INTEGER NOT NULL DEFAULT 0
+    part_file INTEGER NOT NULL DEFAULT 0,
+    route_base TEXT DEFAULT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -65,7 +66,7 @@ INSERT OR IGNORE INTO queues (id, name) VALUES (1, '主队列');
 "#;
 
 /// 建表之后追加的列：旧库启动时按需 `ALTER TABLE` 补上（幂等）
-const ADDED_TASK_COLUMNS: [(&str, &str); 7] = [
+const ADDED_TASK_COLUMNS: [(&str, &str); 8] = [
     ("headers", "TEXT NOT NULL DEFAULT '[]'"),
     ("description", "TEXT NOT NULL DEFAULT ''"),
     ("speed_limit", "INTEGER NOT NULL DEFAULT 0"),
@@ -73,6 +74,7 @@ const ADDED_TASK_COLUMNS: [(&str, &str); 7] = [
     ("sync_state", "TEXT NOT NULL DEFAULT '{}'"),
     ("ftp_options", "TEXT DEFAULT NULL"),
     ("part_file", "INTEGER NOT NULL DEFAULT 0"),
+    ("route_base", "TEXT DEFAULT NULL"),
 ];
 
 fn init(conn: &Connection) -> Result<()> {
@@ -137,6 +139,8 @@ pub struct TaskRecord {
     pub ftp_options: Option<crate::FtpTaskOptions>,
     /// 未完成的数据写在 `<文件名>.swoop`，完成后改名；旧库默认 false，沿用直接写目标文件。
     pub part_file: bool,
+    /// 尚未按响应选定保存目录的任务记着基础目录；选定后为空。旧库默认为空。
+    pub route_base: Option<PathBuf>,
 }
 
 pub struct Store {
@@ -179,8 +183,8 @@ impl Store {
             .unwrap_or(0);
         let next_id = max_id.max(high_water).checked_add(1).ok_or_else(|| Error::Internal("任务 ID 已耗尽".into()))?;
         conn.execute(
-            "INSERT INTO tasks (url, dir, file_name, user_named, total, resumable, etag, status, error, segments, downloaded, created_at, completed_at, headers, id, description, speed_limit, source_changed, sync_state, ftp_options, part_file)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            "INSERT INTO tasks (url, dir, file_name, user_named, total, resumable, etag, status, error, segments, downloaded, created_at, completed_at, headers, id, description, speed_limit, source_changed, sync_state, ftp_options, part_file, route_base)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 rec.url,
                 rec.dir.to_string_lossy(),
@@ -203,6 +207,7 @@ impl Store {
                 serde_json::to_string(&rec.sync_state)?,
                 rec.ftp_options.as_ref().map(serde_json::to_string).transpose()?,
                 rec.part_file,
+                rec.route_base.as_ref().map(|base| base.to_string_lossy()),
             ],
         )?;
         let id = TaskId(next_id as u64);
@@ -225,7 +230,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE tasks SET url=?2, dir=?3, file_name=?4, user_named=?5, total=?6, resumable=?7, etag=?8,
-                              status=?9, error=?10, segments=?11, downloaded=?12, completed_at=?13, headers=?14, source_changed=?15, sync_state=?16, ftp_options=?17, part_file=?18
+                              status=?9, error=?10, segments=?11, downloaded=?12, completed_at=?13, headers=?14, source_changed=?15, sync_state=?16, ftp_options=?17, part_file=?18, route_base=?19
              WHERE id=?1",
             params![
                 rec.id.0 as i64,
@@ -246,6 +251,7 @@ impl Store {
                 serde_json::to_string(&rec.sync_state)?,
                 rec.ftp_options.as_ref().map(serde_json::to_string).transpose()?,
                 rec.part_file,
+                rec.route_base.as_ref().map(|base| base.to_string_lossy()),
             ],
         )?;
         Ok(())
@@ -347,7 +353,7 @@ impl Store {
     pub fn load_tasks(&self) -> Result<Vec<TaskRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, url, dir, file_name, user_named, total, resumable, etag, status, error, segments, downloaded, created_at, completed_at, headers, description, speed_limit, source_changed, sync_state, ftp_options, part_file
+            "SELECT id, url, dir, file_name, user_named, total, resumable, etag, status, error, segments, downloaded, created_at, completed_at, headers, description, speed_limit, source_changed, sync_state, ftp_options, part_file, route_base
              FROM tasks ORDER BY id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -381,6 +387,7 @@ impl Store {
                     rusqlite::Error::FromSqlConversionFailure(18, rusqlite::types::Type::Text, Box::new(e))
                 })?,
                 part_file: row.get(20)?,
+                route_base: row.get::<_, Option<String>>(21)?.map(PathBuf::from),
             })
         })?;
         let mut out = Vec::new();
@@ -477,6 +484,7 @@ mod tests {
             sync_state: Default::default(),
             ftp_options: None,
             part_file: true,
+            route_base: None,
         }
     }
 
@@ -495,6 +503,15 @@ mod tests {
         r.id = id2;
         r.status = TaskStatus::Failed("HTTP 状态码 403".into());
         store.save_task(&r).unwrap();
+
+        let mut routed = rec("https://a/z");
+        routed.route_base = Some(PathBuf::from("/tmp/base"));
+        routed.id = store.insert_task(&routed).unwrap();
+        assert_eq!(store.load_tasks().unwrap()[2].route_base.as_deref(), Some(Path::new("/tmp/base")));
+        routed.route_base = None;
+        store.save_task(&routed).unwrap();
+        assert!(store.load_tasks().unwrap()[2].route_base.is_none(), "选定目录后清空");
+        store.delete_task(routed.id).unwrap();
 
         let tasks = store.load_tasks().unwrap();
         assert_eq!(tasks.len(), 2);
@@ -526,8 +543,10 @@ mod tests {
                 .replace(",\n    source_changed INTEGER NOT NULL DEFAULT 0", "")
                 .replace(",\n    sync_state TEXT NOT NULL DEFAULT '{}'", "")
                 .replace(",\n    ftp_options TEXT DEFAULT NULL", "")
-                .replace(",\n    part_file INTEGER NOT NULL DEFAULT 0", "");
+                .replace(",\n    part_file INTEGER NOT NULL DEFAULT 0", "")
+                .replace(",\n    route_base TEXT DEFAULT NULL", "");
             assert!(!old_schema.contains("part_file"));
+            assert!(!old_schema.contains("route_base"));
             assert!(!old_schema.contains("headers"));
             let conn = Connection::open(&db).unwrap();
             conn.execute_batch(&old_schema).unwrap();
@@ -548,6 +567,7 @@ mod tests {
         assert!(!tasks[0].sync_state.pending);
         assert!(tasks[0].ftp_options.is_none());
         assert!(!tasks[0].part_file, "旧任务继续直接写目标文件");
+        assert!(tasks[0].route_base.is_none(), "旧任务的目录不再改动");
         let queues = store.load_queues().unwrap();
         assert_eq!(queues.len(), 1);
         assert_eq!(queues[0].id, MAIN_QUEUE_ID);

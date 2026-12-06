@@ -140,6 +140,8 @@ fn main() -> eframe::Result {
         ..Config::default()
     };
     let engine = Arc::new(Engine::with_store(rt.handle().clone(), config, store.clone()));
+    // 要在恢复历史任务之前设置：自动续传的任务里可能有还没按响应归类的
+    engine.set_destination_router(Some(categories::router(store.clone())));
     if let Err(error) = engine.set_network_policy(network_settings::load(&store)) {
         tracing::warn!("网络设置未生效：{error}");
     }

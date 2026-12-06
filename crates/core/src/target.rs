@@ -16,7 +16,7 @@ fn target_key(path: &Path) -> io::Result<PathBuf> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "目标文件名无效"))?;
     // 对大小写敏感卷也保守合并同名，避免默认 macOS / Windows 文件系统的别名竞争。
-    Ok(std::fs::canonicalize(parent)?.join(name.to_string_lossy().to_lowercase()))
+    Ok(crate::platform::canonicalize(parent)?.join(name.to_string_lossy().to_lowercase()))
 }
 
 impl TargetRegistry {

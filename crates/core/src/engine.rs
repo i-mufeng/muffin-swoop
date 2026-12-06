@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -36,6 +36,9 @@ mod sync;
 pub const SPEED_HISTORY_LEN: usize = 120;
 /// 每个任务允许的最大连接数。
 pub const MAX_CONNECTIONS: usize = 32;
+/// 事件通道保留的未读事件数。界面隐藏时每秒才读一次，批量暂停、继续上百个任务的状态事件要装得下。
+const EVENT_CAPACITY: usize = 1024;
+const MARK_OF_THE_WEB_KEY: &str = "mark_of_the_web";
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -73,10 +76,30 @@ pub struct AddOptions {
     /// 探测和每个区段请求都附加的头（如浏览器带来的 Cookie / Referer / User-Agent）；
     /// 其中的 User-Agent 覆盖 [`Config::user_agent`]，Range 等引擎自管的头会被忽略
     pub headers: Vec<(String, String)>,
+    /// 有值表示 `dir` 只是暂定目录：首次探测拿到真实文件名和 Content-Type 后，
+    /// 由 [`Engine::set_destination_router`] 设置的路由在这个基础目录下选定最终目录，只选一次。
+    /// 指定了 `file_name` 的任务不重新选目录。
+    pub route_base: Option<PathBuf>,
 }
 
+/// 首次探测完成后交给保存目录路由的信息。
+pub struct RouteInput<'a> {
+    /// 任务地址（重定向之前）
+    pub url: &'a Url,
+    /// 探测得到的文件名：Content-Disposition 优先，缺扩展名时已按 Content-Type 补上
+    pub file_name: &'a str,
+    pub content_type: Option<&'a str>,
+    pub base: &'a Path,
+}
+
+/// 返回最终保存目录；返回 `None` 时保留添加任务时的暂定目录。
+pub type DestinationRouter = Arc<dyn Fn(&RouteInput<'_>) -> Option<PathBuf> + Send + Sync>;
+
+/// 任务事件。订阅方读取不及时时最旧的事件会被丢弃（`Lagged`），所以这里只发状态和属性的变化；
+/// 下载进度、速度不产生事件，由 [`Engine::snapshot`] 按需读取。
 #[derive(Clone, Debug)]
 pub enum Event {
+    /// 状态或可编辑属性变了（开始探测、开始下载、暂停、地址或限速修改等）
     Changed(TaskId),
     Completed(TaskId),
     Failed(TaskId, String),
@@ -114,8 +137,10 @@ struct Inner {
     handle: Handle,
     network: Mutex<NetworkRuntime>,
     file_conflict_policy: Mutex<FileConflictPolicy>,
+    mark_of_the_web: AtomicBool,
     ftp_defaults: Mutex<FtpTaskOptions>,
     target_registry: crate::TargetRegistry,
+    destination_router: Mutex<Option<DestinationRouter>>,
     tasks: Mutex<BTreeMap<TaskId, Entry>>,
     quiescent: AtomicBool,
     next_id: AtomicU64,
@@ -162,8 +187,11 @@ struct TaskShared {
     ftp_options: Mutex<Option<FtpTaskOptions>>,
     ftp_credentials: Mutex<Option<FtpCredentials>>,
     conflict_resolution: Mutex<Option<FileConflictPolicy>>,
-    conflict_target: Mutex<Option<std::fs::Metadata>>,
-    dir: PathBuf,
+    conflict_target: Mutex<Option<crate::platform::FileStamp>>,
+    /// 首次探测前可能被保存目录路由改写一次，之后不再变化。
+    dir: Mutex<PathBuf>,
+    /// 还没按响应选过目录的任务记着基础目录；选定后清空。
+    route_base: Mutex<Option<PathBuf>>,
     file_name: Mutex<String>,
     /// 未完成数据写在 `<文件名>.swoop`；完成改名后清除。旧任务为 false，直接写目标文件。
     part_file: AtomicBool,
@@ -180,11 +208,42 @@ struct TaskShared {
     speed: AtomicU64,
     resumable: AtomicBool,
     etag: Mutex<Option<String>>,
+    /// 本次运行认定的远端实体，每个区段响应都要与它一致；只在内存里，每次运行由探测结果重建。
+    entity: Mutex<EntityValidators>,
+    /// 上一次运行中途发现远端换了版本：下一次运行丢弃旧片段，改用单连接整体下载，保证得到同一个版本。
+    entity_changed: AtomicBool,
     segments: Mutex<SegmentMap>,
     created_at: SystemTime,
     completed_at: Mutex<Option<SystemTime>>,
     /// 最近的每秒吞吐（字节/秒），旧的在前；只在内存里，不落盘
     history: Mutex<VecDeque<f64>>,
+}
+
+#[derive(Clone, Default)]
+struct EntityValidators {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl EntityValidators {
+    fn of(headers: &HeaderMap) -> Self {
+        let text = |name| headers.get(name).and_then(|value| value.to_str().ok()).map(str::to_owned);
+        Self { etag: text(header::ETAG), last_modified: text(header::LAST_MODIFIED) }
+    }
+
+    /// 两边都给出同一种验证器且取值不同才算换了版本；缺失的验证器无法证明任何事。
+    /// ETag 按弱比较（忽略 `W/` 前缀），两边都有 ETag 时不再看修改时间。
+    fn differs_from(&self, response: &Self) -> bool {
+        fn opaque(etag: &str) -> &str {
+            etag.strip_prefix("W/").unwrap_or(etag)
+        }
+        match (&self.etag, &response.etag) {
+            (Some(expected), Some(actual)) => opaque(expected) != opaque(actual),
+            _ => {
+                matches!((&self.last_modified, &response.last_modified), (Some(expected), Some(actual)) if expected != actual)
+            }
+        }
+    }
 }
 
 impl TaskShared {
@@ -229,8 +288,11 @@ impl TaskShared {
     fn set_speed(&self, v: f64) {
         self.speed.store(v.to_bits(), Ordering::Relaxed);
     }
+    fn dir(&self) -> PathBuf {
+        self.dir.lock().unwrap().clone()
+    }
     fn path(&self) -> PathBuf {
-        self.dir.join(&*self.file_name.lock().unwrap())
+        self.dir.lock().unwrap().join(&*self.file_name.lock().unwrap())
     }
     /// 下载数据实际写入的文件
     fn write_path(&self) -> PathBuf {
@@ -285,7 +347,7 @@ impl Engine {
             &config.user_agent,
         )
         .expect("构建 HTTP client 失败");
-        let (events, _) = broadcast::channel(256);
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let records = store
             .as_ref()
             .map(|s| s.load_queues())
@@ -302,6 +364,10 @@ impl Engine {
             .as_deref()
             .and_then(FileConflictPolicy::parse)
             .unwrap_or_default();
+        let mark_of_the_web = store
+            .as_ref()
+            .and_then(|store| store.get_setting(MARK_OF_THE_WEB_KEY).ok().flatten())
+            .is_none_or(|value| value != "0");
         let ftp_defaults = store
             .as_ref()
             .and_then(|store| store.get_setting("ftp_defaults").ok().flatten())
@@ -312,8 +378,10 @@ impl Engine {
             handle,
             network: Mutex::new(network),
             file_conflict_policy: Mutex::new(conflict_policy),
+            mark_of_the_web: AtomicBool::new(mark_of_the_web),
             ftp_defaults: Mutex::new(ftp_defaults),
             target_registry: crate::TargetRegistry::default(),
+            destination_router: Mutex::new(None),
             tasks: Mutex::new(BTreeMap::new()),
             quiescent: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
@@ -359,7 +427,8 @@ impl Engine {
         }
     }
 
-    /// 从数据库恢复任务。`auto_resume` 为 true 时，上次活动的任务回到各自队列等待调度；否则恢复为已暂停。
+    /// 从数据库恢复任务。`auto_resume` 为 true 时，上次活动的任务回到各自队列等待调度；否则恢复为已暂停，
+    /// 但停止或等待定时启动的队列里的等待任务保持等待，队列开始时照常启动。
     /// 仅允许在尚未添加或恢复任务时调用，避免替换正在运行的任务及其文件锁。返回恢复的任务数。
     pub fn load(&self, auto_resume: bool) -> Result<usize> {
         let Some(store) = &self.inner.store else {
@@ -376,6 +445,9 @@ impl Engine {
         let loaded_queues = store.load_queues()?;
         let mut count = 0;
         *queues = loaded_queues.into_iter().map(|q| (q.id, q)).collect();
+        // 停止（含等待定时启动）的队列里，活动状态只表示“等队列开始”，上次退出时并没有在下载。
+        let waiting_for_queue: std::collections::BTreeSet<TaskId> =
+            queues.values().filter(|q| !q.running).flat_map(|q| q.task_ids.iter().copied()).collect();
         for rec in records {
             let Ok(url) = parse_download_url(&rec.url) else {
                 tracing::warn!(id = rec.id.0, "跳过无效 URL 的任务");
@@ -385,25 +457,39 @@ impl Engine {
                 tracing::warn!(id = rec.id.0, "忽略无效的请求头: {e}");
                 HeaderMap::new()
             });
+            // 一条无法通过校验的 FTP 记录只影响它自己：保留在列表里并标记失败，其余历史照常恢复。
+            let mut invalid_ftp = None;
             let ftp_options = if is_ftp(&url) {
-                Some(rec.ftp_options.unwrap_or(FtpTaskOptions::for_url(url.as_str())?))
+                let options = match rec.ftp_options {
+                    Some(options) => options,
+                    None => FtpTaskOptions::for_url(url.as_str()).unwrap_or_else(|error| {
+                        invalid_ftp = Some(error.to_string());
+                        FtpTaskOptions::default()
+                    }),
+                };
+                if invalid_ftp.is_none()
+                    && let Err(error) = options.validate(url.as_str())
+                {
+                    invalid_ftp = Some(error.to_string());
+                }
+                Some(options)
             } else {
                 None
             };
-            if let Some(options) = &ftp_options {
-                options.validate(url.as_str())?;
+            if let Some(error) = &invalid_ftp {
+                tracing::warn!(id = rec.id.0, "FTP 任务配置无效: {error}");
             }
-            let status = match rec.status {
-                status
-                    if status != TaskStatus::Completed
-                        && ftp_options.as_ref().is_some_and(|opts| opts.username.is_some()) =>
-                {
+            let status = match (rec.status, invalid_ftp) {
+                (TaskStatus::Completed, _) => TaskStatus::Completed,
+                (_, Some(error)) => TaskStatus::Failed(format!("FTP 任务配置无效: {error}")),
+                _ if ftp_options.as_ref().is_some_and(|opts| opts.username.is_some()) => {
                     TaskStatus::Failed(Error::FtpAuthenticationRequired.to_string())
                 }
-                TaskStatus::Completed => TaskStatus::Completed,
-                TaskStatus::FileConflict => TaskStatus::FileConflict,
-                TaskStatus::Failed(e) => TaskStatus::Failed(e),
-                status if status.is_active() && auto_resume => TaskStatus::Queued,
+                (TaskStatus::FileConflict, _) => TaskStatus::FileConflict,
+                (TaskStatus::Failed(e), _) => TaskStatus::Failed(e),
+                (status, _) if status.is_active() && (auto_resume || waiting_for_queue.contains(&rec.id)) => {
+                    TaskStatus::Queued
+                }
                 _ => TaskStatus::Paused,
             };
             let mut segments = rec.segments;
@@ -428,11 +514,12 @@ impl Engine {
                 ftp_credentials: Mutex::new(None),
                 conflict_resolution: Mutex::new(None),
                 conflict_target: Mutex::new(if status == TaskStatus::FileConflict {
-                    std::fs::symlink_metadata(rec.dir.join(&rec.file_name)).ok()
+                    crate::platform::FileStamp::of_path(&rec.dir.join(&rec.file_name)).ok()
                 } else {
                     None
                 }),
-                dir: rec.dir,
+                dir: Mutex::new(rec.dir),
+                route_base: Mutex::new(rec.route_base),
                 file_name: Mutex::new(rec.file_name),
                 part_file: AtomicBool::new(rec.part_file),
                 discard: AtomicBool::new(false),
@@ -444,6 +531,8 @@ impl Engine {
                 speed: AtomicU64::new(0),
                 resumable: AtomicBool::new(rec.resumable),
                 etag: Mutex::new(rec.etag),
+                entity: Mutex::default(),
+                entity_changed: AtomicBool::new(false),
                 segments: Mutex::new(segments),
                 created_at: from_unix(rec.created_at),
                 completed_at: Mutex::new(rec.completed_at.map(from_unix)),
@@ -470,6 +559,12 @@ impl Engine {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.inner.events.subscribe()
+    }
+
+    /// 设置按响应选保存目录的路由，只作用于带 [`AddOptions::route_base`] 且尚未开始下载的任务。
+    /// 没有路由时这些任务留在添加时的暂定目录。
+    pub fn set_destination_router(&self, router: Option<DestinationRouter>) {
+        *self.inner.destination_router.lock().unwrap() = router;
     }
 
     /// 启动时的配置；当前默认连接数请用 [`Self::connections`] 读取。
@@ -527,6 +622,21 @@ impl Engine {
             store.set_setting("file_conflict_policy", policy.as_str())?;
         }
         *current = policy;
+        Ok(())
+    }
+
+    /// 下载完成的文件是否写上“来自互联网”标记（Windows 的 `Zone.Identifier`），默认开启。
+    /// 其它系统没有对应机制，这个选项不起作用。
+    pub fn mark_of_the_web(&self) -> bool {
+        self.inner.mark_of_the_web.load(Ordering::Relaxed)
+    }
+
+    /// 持久化后对之后完成的下载生效；已经下载好的文件不受影响。
+    pub fn set_mark_of_the_web(&self, enabled: bool) -> Result<()> {
+        if let Some(store) = &self.inner.store {
+            store.set_setting(MARK_OF_THE_WEB_KEY, if enabled { "1" } else { "0" })?;
+        }
+        self.inner.mark_of_the_web.store(enabled, Ordering::Relaxed);
         Ok(())
     }
 
@@ -629,6 +739,8 @@ impl Engine {
             return Err(Error::InvalidTaskUpdate("文件名必须是单个非空名称，不能包含路径".into()));
         }
         let file_name = opts.file_name.map(|name| sanitize_file_name(&name)).unwrap_or_default();
+        // 名字是调用方定的，目录也就按它定好了，不再按响应改。
+        let route_base = opts.route_base.filter(|_| !user_named);
         let mut tasks = self.inner.tasks.lock().unwrap();
         self.require_admission()?;
         let mut queues = self.inner.queues.lock().unwrap();
@@ -657,6 +769,7 @@ impl Engine {
                     sync_state: Default::default(),
                     ftp_options: ftp_options.clone(),
                     part_file: false,
+                    route_base: route_base.clone(),
                 },
                 queue,
             )?,
@@ -678,7 +791,8 @@ impl Engine {
             ftp_credentials: Mutex::new(ftp_credentials),
             conflict_resolution: Mutex::new(None),
             conflict_target: Mutex::new(None),
-            dir: opts.dir,
+            dir: Mutex::new(opts.dir),
+            route_base: Mutex::new(route_base),
             user_named,
             file_name: Mutex::new(file_name),
             part_file: AtomicBool::new(false),
@@ -690,6 +804,8 @@ impl Engine {
             speed: AtomicU64::new(0),
             resumable: AtomicBool::new(false),
             etag: Mutex::new(None),
+            entity: Mutex::default(),
+            entity_changed: AtomicBool::new(false),
             segments: Mutex::new(SegmentMap::default()),
             created_at,
             completed_at: Mutex::new(None),
@@ -801,14 +917,20 @@ impl Engine {
         self.inner.queue_wake.notify_one();
         // 等待同名处理的任务尚未拥有目标；覆盖下载的区段属于临时文件，
         // 发布成功之前也不能据此删除目标上的用户原件。
-        let publication_unresolved = {
+        let (publication_unresolved, published) = {
             let state = entry.shared.sync_state.lock().unwrap();
-            state.overwrite || state.recovery_path.is_some()
+            (state.overwrite || state.recovery_path.is_some(), state.baseline.is_some())
         };
+        let status = entry.shared.status();
+        // 已发布并留有完成指纹的目标是用户的成品：同步排队、进行、暂停或失败期间，写入路径仍指向它，
+        // 但此时的“删除已下载部分”只针对同步自己的暂存文件（由运行退出时清理），不能删成品。
+        // 只有任务处于已完成状态时的显式删除才作用于成品文件。
+        let published_target_kept = published && status != TaskStatus::Completed;
         // `.swoop` 临时文件只由本任务以 create_new 创建，任何状态下都归它所有。
         let owns_target = entry.shared.part_file.load(Ordering::Relaxed)
-            || (entry.shared.status() != TaskStatus::FileConflict
+            || (status != TaskStatus::FileConflict
                 && !publication_unresolved
+                && !published_target_kept
                 && !entry.shared.segments.lock().unwrap().segments.is_empty());
         if delete_file && owns_target {
             // 运行中的 worker 仍持有句柄：Unix 照常删除，Windows 的 std 句柄允许共享删除。
@@ -866,7 +988,10 @@ impl Engine {
         rec.url = url.to_string();
         rec.headers = headers.clone();
         rec.ftp_options = if is_ftp(&url) {
-            let mut options = rec.ftp_options.unwrap_or(FtpTaskOptions::for_url(url.as_str())?);
+            let mut options = match rec.ftp_options {
+                Some(options) => options,
+                None => FtpTaskOptions::for_url(url.as_str())?,
+            };
             if url.scheme() == "ftps" {
                 options.tls = crate::FtpTlsMode::Implicit;
             }
@@ -897,7 +1022,8 @@ impl Engine {
             ftp_credentials: Mutex::new(credentials),
             conflict_resolution: Mutex::new(None),
             conflict_target: Mutex::new(None),
-            dir: rec.dir,
+            dir: Mutex::new(rec.dir),
+            route_base: Mutex::new(rec.route_base),
             file_name: Mutex::new(rec.file_name),
             part_file: AtomicBool::new(rec.part_file),
             discard: AtomicBool::new(false),
@@ -909,6 +1035,8 @@ impl Engine {
             speed: AtomicU64::new(0),
             resumable: AtomicBool::new(rec.resumable),
             etag: Mutex::new(rec.etag),
+            entity: Mutex::default(),
+            entity_changed: AtomicBool::new(false),
             segments: Mutex::new(rec.segments),
             created_at: from_unix(rec.created_at),
             completed_at: Mutex::new(rec.completed_at.map(from_unix)),
@@ -961,7 +1089,7 @@ fn snapshot_of(s: &TaskShared) -> TaskSnapshot {
     // 注意：不要在结构体字面量里直接 lock()，临时守卫会活到整个表达式结束，
     // 再调用 path() 去锁同一把锁就会自锁死。先取出来再组装。
     let file_name = s.file_name.lock().unwrap().clone();
-    let path = s.dir.join(&file_name);
+    let path = s.dir.lock().unwrap().join(&file_name);
     let completed_at = *s.completed_at.lock().unwrap();
     let map = s.segments.lock().unwrap();
     TaskSnapshot {
@@ -993,7 +1121,8 @@ fn record_of(s: &TaskShared) -> TaskRecord {
     TaskRecord {
         id: s.id,
         url: s.url.to_string(),
-        dir: s.dir.clone(),
+        dir: s.dir(),
+        route_base: s.route_base.lock().unwrap().clone(),
         file_name,
         user_named: s.user_named,
         total: s.total(),
@@ -1140,6 +1269,8 @@ fn spawn_run(inner: Arc<Inner>, shared: Arc<TaskShared>, cancel: CancellationTok
                 }
             }
         }
+        // 运行期间磁盘上的流量账本是成批预留或定期落盘的，这里对齐到准确用量。
+        inner.quota.flush();
         // 下载中被移除：取消前刚创建或仍在写的临时文件，等运行退出、句柄关闭后再删一次。
         if shared.discard.load(Ordering::Relaxed) && shared.part_file.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(shared.write_path());
@@ -1172,10 +1303,10 @@ async fn run_task(
 ) -> Result<()> {
     let id = shared.id;
     let RunTarget { file: target, info, staging: sync_download } = target;
+    // 调用方进入探测时已经发过状态事件，这里只确认运行没有被暂停或接管。
     if !shared.set_run_status(generation, TaskStatus::Probing) {
         return Err(Error::Cancelled);
     }
-    let _ = inner.events.send(Event::Changed(id));
 
     tracing::info!(task = id.0, size = ?info.size, resumable = info.resumable, name = %info.file_name, "探测完成");
 
@@ -1183,14 +1314,15 @@ async fn run_task(
     let file = match target {
         Some(file) => file,
         None => {
-            std::fs::create_dir_all(&shared.dir)?;
+            let dir = shared.dir();
+            std::fs::create_dir_all(&dir)?;
             let map = shared.segments.lock().unwrap();
             let name = shared.file_name.lock().unwrap();
             if name.contains(['/', '\\']) {
                 return Err(Error::InvalidTaskUpdate("文件名不能包含路径".into()));
             }
             {
-                let path = shared.dir.join(&*name);
+                let path = dir.join(&*name);
                 let file = if shared.part_file.load(Ordering::Relaxed) {
                     match open_resume_file(&part_path(&path)) {
                         // 改名完成、记录落盘前退出：数据已经在目标文件上。
@@ -1208,7 +1340,10 @@ async fn run_task(
                 let size = file.metadata()?.len();
                 let required =
                     map.segments.iter().filter(|s| s.pos > 0).map(|s| s.start.saturating_add(s.pos)).max().unwrap_or(0);
-                if size < required || shared.total().is_some_and(|total| size != total) {
+                // 文件短于已记录的进度说明数据丢了，长于总大小说明不是这份下载，两者都不能续传。
+                // 介于两者之间是预分配没做完（磁盘满、文件系统不支持大文件或预分配前退出），
+                // 已记录的字节都还在，下面按总大小重新扩容即可。
+                if size < required || shared.total().is_some_and(|total| size > total) {
                     return Err(Error::InvalidTaskUpdate("续传文件大小已变化，请重新添加下载".into()));
                 }
                 file
@@ -1219,9 +1354,15 @@ async fn run_task(
     // 规划新实体会更新续传字段；写库失败时恢复它们，防止下一次重试将旧片段
     // 误认成新实体，或因失败规划的新大小而拒绝原本仍有效的本地文件。
     let previous = record_of(shared);
+    // 上一次运行中途发现远端换了版本：旧片段来自哪个版本已不可信，这一次单连接整体下载。
+    let restart_after_change = shared.entity_changed.swap(false, Ordering::Relaxed);
+    let connections = if restart_after_change { 1 } else { connections };
     // 续传校验：ETag 或大小变了，说明远端文件已更新，丢弃旧进度
     {
         let mut map = shared.segments.lock().unwrap();
+        if restart_after_change {
+            *map = SegmentMap::default();
+        }
         if !map.segments.is_empty() {
             let old_etag = shared.etag.lock().unwrap().clone();
             let etag_changed = matches!((&old_etag, &info.etag), (Some(a), Some(b)) if a != b);
@@ -1237,6 +1378,8 @@ async fn run_task(
         }
     }
     *shared.etag.lock().unwrap() = info.etag.clone();
+    *shared.entity.lock().unwrap() =
+        EntityValidators { etag: info.etag.clone(), last_modified: info.last_modified.clone() };
     shared.source_changed.store(false, Ordering::Relaxed);
     shared.total.store(info.size.unwrap_or(0), Ordering::Relaxed);
     shared.resumable.store(info.resumable, Ordering::Relaxed);
@@ -1273,13 +1416,22 @@ async fn run_task(
         shared.downloaded.store(previous.downloaded, Ordering::Relaxed);
         shared.resumable.store(previous.resumable, Ordering::Relaxed);
         shared.source_changed.store(previous.source_changed, Ordering::Relaxed);
+        shared.entity_changed.store(restart_after_change, Ordering::Relaxed);
         return Err(error);
     }
     if !sync_download
         && let Some(size) = info.size
         && file.metadata()?.len() != size
     {
-        file.set_len(size)?;
+        // 各连接从自己的区段起点写入；Windows 上先标成稀疏文件，高位写入才不用同步补零前面的空洞。
+        // 不支持稀疏文件的卷（FAT32、exFAT）照旧整块预分配。
+        if let Err(error) = crate::platform::set_sparse(&file, true) {
+            tracing::debug!(task = id.0, "无法使用稀疏文件，按普通方式预分配: {error}");
+        }
+        // 失败原因（磁盘空间不足、FAT32 单文件 4 GB 上限等）原样带给用户；腾出空间后可直接继续。
+        file.set_len(size).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("无法为下载预留 {size} 字节的磁盘空间: {error}"))
+        })?;
     } else if info.size.is_none() && shared.downloaded.load(Ordering::Relaxed) == 0 {
         // 新的未知大小实体可能比旧文件更短，不能在最终结果后残留旧尾部。
         file.set_len(0)?;
@@ -1291,36 +1443,62 @@ async fn run_task(
     }
     let _ = inner.events.send(Event::Changed(id));
 
-    let workers = if info.resumable && info.size.is_some() { connections } else { 1 };
-    let mut set = JoinSet::new();
-    for _ in 0..workers {
-        set.spawn(worker(inner.clone(), shared.clone(), file.clone(), cancel.clone(), network.clone()));
-    }
-    let ticker = inner.handle.spawn(speed_ticker(inner.clone(), shared.clone(), cancel.clone()));
+    let mut workers = if info.resumable && info.size.is_some() { connections } else { 1 };
+    let mut range_fallback_used = false;
+    let result = loop {
+        // 一个 worker 出错只结束这一轮；任务自己的取消令牌留给暂停、移除和队列停止。
+        let round = cancel.child_token();
+        let mut set = JoinSet::new();
+        for _ in 0..workers {
+            set.spawn(worker(inner.clone(), shared.clone(), file.clone(), round.clone(), network.clone()));
+        }
+        let ticker = inner.handle.spawn(speed_ticker(inner.clone(), shared.clone(), round.clone()));
 
-    let mut result = Ok(());
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if result.is_ok() {
-                    result = Err(e);
+        let mut result = Ok(());
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if result.is_ok() {
+                        result = Err(e);
+                    }
+                    round.cancel();
                 }
-                cancel.cancel();
-            }
-            Err(e) => {
-                if result.is_ok() {
-                    result = Err(Error::Internal(format!("worker panic: {e}")));
+                Err(e) => {
+                    if result.is_ok() {
+                        result = Err(Error::Internal(format!("worker panic: {e}")));
+                    }
+                    round.cancel();
                 }
-                cancel.cancel();
             }
         }
-    }
-    ticker.abort();
+        ticker.abort();
+        if !matches!(result, Err(Error::RangeNotSupported)) || range_fallback_used || cancel.is_cancelled() {
+            break result;
+        }
+        // 探测时答应了 Range，下载区段时却整体返回 200（多见于动态脚本和部分代理）：
+        // 丢弃已写的片段，改成不带 Range 的单连接从头下载一次。
+        range_fallback_used = true;
+        workers = 1;
+        tracing::info!(task = id.0, "服务器未按 Range 返回区段，改用单连接整体下载");
+        shared.resumable.store(false, Ordering::Relaxed);
+        *shared.segments.lock().unwrap() = match info.size {
+            Some(size) => SegmentMap::single_known(size),
+            None => SegmentMap::single_unknown(),
+        };
+        shared.downloaded.store(0, Ordering::Relaxed);
+        if let Some(store) = &inner.store {
+            store.save_task(&record_of(shared))?;
+        }
+    };
 
     result?;
     if !shared.segments.lock().unwrap().all_done() {
         return Err(Error::Incomplete);
+    }
+    if !sync_download {
+        // 写满后不再有空洞，交给用户的是普通文件；失败只是留着稀疏属性，不影响内容。
+        let _ = crate::platform::set_sparse(&file, false);
     }
     file.sync_all()?;
     if let Some(total) = shared.total() {
@@ -1372,15 +1550,17 @@ async fn download_segment(
         return ftp::download(inner, shared, file, idx, cancel, ftp).await;
     }
     let resumable = shared.resumable.load(Ordering::Relaxed);
-    let (start, end) = {
+    let (start, end, whole_file) = {
         let mut map = shared.segments.lock().unwrap();
+        let only_segment = map.segments.len() == 1;
         let s = &mut map.segments[idx];
         if !resumable && s.pos > 0 {
             // 非 Range 重试得到的是完整响应，不能接到上次失败位置后面。
             s.pos = 0;
             shared.downloaded.store(0, Ordering::Relaxed);
         }
-        (s.start + s.pos, s.end)
+        // 这一个响应从第 0 字节起提供整个文件，文件里没有别的响应写入的数据。
+        (s.start + s.pos, s.end, only_segment && s.start == 0 && s.pos == 0)
     };
     if end != u64::MAX && start >= end {
         shared.segments.lock().unwrap().segments[idx].state = SegmentState::Done;
@@ -1411,8 +1591,9 @@ async fn download_segment(
     if !status.is_success() {
         return Err(Error::Http(status.as_u16()));
     }
+    let sync_pending = sync_probe.is_some() && shared.sync_state.lock().unwrap().pending;
     if let Some(info) = &sync_probe {
-        if shared.sync_state.lock().unwrap().pending {
+        if sync_pending {
             sync::validate_response(info, &resp, start, end)?;
         } else if !sync::validators_match(info, &resp)
             && let Some(probe) = shared.sync_probe.lock().unwrap().as_mut()
@@ -1424,6 +1605,9 @@ async fn download_segment(
     // 要求了 Range 却拿到 200：从 0 开始的区段可以当整段用，其他位置则无法续传
     if resumable && status != StatusCode::PARTIAL_CONTENT && start != 0 {
         return Err(Error::RangeNotSupported);
+    }
+    if !sync_pending {
+        check_segment_response(shared, &resp, start, resumable, whole_file)?;
     }
 
     let mut pos = start;
@@ -1448,7 +1632,8 @@ async fn download_segment(
     let mut map = shared.segments.lock().unwrap();
     let seg = &mut map.segments[idx];
     if seg.end == u64::MAX {
-        // 流式结束：此时才知道总大小
+        // 流式结束：此时才知道总大小。上一次失败的尝试可能写得更长，按本次实际长度截断。
+        file.set_len(pos)?;
         seg.end = pos;
         shared.total.store(pos, Ordering::Relaxed);
     }
@@ -1458,6 +1643,50 @@ async fn download_segment(
     } else {
         Err(Error::ShortRead)
     }
+}
+
+/// 写入前确认这个响应就是所请求的那一段、且来自本次运行认定的那一份远端文件。
+/// 多连接下载把多个响应拼进同一个文件，任何一个响应错位或换了版本，结果都是静默损坏。
+fn check_segment_response(
+    shared: &TaskShared,
+    response: &crate::network::NetworkResponse,
+    start: u64,
+    ranged: bool,
+    whole_file: bool,
+) -> Result<()> {
+    let headers = response.headers();
+    let partial = response.status() == StatusCode::PARTIAL_CONTENT;
+    if partial {
+        // 206 必须说明自己是哪一段；没有请求 Range 却返回 206，或起点不是请求的位置，都不能写入。
+        match crate::probe::content_range_bounds(headers) {
+            Some((first, _)) if ranged && first == start => {}
+            _ => return Err(Error::RangeMismatch),
+        }
+    }
+    let changed = || {
+        shared.entity_changed.store(true, Ordering::Relaxed);
+        // 重启后内存标记不在了：让下一次探测必须以强 ETag 和大小重新证明旧片段可用。
+        shared.source_changed.store(true, Ordering::Relaxed);
+        Error::RemoteChanged
+    };
+    let response_total =
+        if partial { crate::probe::content_range_total(headers) } else { response.content_length() };
+    if let (Some(expected), Some(actual)) = (shared.total(), response_total)
+        && expected != actual
+    {
+        return Err(changed());
+    }
+    let actual = EntityValidators::of(headers);
+    let mut entity = shared.entity.lock().unwrap();
+    if entity.differs_from(&actual) {
+        if !whole_file {
+            return Err(changed());
+        }
+        // 整个文件只来自这一个响应，不存在拼接：以它为准，之后的重试也必须与它一致。
+        *shared.etag.lock().unwrap() = actual.etag.clone();
+        *entity = actual;
+    }
+    Ok(())
 }
 
 /// 协议共享的实际写入计费路径；等待期间不提前持久化尚未写入的字节。
@@ -1550,7 +1779,6 @@ async fn speed_ticker(inner: Arc<Inner>, shared: Arc<TaskShared>, cancel: Cancel
         shared.set_speed(ewma);
         last_bytes = bytes;
         last_t = now;
-        let _ = inner.events.send(Event::Changed(shared.id));
 
         tick += 1;
         if !tick.is_multiple_of(4) {
@@ -1565,5 +1793,26 @@ async fn speed_ticker(inner: Arc<Inner>, shared: Arc<TaskShared>, cancel: Cancel
                 tracing::warn!(task = shared.id.0, "刷新进度失败: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EntityValidators;
+
+    fn entity(etag: Option<&str>, last_modified: Option<&str>) -> EntityValidators {
+        EntityValidators { etag: etag.map(str::to_owned), last_modified: last_modified.map(str::to_owned) }
+    }
+
+    #[test]
+    fn only_a_present_and_different_validator_marks_another_version() {
+        let probed = entity(Some("\"v1\""), Some("Sun, 11 Oct 2026 12:00:00 GMT"));
+        assert!(!probed.differs_from(&entity(Some("\"v1\""), None)));
+        assert!(!probed.differs_from(&entity(Some("W/\"v1\""), None)), "弱 ETag 与强 ETag 指同一份内容");
+        assert!(probed.differs_from(&entity(Some("\"v2\""), Some("Sun, 11 Oct 2026 12:00:00 GMT"))));
+        assert!(!probed.differs_from(&entity(Some("\"v1\""), Some("Sun, 11 Oct 2026 12:00:01 GMT"))), "ETag 优先");
+        assert!(probed.differs_from(&entity(None, Some("Sun, 11 Oct 2026 12:00:01 GMT"))));
+        assert!(!probed.differs_from(&entity(None, None)), "缺失的验证器不能证明版本变化");
+        assert!(!entity(None, None).differs_from(&entity(Some("\"v2\""), None)));
     }
 }

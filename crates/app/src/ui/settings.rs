@@ -274,6 +274,22 @@ impl SwoopApp {
                 Some(swoop_i18n::tr!("上次未完成的任务在启动后立即续传")),
                 |ui| changes.dirty |= toggle(ui, &p, &mut self.auto_resume).changed(),
             );
+            if cfg!(windows) {
+                dialog::row(
+                    ui,
+                    &p,
+                    swoop_i18n::tr!("标记文件来自互联网"),
+                    Some(swoop_i18n::tr!("打开下载的文件前由 Windows 提醒")),
+                    |ui| {
+                        let mut enabled = self.engine.mark_of_the_web();
+                        if toggle(ui, &p, &mut enabled).changed()
+                            && let Err(error) = self.engine.set_mark_of_the_web(enabled)
+                        {
+                            self.toasts.push_error(swoop_i18n::tr!("设置未保存"), error.to_string());
+                        }
+                    },
+                );
+            }
             dialog::row(
                 ui,
                 &p,

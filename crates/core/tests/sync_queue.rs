@@ -311,7 +311,72 @@ async fn cancel_and_user_edit_during_download_preserve_existing_target() {
     assert_eq!(server.probes.load(Ordering::SeqCst), before, "edited file rejected before network");
 }
 
-#[cfg(unix)]
+/// 界面对未完成的任务一律“移除并删除已下载部分”；同步期间这只能清掉暂存文件，不能删已发布的成品。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_task_with_delete_during_or_after_sync_keeps_the_published_file() {
+    for state in ["running", "queued", "paused", "failed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start();
+        let engine = engine(None, clock());
+        let id = downloaded(&engine, &server, dir.path()).await;
+        let path = engine.snapshot_one(id).unwrap().path;
+        let mut changed = Response::version(2);
+        changed.delay = Duration::from_millis(20);
+        server.set(changed);
+        engine.sync_queue(MAIN_QUEUE_ID).unwrap();
+        transferring(&engine, id).await;
+        let mut expected = vec![1; 65536];
+        match state {
+            "queued" => engine.stop_queue(MAIN_QUEUE_ID).unwrap(),
+            "paused" => engine.pause(id).unwrap(),
+            "failed" => {
+                expected = vec![8; 65536];
+                std::fs::write(&path, &expected).unwrap();
+            }
+            _ => {}
+        }
+        if state != "running" {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                while engine.queues()[0].active_count != 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let status = engine.snapshot_one(id).unwrap().status;
+            match state {
+                "queued" => assert_eq!(status, TaskStatus::Queued),
+                "paused" => assert_eq!(status, TaskStatus::Paused),
+                _ => assert!(matches!(status, TaskStatus::Failed(_)), "{status:?}"),
+            }
+        }
+        engine.remove(id, true).unwrap();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while engine.queues()[0].active_count != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(engine.snapshot_one(id).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), expected, "{state}");
+        assert_no_temps(dir.path());
+    }
+}
+
+/// 建一个指向文件的符号链接。Windows 上需要管理员权限或开发者模式，没有时返回 false。
+fn symlink_file(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).unwrap();
+        true
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn symlink_destination_is_never_followed_or_replaced() {
     let dir = tempfile::tempdir().unwrap();
@@ -322,12 +387,41 @@ async fn symlink_destination_is_never_followed_or_replaced() {
     let other = dir.path().join("user.bin");
     std::fs::write(&other, vec![1; 65536]).unwrap();
     std::fs::remove_file(&path).unwrap();
-    std::os::unix::fs::symlink(&other, &path).unwrap();
+    if !symlink_file(&other, &path) {
+        return;
+    }
     server.set(Response::version(2));
     engine.sync_queue(MAIN_QUEUE_ID).unwrap();
     assert!(matches!(idle(&engine, id).await, TaskStatus::Failed(_)));
     assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
     assert_eq!(std::fs::read(other).unwrap(), vec![1; 65536]);
+}
+
+/// 下载目录被换成指向别处的目录联接，联接那头还放着一份内容相同的同名文件：
+/// 只有规范路径能认出它不是任务自己的文件，同步不得替换它。目录联接不需要特权，Windows 上总能验证。
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_junction_swapped_in_for_the_download_folder_is_never_followed() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("downloads");
+    std::fs::create_dir(&dir).unwrap();
+    let server = Server::start();
+    let engine = engine(None, clock());
+    let id = downloaded(&engine, &server, &dir).await;
+    let path = engine.snapshot_one(id).unwrap().path;
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let lookalike = outside.join(path.file_name().unwrap());
+    std::fs::copy(&path, &lookalike).unwrap();
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&dir).arg(&outside).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    assert_eq!(std::fs::read(&path).unwrap(), vec![1; 65536], "经联接能读到那份同名文件");
+    server.set(Response::version(2));
+    engine.sync_queue(MAIN_QUEUE_ID).unwrap();
+    assert!(matches!(idle(&engine, id).await, TaskStatus::Failed(_)));
+    assert_eq!(std::fs::read(&lookalike).unwrap(), vec![1; 65536]);
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "联接那头不留任何临时文件");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

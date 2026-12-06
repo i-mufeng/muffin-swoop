@@ -28,6 +28,10 @@ pub enum Error {
     HtmlInsteadOfFile(String),
     #[error("服务器不支持断点续传（Range 请求返回了 200）")]
     RangeNotSupported,
+    #[error("服务器返回的数据范围与请求的不一致，已停止写入")]
+    RangeMismatch,
+    #[error("下载期间远端文件发生了变化；重新开始任务会按新版本从头下载")]
+    RemoteChanged,
     #[error("服务器提前关闭了连接")]
     ShortRead,
     #[error("下载未完成")]

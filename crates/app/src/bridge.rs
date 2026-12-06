@@ -259,7 +259,7 @@ impl Bridge {
         let shared = self.shared.clone();
         Arc::new(move |url, name| {
             let directory = shared.dir.lock().unwrap().clone();
-            shared.categories.lock().unwrap().target(&directory, url, name)
+            shared.categories.lock().unwrap().placement(&directory, url, name)
         })
     }
 }
@@ -475,7 +475,9 @@ async fn post_task(shared: &Shared, req: Request<Incoming>) -> Response<Full<Byt
             let dir = shared.dir.lock().unwrap().clone();
             let dir = shared.categories.lock().unwrap().target(&dir, &task.url, Some(&info.file_name));
             // 复用刚才的探测，少请求一次：一次性/限次链接经不起反复请求
-            match shared.engine.add_probed(AddOptions { url: task.url, dir, file_name: None, headers }, info.clone()) {
+            // 目录已经按探测到的文件名选好，不需要引擎再归类
+            let options = AddOptions { url: task.url, dir, headers, ..Default::default() };
+            match shared.engine.add_probed(options, info.clone()) {
                 Ok(id) => {
                     shared.emit(BridgeEvent::Added { id, file_name: info.file_name.clone() });
                     reply(StatusCode::OK, json!({ "id": id.0, "file_name": info.file_name, "size": info.size }))

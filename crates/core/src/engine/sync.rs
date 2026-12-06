@@ -9,11 +9,13 @@ use reqwest::header;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use crate::platform::{FileStamp, canonicalize, simplified};
 use crate::probe::{ProbeInfo, content_range_total};
 use crate::segment::{SegmentMap, SegmentState};
 use crate::sync::{SyncBaseline, strong_etag};
 use crate::util::{
-    MAX_NUMBERED, numbered_name, open_resume_file, part_path, rename_noclobber, reserve_file, sanitize_file_name,
+    MAX_NUMBERED, numbered_name, open_resume_file, part_name_taken, part_path, rename_noclobber, reserve_file,
+    sanitize_file_name,
 };
 use crate::{Error, FileConflictPolicy, Result, TaskStatus};
 
@@ -23,22 +25,27 @@ struct Fingerprint {
     canonical_path: PathBuf,
     sha256: String,
     size: u64,
-    metadata: std::fs::Metadata,
+    stamp: FileStamp,
 }
 
 /// 不跟随目标符号链接；父目录重定向后规范路径也必须仍匹配。
 fn regular_path(path: &Path) -> Result<PathBuf> {
     let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+    if !metadata.file_type().is_file() || crate::platform::is_link(path)? {
         return Err(Error::UnsafeSync("目标不是普通文件或已变成符号链接".into()));
     }
-    Ok(std::fs::canonicalize(path)?)
+    Ok(canonicalize(path)?)
+}
+
+/// 旧记录里的规范路径可能是 Windows 的 `\\?\` 逐字写法，比较前统一成普通写法。
+fn same_location(a: &Path, b: &Path) -> bool {
+    simplified(a) == simplified(b)
 }
 
 fn fingerprint_sync(path: &Path, cancel: &CancellationToken) -> Result<Fingerprint> {
     let canonical_path = regular_path(path)?;
     let mut file = File::open(path)?;
-    let before = file.metadata()?;
+    let before = FileStamp::of_file(&file)?;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     let mut size = 0u64;
@@ -53,32 +60,11 @@ fn fingerprint_sync(path: &Path, cancel: &CancellationToken) -> Result<Fingerpri
         size += read as u64;
         hash.update(&buffer[..read]);
     }
-    let after = std::fs::metadata(path)?;
-    if regular_path(path)? != canonical_path || before.len() != size || !same_metadata(&before, &after)? {
+    let after = FileStamp::of_path(path)?;
+    if regular_path(path)? != canonical_path || before.len() != size || !before.unchanged(&after) {
         return Err(Error::UnsafeSync("校验过程中目标文件已被修改或替换".into()));
     }
-    Ok(Fingerprint { canonical_path, sha256: format!("{:x}", hash.finalize()), size, metadata: after })
-}
-
-fn same_metadata(before: &std::fs::Metadata, after: &std::fs::Metadata) -> Result<bool> {
-    if before.len() != after.len()
-        || before.modified()? != after.modified()?
-        || before.created().ok() != after.created().ok()
-    {
-        return Ok(false);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if before.dev() != after.dev()
-            || before.ino() != after.ino()
-            || before.ctime() != after.ctime()
-            || before.ctime_nsec() != after.ctime_nsec()
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(Fingerprint { canonical_path, sha256: format!("{:x}", hash.finalize()), size, stamp: after })
 }
 
 async fn fingerprint(path: PathBuf, cancel: CancellationToken) -> Result<Fingerprint> {
@@ -88,15 +74,17 @@ async fn fingerprint(path: PathBuf, cancel: CancellationToken) -> Result<Fingerp
 }
 
 fn matches_fingerprint(actual: &Fingerprint, baseline: &SyncBaseline) -> bool {
-    actual.canonical_path == baseline.canonical_path && actual.sha256 == baseline.sha256 && actual.size == baseline.size
+    same_location(&actual.canonical_path, &baseline.canonical_path)
+        && actual.sha256 == baseline.sha256
+        && actual.size == baseline.size
 }
 
-async fn verify(path: PathBuf, baseline: &SyncBaseline, cancel: CancellationToken) -> Result<std::fs::Metadata> {
+async fn verify(path: PathBuf, baseline: &SyncBaseline, cancel: CancellationToken) -> Result<FileStamp> {
     let actual = fingerprint(path, cancel).await?;
     if !matches_fingerprint(&actual, baseline) {
         return Err(Error::UnsafeSync("本地文件已修改或不再属于此任务，已保留原文件".into()));
     }
-    Ok(actual.metadata)
+    Ok(actual.stamp)
 }
 
 fn request_fingerprint(shared: &TaskShared) -> String {
@@ -147,7 +135,7 @@ pub(super) fn check_unfinished_owner(
     shared: &TaskShared,
     path: &Path,
 ) -> Result<()> {
-    let canonical = match std::fs::canonicalize(path) {
+    let canonical = match canonicalize(path) {
         Ok(path) => path,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -157,12 +145,32 @@ pub(super) fn check_unfinished_owner(
         if other.id != shared.id
             && other.status() != TaskStatus::Completed
             && !other.segments.lock().unwrap().segments.is_empty()
-            && std::fs::canonicalize(other.path()).ok().as_ref() == Some(&canonical)
+            && canonicalize(&other.path()).ok().as_ref() == Some(&canonical)
         {
             return Err(Error::InvalidTaskUpdate("同名文件属于另一个未完成任务，请重命名或先移除该任务记录".into()));
         }
     }
     Ok(())
+}
+
+/// 带 `route_base` 的任务在第一次确定目标前按探测结果选一次保存目录。选定后清掉 `route_base`，
+/// 随任务记录落盘：之后的重试、续传和同名决定都留在这个目录，已写的临时文件不会被留在别处。
+fn route_destination(inner: &Inner, shared: &TaskShared, info: &ProbeInfo, file_name: &str) {
+    let Some(base) = shared.route_base.lock().unwrap().take() else {
+        return;
+    };
+    let router = inner.destination_router.lock().unwrap().clone();
+    let routed = router.and_then(|route| {
+        route(&super::RouteInput {
+            url: &shared.url,
+            file_name,
+            content_type: info.content_type.as_deref(),
+            base: &base,
+        })
+    });
+    if let Some(dir) = routed {
+        *shared.dir.lock().unwrap() = dir;
+    }
 }
 
 async fn prepare_destination(
@@ -174,7 +182,6 @@ async fn prepare_destination(
     if !shared.segments.lock().unwrap().segments.is_empty() {
         return Ok(Destination::Ready(None, inner.target_registry.reserve(&shared.path())?));
     }
-    std::fs::create_dir_all(&shared.dir)?;
     let name = {
         let mut name = shared.file_name.lock().unwrap();
         if name.contains(['/', '\\']) {
@@ -183,10 +190,14 @@ async fn prepare_destination(
         *name = sanitize_file_name(if name.is_empty() { &info.file_name } else { &name });
         name.clone()
     };
+    // 目录先按响应选定，同名处理和目标占用都针对最终目录。
+    route_destination(inner, shared, info, &name);
+    let dir = shared.dir();
+    std::fs::create_dir_all(&dir)?;
     let decision = shared.conflict_resolution.lock().unwrap().take();
     let policy = decision.unwrap_or_else(|| *inner.file_conflict_policy.lock().unwrap());
     if policy == FileConflictPolicy::Rename {
-        let (name, file, lease) = reserve_file(&shared.dir, &name, &inner.target_registry)?;
+        let (name, file, lease) = reserve_file(&dir, &name, &inner.target_registry)?;
         *shared.file_name.lock().unwrap() = name;
         shared.part_file.store(true, Ordering::Relaxed);
         return Ok(Destination::Ready(Some(file), lease));
@@ -216,8 +227,8 @@ async fn prepare_destination(
                     return Ok(Destination::Ready(Some(file), lease));
                 }
                 // 只是另一个未完成任务的临时文件，不算同名文件：顺延编号。
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let (name, file, lease) = reserve_file(&shared.dir, &name, &inner.target_registry)?;
+                Err(error) if part_name_taken(&error, &part) => {
+                    let (name, file, lease) = reserve_file(&dir, &name, &inner.target_registry)?;
                     *shared.file_name.lock().unwrap() = name;
                     shared.part_file.store(true, Ordering::Relaxed);
                     return Ok(Destination::Ready(Some(file), lease));
@@ -227,17 +238,12 @@ async fn prepare_destination(
         }
         Err(error) => return Err(error.into()),
     }
-    let current = std::fs::symlink_metadata(&path)?;
+    let current = FileStamp::of_path(&path)?;
     if policy == FileConflictPolicy::Skip {
         return Err(Error::FileSkipped);
     }
     let changed_since_question = decision == Some(FileConflictPolicy::Overwrite)
-        && shared
-            .conflict_target
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|previous| !same_metadata(previous, &current).unwrap_or(false));
+        && shared.conflict_target.lock().unwrap().as_ref().is_some_and(|previous| !previous.unchanged(&current));
     if policy == FileConflictPolicy::Ask || changed_since_question {
         *shared.conflict_target.lock().unwrap() = Some(current);
         return Err(Error::FileConflict);
@@ -249,8 +255,8 @@ async fn prepare_destination(
         });
     }
     let actual = fingerprint(path, cancel.clone()).await?;
-    if !same_metadata(&current, &actual.metadata)? {
-        *shared.conflict_target.lock().unwrap() = Some(actual.metadata);
+    if !current.unchanged(&actual.stamp) {
+        *shared.conflict_target.lock().unwrap() = Some(actual.stamp);
         return Err(Error::FileConflict);
     }
     let state = crate::sync::SyncState {
@@ -279,6 +285,23 @@ async fn prepare_destination(
     Ok(Destination::Overwrite(lease))
 }
 
+/// 给下载结果写上“来自互联网”标记，来源取任务地址和请求头里的 Referer。
+/// 写不上（卷不支持附加数据流、文件只读）不影响下载结果。
+fn mark_origin(inner: &Inner, shared: &TaskShared, path: &Path) {
+    if !inner.mark_of_the_web.load(Ordering::Relaxed) {
+        return;
+    }
+    let referrer = shared
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
+        .and_then(|(_, value)| url::Url::parse(value).ok());
+    let content = crate::platform::zone_identifier(&shared.url, referrer.as_ref());
+    if let Err(error) = crate::platform::write_zone_identifier(path, &content) {
+        tracing::debug!(task = shared.id.0, "未能写入来源标记: {error}");
+    }
+}
+
 /// 下载完成后把 `.swoop` 改名为目标文件名。下载期间目标被别的程序占用时顺延编号，绝不覆盖。
 /// 原名的租约由调用方持有。
 fn publish_part(inner: &Inner, shared: &TaskShared) -> Result<()> {
@@ -289,10 +312,11 @@ fn publish_part(inner: &Inner, shared: &TaskShared) -> Result<()> {
         return Err(Error::Cancelled);
     }
     let part = shared.write_path();
+    let dir = shared.dir();
     let name = shared.file_name.lock().unwrap().clone();
     for n in 0..MAX_NUMBERED {
         let candidate = numbered_name(&name, n);
-        let target = shared.dir.join(&candidate);
+        let target = dir.join(&candidate);
         let _lease = if n == 0 {
             None
         } else {
@@ -356,7 +380,13 @@ pub(super) async fn run(
                 .await;
                 let verified_info = shared.sync_probe.lock().unwrap().take().unwrap_or(info);
                 downloaded?;
-                publish_part(inner, shared)?;
+                // 改名遇到文件被短暂占用时会等待重试，放到阻塞线程池里。
+                let (publish_inner, publish_shared) = (inner.clone(), shared.clone());
+                tokio::task::spawn_blocking(move || publish_part(&publish_inner, &publish_shared))
+                    .await
+                    .map_err(|error| Error::Internal(format!("文件发布线程失败: {error}")))??;
+                // 标记写在取指纹之前：写附加数据流会更新文件的变更时间。
+                mark_origin(inner, shared, &shared.path());
                 let actual = fingerprint(shared.path(), cancel.clone()).await?;
                 let baseline = SyncBaseline {
                     canonical_path: actual.canonical_path,
@@ -435,8 +465,7 @@ async fn run_sync(
     // 同步采用一个完整 GET，避免弱/缺失验证器时把不同版本拼在一起。
     // 普通下载保持多连接；同步仍使用同一队列槽位、任务限速、全局限速和额度账本。
     info.resumable = false;
-    let parent =
-        std::fs::canonicalize(shared.path().parent().ok_or_else(|| Error::UnsafeSync("目标目录无效".into()))?)?;
+    let parent = canonicalize(shared.path().parent().ok_or_else(|| Error::UnsafeSync("目标目录无效".into()))?)?;
     let temp = tempfile::Builder::new().prefix(".swoop-sync-").tempfile_in(&parent)?;
     *shared.segments.lock().unwrap() = SegmentMap::default();
     *shared.sync_probe.lock().unwrap() = Some(info.clone());
@@ -450,6 +479,8 @@ async fn run_sync(
         RunTarget { file: Some(temp.reopen()?), info: info.clone(), staging: true },
     )
     .await?;
+    // 新文件替换旧文件后旧标记不复存在，发布前给暂存文件写上；要赶在沿用原文件的只读属性之前。
+    mark_origin(inner, shared, temp.path());
     // 完整暂存文件再次读回，校验长度并为下一轮建立指纹。
     temp.as_file().set_permissions(std::fs::metadata(shared.path())?.permissions())?;
     let actual = fingerprint(temp.path().to_owned(), cancel.clone()).await?;
@@ -458,7 +489,7 @@ async fn run_sync(
     }
     let path = shared.path();
     let mut new_baseline = SyncBaseline {
-        canonical_path: baseline.canonical_path.clone(),
+        canonical_path: simplified(&baseline.canonical_path),
         sha256: actual.sha256.clone(),
         size: actual.size,
         url: shared.url.to_string(),
@@ -533,28 +564,11 @@ async fn run_sync(
     Ok(true)
 }
 
-fn same_moved_file(before: &std::fs::Metadata, after: &std::fs::Metadata) -> Result<bool> {
-    if before.len() != after.len()
-        || before.modified()? != after.modified()?
-        || before.created().ok() != after.created().ok()
-    {
-        return Ok(false);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if before.dev() != after.dev() || before.ino() != after.ino() {
-            return Ok(false);
-        }
-    }
-    Ok(after.is_file() && !after.file_type().is_symlink())
-}
-
 fn restore_recovery(path: &Path, recovery: &Path) -> Result<()> {
     let mut saved = tempfile::TempPath::try_from_path(recovery.to_owned())?;
     saved.disable_cleanup(true);
-    saved
-        .persist_noclobber(path)
+    // 失败时交还的仍是关闭了自动清理的同一个 TempPath：用户的原件留在恢复路径上。
+    crate::platform::persist_noclobber_retrying(saved, path, crate::platform::BUSY_RETRY)
         .map_err(|_| Error::UnsafeSync(format!("目标已被其它文件占用，原文件保留于 {}", recovery.display())))
 }
 
@@ -568,7 +582,7 @@ fn publish_checked<G>(
     path: &Path,
     recovery: &Path,
     baseline: &SyncBaseline,
-    verified: &std::fs::Metadata,
+    verified: &FileStamp,
     replacement: &Fingerprint,
     cancel: &CancellationToken,
     commit_guard: impl FnOnce() -> Result<G>,
@@ -576,35 +590,37 @@ fn publish_checked<G>(
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    if regular_path(path)? != baseline.canonical_path {
+    if !same_location(&regular_path(path)?, &baseline.canonical_path) {
         return Err(Error::UnsafeSync("发布前目标路径改变".into()));
     }
     // 原子捕获此刻真正位于目标路径的文件；不能在校验后无条件覆盖一个可能刚保存的新文件。
-    std::fs::rename(path, recovery)?;
+    // 原件正被播放器、杀毒软件等短暂占用时稍等再试；一直被占用则放弃这次替换，原件原地不动。
+    crate::platform::retry_busy(crate::platform::BUSY_RETRY, || std::fs::rename(path, recovery))?;
     let publish = (|| {
         let moved = fingerprint_sync(recovery, cancel)?;
         if moved.sha256 != baseline.sha256
             || moved.size != baseline.size
-            || !same_moved_file(verified, &moved.metadata)?
+            || !verified.same_file_moved(&moved.stamp)
         {
             return Err(Error::UnsafeSync("发布前原文件已被修改，已停止替换".into()));
         }
         if regular_path(&temporary)? != replacement.canonical_path
-            || !same_metadata(&replacement.metadata, &std::fs::symlink_metadata(&temporary)?)?
+            || !replacement.stamp.unchanged(&FileStamp::of_path(&temporary)?)
         {
             return Err(Error::UnsafeSync("暂存文件在校验后被修改或替换".into()));
         }
         let _guard = commit_guard()?;
         // 此时新出现的任何外部文件都获胜，不以回滚或发布覆盖它。
-        temporary.persist_noclobber(path).map_err(|error| Error::Io(error.error))?;
-        Ok(moved.metadata)
+        crate::platform::persist_noclobber_retrying(temporary, path, crate::platform::BUSY_RETRY_SHORT)
+            .map_err(|failed| Error::Io(failed.error))?;
+        Ok(moved.stamp)
     })();
     match publish {
         Ok(saved) => {
-            if !same_metadata(&saved, &std::fs::symlink_metadata(recovery)?)? {
+            if !saved.unchanged(&FileStamp::of_path(recovery)?) {
                 return Err(Error::UnsafeSync(format!("原文件在发布期间改变，恢复文件保留于 {}", recovery.display())));
             }
-            std::fs::remove_file(recovery)?;
+            crate::platform::retry_busy(crate::platform::BUSY_RETRY, || std::fs::remove_file(recovery))?;
             Ok(())
         }
         Err(error) => {
@@ -621,7 +637,11 @@ fn recover_publication(
     prepared: Option<&SyncBaseline>,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    if recovery.parent() != baseline.canonical_path.parent()
+    let same_parent = matches!(
+        (recovery.parent(), baseline.canonical_path.parent()),
+        (Some(saved), Some(owned)) if same_location(saved, owned)
+    );
+    if !same_parent
         || !recovery.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".swoop-recovery-"))
     {
         return Err(Error::UnsafeSync("恢复文件路径无效".into()));
@@ -763,7 +783,7 @@ mod publication_tests {
                 &path,
                 &saved,
                 &old,
-                &checked.metadata,
+                &checked.stamp,
                 &actual,
                 &CancellationToken::new(),
                 || Ok(())
@@ -785,7 +805,7 @@ mod publication_tests {
         let actual = fingerprint_sync(&temp, &CancellationToken::new()).unwrap();
         let saved = recovery(&parent);
         let result =
-            publish_checked(temp, &path, &saved, &old, &checked.metadata, &actual, &CancellationToken::new(), || {
+            publish_checked(temp, &path, &saved, &old, &checked.stamp, &actual, &CancellationToken::new(), || {
                 std::fs::write(&path, b"late user save")?;
                 Ok(())
             });
@@ -805,7 +825,7 @@ mod publication_tests {
         let actual = fingerprint_sync(&temp, &CancellationToken::new()).unwrap();
         let saved = recovery(&parent);
         let result =
-            publish_checked(temp, &path, &saved, &old, &checked.metadata, &actual, &CancellationToken::new(), || {
+            publish_checked(temp, &path, &saved, &old, &checked.stamp, &actual, &CancellationToken::new(), || {
                 Err::<(), _>(Error::Cancelled)
             });
         assert!(matches!(result, Err(Error::Cancelled)));
@@ -866,7 +886,7 @@ mod publication_tests {
                 &path,
                 &saved,
                 &old,
-                &checked.metadata,
+                &checked.stamp,
                 &actual,
                 &CancellationToken::new(),
                 || Ok(()),

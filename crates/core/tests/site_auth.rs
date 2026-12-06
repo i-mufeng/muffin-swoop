@@ -120,7 +120,7 @@ async fn basic_digest_and_ntlm_real_challenges_feed_segmented_engine() {
                 url: format!("{}/{name}", server.origin),
                 dir: dir.path().to_owned(),
                 file_name: Some(name.into()),
-                headers: vec![],
+                ..Default::default()
             })
             .unwrap();
         completed(&engine, id).await;

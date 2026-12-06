@@ -132,7 +132,7 @@ async fn real_basic_digest_ntlm_and_socks_proxy_auth_feed_segmented_downloads() 
                 url: format!("{}/data", server.endpoint("origin")),
                 dir: directory.path().into(),
                 file_name: Some(method.into()),
-                headers: vec![],
+                ..Default::default()
             })
             .unwrap();
         completed(&engine, id).await;

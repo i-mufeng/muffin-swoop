@@ -1,4 +1,6 @@
 {
+  "标记文件来自互联网": "Mark files as from the internet",
+  "打开下载的文件前由 Windows 提醒": "Windows warns before opening downloaded files",
   "启动项已登记，请到 Windows 设置确认是否启用": "Startup entry registered; check Windows Settings to confirm whether it is enabled",
   "启动项需更新，点击应用后将在后台启动": "Startup entry needs updating; click Apply to start in the background",
   "点击应用以更新启动项": "Click Apply to update the startup entry",
