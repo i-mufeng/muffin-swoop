@@ -26,6 +26,9 @@ sha2 = "0.10"
 tempfile = "3"
 zeroize = "1"
 curl = { version = "0.4", features = ["ntlm"] }
+# FTP 用与 reqwest 相同的来源解析系统代理；reqwest 的 system-proxy 特性已启用这两个特性。
+hyper-util = { version = "0.1.21", features = ["client-proxy", "client-proxy-system"] }
+http = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
@@ -35,7 +38,7 @@ curl = { version = "0.4", features = ["force-system-lib-on-osx"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security_Credentials"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security_Credentials", "Win32_System_Registry"] }
 
 [target.'cfg(windows)'.dependencies.curl]
 version = "0.4"

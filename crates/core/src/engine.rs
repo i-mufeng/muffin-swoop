@@ -593,7 +593,7 @@ impl Engine {
     /// FTP/FTPS 与普通下载共用队列。凭据只在本次会话内保留。
     pub fn enqueue_ftp(
         &self,
-        opts: AddOptions,
+        mut opts: AddOptions,
         queue: QueueId,
         mut ftp: FtpTaskOptions,
         credentials: Option<FtpCredentials>,
@@ -605,6 +605,11 @@ impl Engine {
             ftp.username = Some(credentials.username().to_owned());
         }
         ftp.validate(&opts.url)?;
+        if ftp.tls == crate::FtpTlsMode::Implicit {
+            // 隐式 TLS 的地址统一记为 ftps://：URL 解析会丢掉 ftp:// 上写明的 :21，
+            // 之后就无法与隐式默认端口 990 区分。
+            opts.url = swoop_ftp::FtpRequest::new(&opts.url)?.with_tls(ftp.tls)?.connection_url();
+        }
         self.enqueue_transport(opts, queue, Some(ftp), credentials, None)
     }
 
@@ -712,7 +717,7 @@ impl Engine {
             if !headers.is_empty() {
                 return Err(Error::InvalidTaskUpdate("FTP 不接受 HTTP 请求头".into()));
             }
-            let ftp = ftp::Runtime::new(&url, &self.ftp_options_for_url(&url)?, None, &network.policy)?;
+            let ftp = ftp::Runtime::new(&url, &self.ftp_options_for_url(&url)?, None, &network).await?;
             ftp.probe_with_retry(&network.policy, &CancellationToken::new()).await
         } else {
             probe_with_retry(&network, &url, &build_headers(headers)?, &CancellationToken::new()).await
@@ -866,9 +871,16 @@ impl Engine {
         rec.url = url.to_string();
         rec.headers = headers.clone();
         rec.ftp_options = if is_ftp(&url) {
-            let mut options = rec.ftp_options.unwrap_or(FtpTaskOptions::for_url(url.as_str())?);
+            let mut options = match rec.ftp_options {
+                Some(options) => options,
+                // 原为 HTTP 任务：与新建 FTP 任务一样采用已保存的 FTP 默认配置。
+                None => self.ftp_defaults(),
+            };
             if url.scheme() == "ftps" {
                 options.tls = crate::FtpTlsMode::Implicit;
+            } else if entry.shared.url.scheme() == "ftps" && options.tls == crate::FtpTlsMode::Implicit {
+                // 隐式 TLS 来自旧的 ftps:// 地址；改回 ftp:// 即回到明文 21 端口。
+                options.tls = crate::FtpTlsMode::Plain;
             }
             options.validate(url.as_str())?;
             Some(options)
@@ -1060,16 +1072,16 @@ impl std::ops::Deref for RunNetwork {
     }
 }
 impl RunNetwork {
-    fn for_task(network: NetworkRuntime, shared: &TaskShared) -> Result<Self> {
-        let ftp = shared
-            .ftp_options
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|options| {
-                ftp::Runtime::new(&shared.url, options, shared.ftp_credentials.lock().unwrap().clone(), &network.policy)
-            })
-            .transpose()?;
+    async fn for_task(network: NetworkRuntime, shared: &TaskShared) -> Result<Self> {
+        // 代理账号可能要从系统凭据库异步读取，锁不能跨 await 持有。
+        let options = shared.ftp_options.lock().unwrap().clone();
+        let ftp = match options {
+            Some(options) => {
+                let credentials = shared.ftp_credentials.lock().unwrap().clone();
+                Some(ftp::Runtime::new(&shared.url, &options, credentials, &network).await?)
+            }
+            None => None,
+        };
         Ok(Self { network, ftp })
     }
 }
@@ -1095,7 +1107,7 @@ fn spawn_run(inner: Arc<Inner>, shared: Arc<TaskShared>, cancel: CancellationTok
     handle.spawn(async move {
         let _run = shared.run_lock.lock().await;
         let id = shared.id;
-        let result = match RunNetwork::for_task(network.as_ref().clone(), &shared) {
+        let result = match RunNetwork::for_task(network.as_ref().clone(), &shared).await {
             Ok(network) => sync::run(&inner, &shared, cancel.clone(), connections, generation, Arc::new(network)).await,
             Err(error) => Err(error),
         };
@@ -1219,31 +1231,37 @@ async fn run_task(
     // 规划新实体会更新续传字段；写库失败时恢复它们，防止下一次重试将旧片段
     // 误认成新实体，或因失败规划的新大小而拒绝原本仍有效的本地文件。
     let previous = record_of(shared);
+    // FTP 没有 ETag：用探测到的 MDTM 作为弱验证器，变化即丢弃旧进度；它不带引号，
+    // 因此永远不满足下面换源后的强 ETag 条件。
+    let entity_tag = network.ftp.as_ref().map_or_else(|| info.etag.clone(), ftp::Runtime::validator);
+    // 暂存区（同步、覆盖）每次运行都完整下载；其余 FTP 任务可在校验后续传。
+    let ftp_resume = network.ftp.as_ref().is_some_and(|ftp| ftp.allow_resume(!sync_download));
     // 续传校验：ETag 或大小变了，说明远端文件已更新，丢弃旧进度
     {
         let mut map = shared.segments.lock().unwrap();
         if !map.segments.is_empty() {
             let old_etag = shared.etag.lock().unwrap().clone();
-            let etag_changed = matches!((&old_etag, &info.etag), (Some(a), Some(b)) if a != b);
+            let etag_changed = matches!((&old_etag, &entity_tag), (Some(a), Some(b)) if a != b);
             let size_changed = info.size.is_some() && shared.total() != info.size;
             let changed_source_unverified = shared.source_changed.load(Ordering::Relaxed)
                 && !(info.size.is_some()
                     && shared.total() == info.size
-                    && matches!((&old_etag, &info.etag), (Some(old), Some(new)) if old == new && old.starts_with('"') && old.ends_with('"')));
+                    && matches!((&old_etag, &entity_tag), (Some(old), Some(new)) if old == new && old.starts_with('"') && old.ends_with('"')));
             if etag_changed || size_changed || changed_source_unverified {
                 tracing::info!(task = id.0, "远端文件已变化，从头下载");
                 *map = SegmentMap::default();
             }
         }
     }
-    *shared.etag.lock().unwrap() = info.etag.clone();
+    *shared.etag.lock().unwrap() = entity_tag;
     shared.source_changed.store(false, Ordering::Relaxed);
     shared.total.store(info.size.unwrap_or(0), Ordering::Relaxed);
     shared.resumable.store(info.resumable, Ordering::Relaxed);
 
     {
         let mut map = shared.segments.lock().unwrap();
-        if map.segments.is_empty() || !info.resumable {
+        // FTP 的已有单段留给 ftp::download 做重叠校验后续传，不在这里按 SIZE/MDTM 直接信任。
+        if map.segments.is_empty() || !(info.resumable || ftp_resume) {
             // 非 Range 服务器无法从断点继续；每次新运行必须从头重建单段。
             *map = if sync_download || network.ftp.is_some() {
                 SegmentMap::single_unknown()

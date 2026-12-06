@@ -1,17 +1,22 @@
 //! FTP 的单连接传输适配；文件归属、队列和发布仍由引擎管理。
 use std::fs::File;
-use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use swoop_ftp::{FtpClient, FtpRequest};
+use hyper_util::client::proxy::matcher::Matcher;
+use swoop_ftp::{FtpClient, FtpProxyAuth, FtpProxyCredentials, FtpRequest};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::{Engine, Inner, TaskShared, record_of};
-use crate::network::{NetworkPolicy, retryable, wait_retry};
+use crate::network::{NetworkPolicy, NetworkRuntime, retryable, wait_retry};
 use crate::probe::{ProbeInfo, file_name_from_url};
 use crate::segment::SegmentState;
 use crate::util::sanitize_file_name;
-use crate::{Error, FtpCredentials, FtpProxy, FtpProxyKind, FtpProxyPolicy, FtpTaskOptions, Result, TaskId};
+use crate::{
+    Error, FtpCredentials, FtpProxy, FtpProxyKind, FtpProxyPolicy, FtpTaskOptions, ProxyAuthRule, ProxyAuthScheme,
+    Result, TaskId,
+};
 
 impl Engine {
     pub fn ftp_defaults(&self) -> FtpTaskOptions {
@@ -86,15 +91,20 @@ impl Engine {
                 .then(|| task.shared.ftp_credentials.lock().unwrap().clone())
                 .flatten()
         });
+        // 换账号可能看到另一份文件，已有片段必须作废；只改传输设置或重新登录同一账号时，
+        // 续传仍由 SIZE/MDTM 与重叠字节校验把关。
+        let account_changed = previous.username != options.username;
         let mut record = record_of(&task.shared);
         record.ftp_options = Some(options.clone());
-        record.source_changed = true;
+        record.source_changed |= account_changed;
         if let Some(store) = &self.inner.store {
             store.save_task(&record)?;
         }
         *task.shared.ftp_options.lock().unwrap() = Some(options);
         *task.shared.ftp_credentials.lock().unwrap() = credentials;
-        task.shared.source_changed.store(true, Ordering::Relaxed);
+        if account_changed {
+            task.shared.source_changed.store(true, Ordering::Relaxed);
+        }
         let _ = self.inner.events.send(super::Event::Changed(id));
         Ok(())
     }
@@ -119,37 +129,54 @@ impl Engine {
             .unwrap()
             .clone()
             .ok_or_else(|| Error::InvalidTaskUpdate("不是 FTP 任务".into()))?;
+        let mut account_changed = false;
         if let Some(credentials) = &credentials {
             if options.username.as_deref().is_some_and(|name| name != credentials.username()) {
                 return Err(Error::InvalidTaskUpdate("FTP 凭据用户名与任务配置不符".into()));
             }
+            // 匿名任务首次指定账号才算换源；重启后为同一账号重新输入密码不作废已有片段。
+            account_changed = options.username.is_none();
             options.username = Some(credentials.username().to_owned());
         }
         let mut record = record_of(&task.shared);
         record.ftp_options = Some(options.clone());
-        record.source_changed = true;
+        record.source_changed |= account_changed;
         if let Some(store) = &self.inner.store {
             store.save_task(&record)?;
         }
         *task.shared.ftp_options.lock().unwrap() = Some(options);
         *task.shared.ftp_credentials.lock().unwrap() = credentials;
-        task.shared.source_changed.store(true, Ordering::Relaxed);
+        if account_changed {
+            task.shared.source_changed.store(true, Ordering::Relaxed);
+        }
         let _ = self.inner.events.send(super::Event::Changed(id));
         Ok(())
     }
+}
+
+/// 续传前与本地尾部逐字节比对的重叠长度；本地进度不超过它时直接从头下载。
+const RESUME_OVERLAP: u64 = 64 * 1024;
+
+/// 本次运行探测到的 MDTM 与 REST 能力。
+#[derive(Clone, Copy, Default)]
+struct Probed {
+    modified_unix: Option<i64>,
+    rest_supported: Option<bool>,
 }
 
 pub(super) struct Runtime {
     client: FtpClient,
     request: FtpRequest,
     url: Url,
+    probed: Mutex<Probed>,
+    resume: AtomicBool,
 }
 impl Runtime {
-    pub(super) fn new(
+    pub(super) async fn new(
         url: &Url,
         options: &FtpTaskOptions,
         credentials: Option<FtpCredentials>,
-        network: &NetworkPolicy,
+        network: &NetworkRuntime,
     ) -> Result<Self> {
         options.validate(url.as_str())?;
         if let Some(username) = &options.username
@@ -157,69 +184,53 @@ impl Runtime {
         {
             return Err(Error::FtpAuthenticationRequired);
         }
-        let mut config = options.config.clone();
-        config.proxy = match &options.proxy {
-            FtpProxyPolicy::Direct => None,
-            FtpProxyPolicy::Custom(proxy) => {
-                if let Some(rule) = &network.proxy_auth {
-                    let endpoint = Url::parse(&rule.endpoint)?;
-                    let (scheme, default_port) = match proxy.kind {
-                        FtpProxyKind::HttpTunnel => ("http", 80),
-                        FtpProxyKind::HttpsTunnel => ("https", 443),
-                        FtpProxyKind::Socks5 => ("socks5", 1080),
-                        FtpProxyKind::Socks5Hostname => ("socks5h", 1080),
-                    };
-                    if endpoint.scheme() == scheme
-                        && endpoint.host_str().is_some_and(|host| host.eq_ignore_ascii_case(&proxy.host))
-                        && endpoint.port().unwrap_or(default_port) == proxy.port
-                    {
-                        return Err(Error::InvalidNetwork(
-                            "FTP 暂不支持此代理账号，请选择 FTP 直连或其他无认证代理".into(),
-                        ));
+        let policy = &network.policy;
+        let (proxy, embedded) = match &options.proxy {
+            FtpProxyPolicy::Direct => (None, None),
+            FtpProxyPolicy::Custom(proxy) => (Some(proxy.clone()), None),
+            FtpProxyPolicy::Network => match &policy.proxy {
+                Some(proxy) => (Some(manual_proxy(proxy)?), None),
+                None if policy.use_system_proxy => {
+                    match system_proxy(&Matcher::from_system(), url, pac_configured())? {
+                        Some((proxy, login)) => (Some(proxy), login),
+                        None => (None, None),
                     }
                 }
-                Some(proxy.clone())
-            }
-            FtpProxyPolicy::Network => match &network.proxy {
-                Some(proxy) => {
-                    if network.proxy_auth.is_some() {
-                        return Err(Error::InvalidNetwork(
-                            "FTP 暂不支持继承代理账号，请选择 FTP 直连或无认证代理".into(),
-                        ));
-                    }
-                    let url = Url::parse(&proxy.url).map_err(|_| Error::InvalidNetwork("代理地址无效".into()))?;
-                    let kind = match url.scheme() {
-                        "http" => FtpProxyKind::HttpTunnel,
-                        "https" => FtpProxyKind::HttpsTunnel,
-                        "socks5" => FtpProxyKind::Socks5,
-                        "socks5h" => FtpProxyKind::Socks5Hostname,
-                        _ => return Err(Error::InvalidNetwork("FTP 代理类型无效".into())),
-                    };
-                    Some(FtpProxy {
-                        kind,
-                        host: url.host_str().ok_or_else(|| Error::InvalidNetwork("代理地址无效".into()))?.to_owned(),
-                        port: url.port().unwrap_or(match kind {
-                            FtpProxyKind::HttpTunnel => 80,
-                            FtpProxyKind::HttpsTunnel => 443,
-                            _ => 1080,
-                        }),
-                        bypass_hosts: proxy.bypass.clone(),
-                    })
-                }
-                None if network.use_system_proxy => {
-                    return Err(Error::InvalidNetwork(
-                        "FTP 暂不支持自动系统代理，请明确选择 FTP 直连或指定代理".into(),
-                    ));
-                }
-                None => None,
+                None => (None, None),
             },
         };
-        let client = FtpClient::new(config)?;
+        let proxy_credentials = match (&proxy, &policy.proxy_auth) {
+            (Some(proxy), Some(rule)) if rule_matches(rule, proxy)? => Some(rule_credentials(rule, network).await?),
+            (Some(_), _) => embedded,
+            (None, _) => None,
+        };
+        let mut config = options.config.clone();
+        config.proxy = proxy;
+        let mut client = FtpClient::new(config)?;
+        if let Some(credentials) = proxy_credentials {
+            client = client.with_proxy_credentials(credentials)?;
+        }
         let mut request = FtpRequest::new(url.as_str())?.with_tls(options.tls)?;
         if let Some(credentials) = credentials {
             request = request.with_credentials(credentials);
         }
-        Ok(Self { client, request, url: url.clone() })
+        Ok(Self {
+            client,
+            request,
+            url: url.clone(),
+            probed: Mutex::new(Probed::default()),
+            resume: AtomicBool::new(false),
+        })
+    }
+
+    /// 探测到的 MDTM；服务器不提供时为 None，此时续传只靠大小与重叠字节校验。
+    pub(super) fn validator(&self) -> Option<String> {
+        self.probed.lock().unwrap().modified_unix.map(|modified| format!("ftp-mdtm:{modified}"))
+    }
+
+    pub(super) fn allow_resume(&self, allowed: bool) -> bool {
+        self.resume.store(allowed, Ordering::Relaxed);
+        allowed
     }
 
     pub(super) async fn probe_with_retry(
@@ -239,12 +250,15 @@ impl Runtime {
             };
             match result {
                 Ok(info) => {
+                    *self.probed.lock().unwrap() =
+                        Probed { modified_unix: info.modified_unix, rest_supported: info.rest_supported };
                     return Ok(ProbeInfo {
                         final_url: self.url.clone(),
                         file_name: sanitize_file_name(
                             &file_name_from_url(&self.url).unwrap_or_else(|| "download".into()),
                         ),
                         size: info.size,
+                        // 引擎的多连接 Range 续传不适用于 FTP；断点续传由 download 自行校验。
                         resumable: false,
                         // SIZE/MDTM 均不是强内容身份，不能让同步快捷分支跳过实际下载。
                         etag: None,
@@ -262,6 +276,137 @@ impl Runtime {
     }
 }
 
+fn default_port(kind: FtpProxyKind) -> u16 {
+    match kind {
+        FtpProxyKind::HttpTunnel => 80,
+        FtpProxyKind::HttpsTunnel => 443,
+        FtpProxyKind::Socks5 | FtpProxyKind::Socks5Hostname => 1080,
+    }
+}
+
+fn proxy_kind(scheme: &str) -> Option<FtpProxyKind> {
+    Some(match scheme {
+        "http" => FtpProxyKind::HttpTunnel,
+        "https" => FtpProxyKind::HttpsTunnel,
+        "socks5" => FtpProxyKind::Socks5,
+        "socks5h" => FtpProxyKind::Socks5Hostname,
+        _ => return None,
+    })
+}
+
+fn manual_proxy(proxy: &crate::network::ProxyConfig) -> Result<FtpProxy> {
+    let url = Url::parse(&proxy.url).map_err(|_| Error::InvalidNetwork("代理地址无效".into()))?;
+    let kind = proxy_kind(url.scheme()).ok_or_else(|| Error::InvalidNetwork("FTP 代理类型无效".into()))?;
+    Ok(FtpProxy {
+        kind,
+        host: url.host_str().ok_or_else(|| Error::InvalidNetwork("代理地址无效".into()))?.to_owned(),
+        port: url.port().unwrap_or(default_port(kind)),
+        bypass_hosts: proxy.bypass.clone(),
+    })
+}
+
+/// 用与 HTTP 相同的来源（环境变量、Windows Internet 选项、macOS 系统配置）解析静态系统代理。
+/// FTP 只能走 CONNECT 隧道或 SOCKS5，因此按 HTTPS 目标的规则取代理；目标在排除列表中或
+/// 系统未配置代理时返回 None（直连）。代理地址里自带的账号只交给该代理。
+fn system_proxy(
+    matcher: &Matcher,
+    url: &Url,
+    pac_configured: bool,
+) -> Result<Option<(FtpProxy, Option<FtpProxyCredentials>)>> {
+    let host = url.host_str().ok_or_else(|| Error::InvalidNetwork("FTP 地址无效".into()))?;
+    let port = url.port().unwrap_or(if url.scheme() == "ftps" { 990 } else { 21 });
+    let target: http::Uri =
+        format!("https://{host}:{port}/").parse().map_err(|_| Error::InvalidNetwork("FTP 地址无效".into()))?;
+    let Some(intercept) = matcher.intercept(&target) else {
+        if pac_configured {
+            return Err(Error::InvalidNetwork(
+                "系统代理使用自动配置脚本，FTP 无法使用，请为 FTP 选择直连或指定代理".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let uri = intercept.uri();
+    let unsupported = || Error::InvalidNetwork("系统代理类型不支持 FTP，请为 FTP 选择直连或指定代理".into());
+    let kind = uri.scheme_str().and_then(proxy_kind).ok_or_else(unsupported)?;
+    let proxy = FtpProxy {
+        kind,
+        host: uri.host().ok_or_else(unsupported)?.to_owned(),
+        port: uri.port_u16().unwrap_or(default_port(kind)),
+        // 排除规则已由系统代理匹配器对本任务的主机判定过。
+        bypass_hosts: Vec::new(),
+    };
+    let login = intercept
+        .raw_auth()
+        .map(|(username, password)| FtpProxyCredentials::new(username, password, FtpProxyAuth::Basic))
+        .transpose()?;
+    Ok(Some((proxy, login)))
+}
+
+/// Windows 的「使用自动配置脚本」。脚本需要脚本引擎才能求值，HTTP 与 FTP 都不执行它；
+/// HTTP 此时直连，FTP 明确报错而不是悄悄绕过用户配置的代理。
+#[cfg(windows)]
+fn pac_configured() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let name = wide("AutoConfigURL");
+    let mut bytes = 0u32;
+    // SAFETY: 两个字符串都以 NUL 结尾；数据指针为空时只查询长度，`bytes` 在调用期间有效。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    // 仅含结尾 NUL 的空字符串不算已配置。
+    status == 0 && bytes > 2
+}
+
+#[cfg(not(windows))]
+fn pac_configured() -> bool {
+    false
+}
+
+/// 网络设置里的代理账号只属于它登记的那个代理端点。
+fn rule_matches(rule: &ProxyAuthRule, proxy: &FtpProxy) -> Result<bool> {
+    let endpoint = Url::parse(&rule.endpoint)?;
+    let Some(kind) = proxy_kind(endpoint.scheme()) else { return Ok(false) };
+    let socks = |kind| matches!(kind, FtpProxyKind::Socks5 | FtpProxyKind::Socks5Hostname);
+    Ok((kind == proxy.kind || (socks(kind) && socks(proxy.kind)))
+        && endpoint.host_str().is_some_and(|host| host.eq_ignore_ascii_case(&proxy.host))
+        && endpoint.port().unwrap_or(default_port(kind)) == proxy.port)
+}
+
+async fn rule_credentials(rule: &ProxyAuthRule, network: &NetworkRuntime) -> Result<FtpProxyCredentials> {
+    let auth = match rule.scheme {
+        ProxyAuthScheme::Basic | ProxyAuthScheme::Socks5 => FtpProxyAuth::Basic,
+        ProxyAuthScheme::Digest => FtpProxyAuth::Digest,
+        ProxyAuthScheme::Ntlm | ProxyAuthScheme::Negotiate => {
+            return Err(Error::InvalidNetwork(
+                "FTP 不支持 NTLM / Negotiate 代理认证，请为 FTP 选择直连或其他代理".into(),
+            ));
+        }
+    };
+    let secret = network
+        .auth
+        .proxy_credentials(rule)
+        .await?
+        .ok_or_else(|| Error::InvalidNetwork("FTP 代理认证需要用户名和密码".into()))?;
+    Ok(FtpProxyCredentials::new(rule.username.clone(), secret.expose(), auth)?)
+}
+
+#[derive(PartialEq, Eq)]
+enum Outcome {
+    Done,
+    /// 尚未写入任何字节：重叠校验不符、REST 被拒或远端短于本地进度。
+    Restart,
+}
+
 pub(super) async fn download(
     inner: &Inner,
     shared: &TaskShared,
@@ -270,8 +415,20 @@ pub(super) async fn download(
     cancel: &CancellationToken,
     runtime: &Runtime,
 ) -> Result<()> {
-    // 每次失败重试都完整重读；已有片段从不凭 SIZE/MDTM 或 REST 能力被复用。
     let expected = shared.sync_probe.lock().unwrap().as_ref().and_then(|info| info.size);
+    let local = shared.segments.lock().unwrap().segments[idx].pos;
+    // SIZE 与 MDTM 未变（由 run_task 判定）只说明“可能是同一文件”；真正的把关是把本地末尾
+    // RESUME_OVERLAP 字节与远端逐字节比对。暂停后继续与失败重试都走这里。
+    let resume = runtime.resume.load(Ordering::Relaxed)
+        && runtime.probed.lock().unwrap().rest_supported != Some(false)
+        && expected.is_some_and(|size| local > RESUME_OVERLAP && local <= size);
+    if resume {
+        shared.segments.lock().unwrap().segments[idx].state = SegmentState::Active;
+        if transfer(inner, shared, file, idx, cancel, runtime, expected, local).await? == Outcome::Done {
+            return Ok(());
+        }
+        tracing::info!(task = shared.id.0, "FTP 续传未通过校验或服务器不支持 REST，从头下载");
+    }
     {
         let mut map = shared.segments.lock().unwrap();
         map.segments[idx].start = 0;
@@ -284,24 +441,72 @@ pub(super) async fn download(
         store.save_task(&record_of(shared))?;
     }
     file.set_len(expected.unwrap_or(0))?;
-    let mut download = runtime.client.download(runtime.request.clone(), 0)?;
+    match transfer(inner, shared, file, idx, cancel, runtime, expected, 0).await? {
+        Outcome::Done => Ok(()),
+        Outcome::Restart => Err(Error::FtpContentChanged),
+    }
+}
+
+/// 从 `start` 起写入文件。`start > 0` 时先用 REST 回退 RESUME_OVERLAP 字节，重叠部分只读入
+/// 内存与本地比对，不落盘、不计配额与限速。
+#[allow(clippy::too_many_arguments)]
+async fn transfer(
+    inner: &Inner,
+    shared: &TaskShared,
+    file: &File,
+    idx: usize,
+    cancel: &CancellationToken,
+    runtime: &Runtime,
+    expected: Option<u64>,
+    start: u64,
+) -> Result<Outcome> {
+    let overlap = if start > 0 { RESUME_OVERLAP as usize } else { 0 };
+    let mut download = runtime.client.download(runtime.request.clone(), start - overlap as u64)?;
     let result = async {
-        let mut pos = 0;
+        let mut pos = start;
+        let mut remote_tail = Vec::with_capacity(overlap);
+        let mut verified = overlap == 0;
         loop {
             let chunk = tokio::select! {
                 chunk = download.next_chunk() => chunk,
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
             };
             let Some(chunk) = chunk else { break };
-            if expected.is_some_and(|size| pos + chunk.len() as u64 > size) {
+            let mut body = &chunk[..];
+            if !verified {
+                let take = (overlap - remote_tail.len()).min(body.len());
+                remote_tail.extend_from_slice(&body[..take]);
+                body = &body[take..];
+                if remote_tail.len() < overlap {
+                    continue;
+                }
+                if !local_tail_matches(file, start - overlap as u64, &remote_tail)? {
+                    return Ok(Outcome::Restart);
+                }
+                verified = true;
+                remote_tail = Vec::new();
+                if body.is_empty() {
+                    continue;
+                }
+            }
+            if expected.is_some_and(|size| pos + body.len() as u64 > size) {
                 return Err(Error::FtpContentChanged);
             }
-            super::write_chunk(inner, shared, file, idx, &chunk, &mut pos, cancel).await?;
+            super::write_chunk(inner, shared, file, idx, body, &mut pos, cancel).await?;
         }
-        let metadata = tokio::select! {
-            result = download.finish() => result?,
+        let finished = tokio::select! {
+            result = download.finish() => result,
             _ = cancel.cancelled() => return Err(Error::Cancelled),
         };
+        if !verified {
+            return match finished {
+                // 传输层的暂态故障照常交给重试；其余情况（REST 被拒、偏移越界、重叠区未读满）
+                // 都没有可信的续传点。
+                Err(error) if !error.is_resume_rejected() => Err(error.into()),
+                _ => Ok(Outcome::Restart),
+            };
+        }
+        let metadata = finished?;
         if expected.is_some_and(|size| size != pos) || metadata.size.is_some_and(|size| size != pos) {
             return Err(Error::FtpContentChanged);
         }
@@ -311,12 +516,85 @@ pub(super) async fn download(
         segment.end = pos;
         segment.state = SegmentState::Done;
         shared.total.store(pos, Ordering::Relaxed);
-        Ok(())
+        Ok(Outcome::Done)
     }
     .await;
-    if result.is_err() {
-        // 包括 quota/限速等待取消、写入故障和最终 FTP 响应失败；租约释放前确认线程退出。
+    if !matches!(result, Ok(Outcome::Done)) {
+        // 包括 quota/限速等待取消、写入故障、校验不符和最终 FTP 响应失败；租约释放前确认线程退出。
         download.cancel().await?;
     }
     result
+}
+
+fn local_tail_matches(file: &File, offset: u64, remote: &[u8]) -> std::io::Result<bool> {
+    let mut local = vec![0u8; remote.len()];
+    let mut filled = 0;
+    while filled < local.len() {
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(file, &mut local[filled..], offset + filled as u64)?;
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(file, &mut local[filled..], offset + filled as u64)?;
+        if read == 0 {
+            return Ok(false);
+        }
+        filled += read;
+    }
+    Ok(local == remote)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target() -> Url {
+        Url::parse("ftp://files.example.test/pub/a.bin").unwrap()
+    }
+
+    #[test]
+    fn system_proxy_uses_the_tunnel_rule_and_honors_exclusions() {
+        let matcher = Matcher::builder().https("http://proxy.example.test:3128").no("internal.example.test").build();
+        let (proxy, login) = system_proxy(&matcher, &target(), false).unwrap().unwrap();
+        assert_eq!((proxy.kind, proxy.host.as_str(), proxy.port), (FtpProxyKind::HttpTunnel, "proxy.example.test", 3128));
+        assert!(proxy.bypass_hosts.is_empty() && login.is_none());
+        let excluded = Url::parse("ftp://internal.example.test/a.bin").unwrap();
+        assert!(system_proxy(&matcher, &excluded, false).unwrap().is_none());
+
+        let socks = Matcher::builder().all("socks5h://user:secret-pass@127.0.0.1").build();
+        let (proxy, login) = system_proxy(&socks, &target(), false).unwrap().unwrap();
+        assert_eq!((proxy.kind, proxy.port), (FtpProxyKind::Socks5Hostname, 1080));
+        assert!(login.is_some());
+    }
+
+    #[test]
+    fn system_proxy_that_cannot_carry_ftp_is_an_explicit_error() {
+        let none = Matcher::builder().build();
+        assert!(system_proxy(&none, &target(), false).unwrap().is_none());
+        // 只有 PAC：不能悄悄直连。
+        assert!(matches!(system_proxy(&none, &target(), true), Err(Error::InvalidNetwork(_))));
+        let socks4 = Matcher::builder().all("socks4://127.0.0.1:1080").build();
+        assert!(matches!(system_proxy(&socks4, &target(), false), Err(Error::InvalidNetwork(_))));
+        // 只为 http:// 目标配置的代理不承担隧道，FTP 直连，与 HTTPS 下载一致。
+        let http_only = Matcher::builder().http("http://127.0.0.1:8080").build();
+        assert!(system_proxy(&http_only, &target(), false).unwrap().is_none());
+    }
+
+    #[test]
+    fn proxy_account_only_matches_its_own_endpoint() {
+        let rule = |endpoint: &str| ProxyAuthRule {
+            endpoint: endpoint.into(),
+            scheme: ProxyAuthScheme::Basic,
+            username: "user".into(),
+            storage: crate::CredentialStorage::Session,
+            credential_ref: None,
+        };
+        let proxy =
+            |kind, host: &str, port| FtpProxy { kind, host: host.into(), port, bypass_hosts: Vec::new() };
+        let http = proxy(FtpProxyKind::HttpTunnel, "Proxy.example.test", 80);
+        assert!(rule_matches(&rule("http://proxy.example.test"), &http).unwrap());
+        assert!(!rule_matches(&rule("http://proxy.example.test:8080"), &http).unwrap());
+        assert!(!rule_matches(&rule("https://proxy.example.test:80"), &http).unwrap());
+        assert!(!rule_matches(&rule("http://other.example.test"), &http).unwrap());
+        let socks = proxy(FtpProxyKind::Socks5Hostname, "127.0.0.1", 1080);
+        assert!(rule_matches(&rule("socks5://127.0.0.1"), &socks).unwrap());
+    }
 }

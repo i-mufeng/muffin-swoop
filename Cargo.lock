@@ -4991,6 +4991,8 @@ dependencies = [
  "bytes",
  "curl",
  "encoding_rs",
+ "http",
+ "hyper-util",
  "libc",
  "percent-encoding",
  "reqwest",

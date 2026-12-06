@@ -82,6 +82,9 @@ class Behavior:
 
     def pre_process_command(self, line, cmd, arg):
         event(cmd)  # Command names only: never log USER/PASS arguments.
+        # libcurl 元数据探测用 REST 0 查询能力；只记录是否非零，不记录参数。
+        if cmd == "REST" and arg != "0":
+            event("REST-nonzero")
         if forbidden in line:
             event("forbidden-at-origin")
         return super().pre_process_command(line, cmd, arg)
@@ -92,12 +95,6 @@ class Behavior:
             self.ioloop.call_later(2, lambda: super(Behavior, self).ftp_SIZE(path))
             return
         return super().ftp_SIZE(path)
-
-    def ftp_REST(self, value):
-        # libcurl 元数据探测可能用 REST 0 查询能力；只记录是否非零，不记录参数。
-        if value != "0":
-            event("REST-nonzero")
-        return super().ftp_REST(value)
 
     def ftp_RETR(self, path):
         self._last_retr = path
@@ -126,8 +123,6 @@ class PlainHandler(Behavior, FTPHandler):
 
 class NoRestHandler(PlainHandler):
     def ftp_REST(self, value):
-        if value != "0":
-            event("REST-nonzero")
         self.respond("502 REST unavailable")
 
 
@@ -137,7 +132,6 @@ class RestZeroOnlyHandler(PlainHandler):
     def ftp_REST(self, value):
         if value == "0":
             return super().ftp_REST(value)
-        event("REST-nonzero")
         self.respond("502 REST unavailable")
 
 
