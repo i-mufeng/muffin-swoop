@@ -7,6 +7,7 @@
 
 mod cache;
 mod dash_gateway;
+mod discover;
 mod gateway;
 mod manifest;
 mod mmsh_gateway;
@@ -28,6 +29,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+pub use discover::discover_ffmpeg;
 pub use manifest::{MediaInfo, MediaKind};
 pub use network::{MediaNetworkConfig, MediaProxyConfig, MediaProxyCredentials};
 pub use subtitle::SubtitleConfig;
@@ -170,7 +172,7 @@ pub enum MediaError {
     UnsupportedGatewayMedia,
     #[error("媒体网关请求失败，未生成完成文件")]
     GatewayFailed,
-    #[error("MMS 仅支持直连且需关闭会话登录；不静默绕过代理配置")]
+    #[error("MMST 无法经过代理，MMS 也不支持会话登录；请改用 MMSH 或关闭对应设置")]
     MmsNetworkUnsupported,
     #[error("MMS 录制请使用 MKV 文件并设置时长")]
     MmsRequiresMkvDuration,
@@ -355,7 +357,10 @@ impl MediaDownloader {
         let url = source_url(&source.url)?;
         let headers = safe_headers(&source.headers)?;
         if is_mms(&url) {
-            if self.transport.has_proxy || !auth.is_empty() {
+            // MMSH is relayed through the controlled transport, so a proxy and
+            // its credentials apply. MMST is raw TCP opened by FFmpeg itself and
+            // would bypass the proxy; origin logins are not defined for MMS.
+            if !auth.is_empty() || (self.transport.has_proxy && self.mms_input(url)?.scheme() == "mmst") {
                 return Err(MediaError::MmsNetworkUnsupported);
             }
             return Ok(manifest::Inspection {
@@ -378,6 +383,19 @@ impl MediaDownloader {
             _ = cancel.cancelled() => Err(MediaError::Cancelled),
             result = manifest::inspect(&self.transport, &self.config, url, headers, auth, cancel) => result,
         }
+    }
+
+    /// Resolves a legacy `mms://` address to the configured transport; explicit
+    /// `mmsh://` and `mmst://` addresses keep their meaning.
+    fn mms_input(&self, mut url: Url) -> Result<Url, MediaError> {
+        if url.scheme() == "mms" {
+            url.set_scheme(match self.config.mms_transport {
+                MmsTransport::Http => "mmsh",
+                MmsTransport::Tcp => "mmst",
+            })
+            .map_err(|_| MediaError::InvalidUrl)?;
+        }
+        Ok(url)
     }
 
     /// The callback must return quickly. Cancel and await this future to ensure
@@ -422,14 +440,7 @@ impl MediaDownloader {
         let mut plan = selection::plan(&request.source, &info, &request.selection)?;
         let capabilities = self.capabilities(&cancel).await?;
         if info.kind == MediaKind::Mms {
-            let mut url = source_url(&request.source.url)?;
-            if url.scheme() == "mms" {
-                url.set_scheme(match self.config.mms_transport {
-                    MmsTransport::Http => "mmsh",
-                    MmsTransport::Tcp => "mmst",
-                })
-                .map_err(|_| MediaError::InvalidUrl)?;
-            }
+            let url = self.mms_input(source_url(&request.source.url)?)?;
             if !capabilities.asf
                 || (url.scheme() == "mmsh" && !capabilities.mmsh)
                 || (url.scheme() == "mmst" && !capabilities.mmst)
@@ -955,6 +966,42 @@ mod tests {
         assert!(arguments.windows(2).any(|pair| pair == ["-c:s", "mov_text"]));
         assert!(arguments.windows(2).any(|pair| pair == ["-map", "1:s:0"]));
         assert!(arguments.iter().any(|argument| argument == "language=zho"));
+    }
+
+    #[tokio::test]
+    async fn mms_proxy_applies_to_the_mmsh_relay_and_is_refused_for_raw_tcp() {
+        let network = MediaNetworkConfig {
+            proxy: Some(MediaProxyConfig { url: "http://127.0.0.1:9".into(), bypass: vec![] }),
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        for (transport, address, relayed) in [
+            (MmsTransport::Http, "mms://media.example/live", true),
+            (MmsTransport::Tcp, "mms://media.example/live", false),
+            (MmsTransport::Tcp, "mmsh://media.example/live", true),
+            (MmsTransport::Http, "mmst://media.example/live", false),
+        ] {
+            let config = MediaConfig { mms_transport: transport, ..Default::default() };
+            let proxied = MediaDownloader::new_with_network(config.clone(), network.clone()).unwrap();
+            let inspected = proxied.inspect(&MediaSource::new(address), &cancel).await;
+            if relayed {
+                assert_eq!(inspected.unwrap().kind, MediaKind::Mms, "{address}");
+            } else {
+                assert!(matches!(inspected, Err(MediaError::MmsNetworkUnsupported)), "{address}");
+            }
+            // Without a proxy both transports are accepted.
+            let direct = MediaDownloader::new(config).unwrap();
+            assert_eq!(direct.inspect(&MediaSource::new(address), &cancel).await.unwrap().kind, MediaKind::Mms);
+            let login = MediaSessionAuth::new(vec![
+                OriginCredentials::new("http://media.example", Some(MediaAuthorization::Bearer("token".into())), vec![])
+                    .unwrap(),
+            ])
+            .unwrap();
+            assert!(matches!(
+                direct.inspect_with_auth(&MediaSource::new(address), &login, &cancel).await,
+                Err(MediaError::MmsNetworkUnsupported)
+            ));
+        }
     }
 
     #[test]
