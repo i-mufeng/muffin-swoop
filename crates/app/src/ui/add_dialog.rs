@@ -282,7 +282,7 @@ impl SwoopApp {
         let mut cancel = false;
 
         if self.add_dialog.pos.is_none() {
-            self.add_dialog.pos = super::popup::centered(ctx, SIZE, 0);
+            self.add_dialog.pos = super::popup::centered(ctx, SIZE, 0, self.hidden);
         }
         let builder = super::popup::builder(swoop_i18n::tr!("新建下载"), SIZE, self.add_dialog.pos);
         if std::mem::take(&mut self.add_dialog.raise) {

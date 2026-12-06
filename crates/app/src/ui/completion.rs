@@ -275,10 +275,18 @@ impl SwoopApp {
         let Some(path) = self.completion.dialogs.front().cloned() else { return };
         let p = self.palette;
         let size = egui::vec2(440.0, 170.0);
-        let builder = super::popup::builder(swoop_i18n::tr!("下载完成"), size, super::popup::centered(ctx, size, 0));
+        let id = egui::ViewportId::from_hash_of("swoop-completed");
+        // 位置只在窗口新建时算一次：之后每帧都算的话，鼠标换了显示器窗口就会跟着跳
+        let pos_key = id.0.with("pos");
+        let pos = ctx.data(|d| d.get_temp::<egui::Pos2>(pos_key)).or_else(|| {
+            let pos = super::popup::centered(ctx, size, 0, self.hidden)?;
+            ctx.data_mut(|d| d.insert_temp(pos_key, pos));
+            Some(pos)
+        });
+        let builder = super::popup::builder(swoop_i18n::tr!("下载完成"), size, pos);
         let mut action = None;
         let mut close_clicked = false;
-        let mut close = super::popup::show(ctx, egui::ViewportId::from_hash_of("swoop-completed"), builder, &p, |ui| {
+        let mut close = super::popup::show(ctx, id, builder, &p, |ui| {
             ui.horizontal(|ui| {
                 let (tile, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
                 ui.painter().rect_filled(tile, egui::CornerRadius::same(12), p.success_soft);
@@ -333,6 +341,9 @@ impl SwoopApp {
         }
         if close {
             self.completion.dialogs.pop_front();
+            if self.completion.dialogs.is_empty() {
+                ctx.data_mut(|d| d.remove::<egui::Pos2>(pos_key));
+            }
         }
     }
 }

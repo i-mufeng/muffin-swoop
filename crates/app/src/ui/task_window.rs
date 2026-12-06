@@ -99,7 +99,7 @@ impl SwoopApp {
                 _ => task.file_name.clone(),
             };
             if window.pos.is_none() {
-                window.pos = popup::centered(ctx, SIZE, window.cascade);
+                window.pos = popup::centered(ctx, SIZE, window.cascade, self.hidden);
             }
             let builder = popup::builder(&title, SIZE, window.pos);
             let style = self.progress_style;

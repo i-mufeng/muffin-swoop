@@ -74,6 +74,17 @@ impl CategoryRule {
         {
             return Err(swoop_i18n::tr!("保存目录无效，不能含 .. 或通配符").into());
         }
+        // 只接受子目录或完整路径：Windows 上 `D:x`、`\x` 会相对于某个盘的当前目录解析，`:`、`"` 不能出现在文件名里
+        let trimmed = self.directory.trim();
+        let prefix = match directory.components().next() {
+            Some(Component::Prefix(prefix)) => prefix.as_os_str().len(),
+            _ => 0,
+        };
+        if (!directory.is_absolute() && (prefix > 0 || directory.has_root()))
+            || (cfg!(windows) && trimmed[prefix..].contains([':', '"']))
+        {
+            return Err(swoop_i18n::tr!("保存目录需要填写子目录或完整路径").into());
+        }
         Ok(())
     }
 
@@ -198,6 +209,26 @@ mod tests {
         );
         rules.enabled = false;
         assert_eq!(rules.target(Path::new("downloads"), "https://a.test/a.zip", None), PathBuf::from("downloads"));
+    }
+    #[test]
+    fn save_directory_is_a_subfolder_or_a_full_path() {
+        let rule = |directory: &str| CategoryRule {
+            name: "视频".into(),
+            extensions: "mp4".into(),
+            domains: String::new(),
+            directory: directory.into(),
+        };
+        assert!(rule("Video").validate().is_ok());
+        assert!(rule("Video/HD").validate().is_ok());
+        let absolute = std::env::temp_dir().join("Video");
+        assert!(rule(&absolute.display().to_string()).validate().is_ok());
+        #[cfg(windows)]
+        {
+            for bad in [r"D:Video", r"\Video", "视频: HD", r#"say "hi""#, r"Video\a:b"] {
+                assert!(rule(bad).validate().is_err(), "{bad:?}");
+            }
+            assert!(rule(r"\\nas\share\Video").validate().is_ok());
+        }
     }
     #[test]
     fn rules_survive_reopen_and_bad_rules_fail_before_save() {

@@ -1,4 +1,5 @@
 {
+  "保存目录需要填写子目录或完整路径": "Enter a subfolder or a full path for the folder",
   "检测到超过 {limit} 个链接": "More than {limit} links detected",
   "链接未添加": "Links not added",
   "已复制": "Copied",
