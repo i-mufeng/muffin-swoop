@@ -122,7 +122,7 @@ macOS 使用 `~/Library/LaunchAgents/com.muffin.swoop.plist` 和用户 `launchct
 
 ## MMS 录制
 
-`media-add` 也接受 `mms://`、`mmsh://`、`mmst://`；必须显式提供 `--duration`（秒）和 `.mkv` 输出。`mms://` 使用媒体设置中保存的 HTTP/TCP 传输选择，默认 HTTP。地址不能内嵌账号密码；目前 MMS 不接受代理或会话认证，不能把失败误当作自动直连。任务限速和全局限速对 MMSH（含默认映射的 `mms://`）生效；`mmst://` 由 FFmpeg 直连，限速不生效。
+`media-add` 也接受 `mms://`、`mmsh://`、`mmst://`；必须显式提供 `--duration`（秒）和 `.mkv` 输出。`mms://` 使用媒体设置中保存的 HTTP/TCP 传输选择，默认 HTTP。地址不能内嵌账号密码，MMS 不接受会话认证。MMSH（含默认映射的 `mms://`）经本机中转录制，媒体设置中的代理、代理账号认证、任务限速和全局限速都生效；`mmst://` 由 FFmpeg 直连，限速不生效，配置了代理时明确拒绝，不会改为直连。
 
 ```sh
 swoop-cli media-add mms://example.test/live --output /absolute/path/recording.mkv --duration 60

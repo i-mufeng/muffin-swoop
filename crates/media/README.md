@@ -1,10 +1,10 @@
 # swoop-media
 
-独立的 HLS/DASH 清单检查、MMS 录制与 FFmpeg 转封装库。支持 HTTP(S) HLS 主/子清单、普通 AES-128 HLS、无 DRM 的 DASH；HLS 与 DASH 的点播及限时直播共用会话认证、受控代理网关和请求重试。可选择清晰度、独立音轨及已支持的文本字幕，输出 MP4/MKV，音视频不重新编码；MMS 使用独立的 MMSH/MMST 输入并输出限时 MKV。可配置强 ETag 校验的完整分片恢复缓存。应用提供异步检查、持久化选择、媒体任务历史和默认偏好。已验证的来源组合、FFmpeg 兼容性及 Windows 实机边界见各节；不将协议入口等同于所有服务器兼容。
+独立的 HLS/DASH 清单检查、MMS 录制与 FFmpeg 转封装库。支持 HTTP(S) HLS 主/子清单、普通 AES-128 HLS、无 DRM 的 DASH；HLS 与 DASH 的点播及限时直播共用会话认证、受控代理网关和请求重试。可选择清晰度、独立音轨及已支持的文本字幕，输出 MP4/MKV，音视频不重新编码；MMS 使用独立的 MMSH/MMST 输入并输出限时 MKV。可配置强 ETag 校验的分片恢复缓存，未完成的分片可从已保存的前缀续传。应用提供异步检查、持久化选择、媒体任务历史和默认偏好。已验证的来源组合、FFmpeg 兼容性及 Windows 实机边界见各节；不将协议入口等同于所有服务器兼容。
 
 ## 接入
 
-根 workspace 加入 `crates/media`，需要使用的 crate 添加 `swoop-media = { path = "../media" }`。Tokio 运行时需支持进程、文件和异步 IO；本库 manifest 已补 `process` / `net` features。FFmpeg 单独安装，可配置绝对路径；不会运行 shell、安装工具或提升系统权限。
+根 workspace 加入 `crates/media`，需要使用的 crate 添加 `swoop-media = { path = "../media" }`。Tokio 运行时需支持进程、文件和异步 IO；本库 manifest 已补 `process` / `net` features。FFmpeg 单独安装，可配置绝对路径；不会运行 shell、安装工具或提升系统权限，也不下载或随应用分发 FFmpeg。`discover_ffmpeg()` 只查找已安装的可执行文件，按顺序检查：程序所在目录及其 `ffmpeg/bin`、`PATH` 中的绝对目录；Windows 再查 WinGet Links、scoop shims（用户与全局）、Chocolatey `bin`、`Program Files\ffmpeg\bin`（含 x86）、`%LOCALAPPDATA%\Programs\ffmpeg\bin`、`%SystemDrive%\ffmpeg\bin`；其他系统再查 `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`/snap/bin`。桌面媒体设置的 FFmpeg 路径留空（或为裸命令名 `ffmpeg`）时使用查找结果并在输入框内显示，也可手动填写或用文件对话框选择；填写了路径就只用该路径，不存在时按原有的能力检查报错。
 
 ```rust,ignore
 use swoop_media::{MediaConfig, MediaDownloader, MediaRequest, MediaSelection, MediaSource};
@@ -50,7 +50,11 @@ HLS 指定质量使用检查过的子清单，独立音轨采用另一个同样�
 
 `MediaInfo.subtitle_tracks` 展示字幕名称、语言、清单编码和支持状态；`subtitle_tracks_for(&VideoSelection)` 按 HLS `SUBTITLES` 组过滤。`MediaSelection.subtitle` 为 `SubtitleSelection::None`（默认关闭）或 `Track(id)`（精确一条）；旧历史未包含该字段时仍为关闭，选择随任务历史保存，重启重试保留。界面检查异步执行，新增字幕菜单不改变浏览器 FIFO 草稿行为。
 
-当前验证支持点播 HLS 的独立 WebVTT rendition（包括多个 `.vtt` 分片与 `X-TIMESTAMP-MAP`）、MPEG-TS HLS 限时直播 WebVTT，以及 DASH `text/vtt`、SRT（`application/x-subrip` / `text/srt`）、ASS/SSA（`text/x-ass` / `text/x-ssa`）和声明 `contentType="text"` / `codecs="tx3g"` 的 mov_text Representation。HLS 字幕 `NAME` 须在清单内唯一并可作为 FFmpeg 元数据选择符；DASH ID 须唯一。未支持的 TTML/IMSC、封装 wvtt 和图形字幕显示为不可选；后端同样拒绝，不能只改持久化字段绕过。直播字幕不再一概禁止，但实际组合仍受 FFmpeg 能力限制：本机 FFmpeg 9.0.1 的 fMP4 HLS 直播字幕夹具产生重复 MOOV 诊断，严格失败且不发布；不能把已通过的 MPEG-TS 组合扩大为所有直播封装验收。
+当前验证支持点播 HLS 的独立 WebVTT rendition（包括多个 `.vtt` 分片与 `X-TIMESTAMP-MAP`）、MPEG-TS HLS 限时直播 WebVTT，以及 DASH `text/vtt`、SRT（`application/x-subrip` / `text/srt`）、ASS/SSA（`text/x-ass` / `text/x-ssa`）和声明 `contentType="text"` / `codecs="tx3g"` 的 mov_text Representation。HLS 字幕 `NAME` 须在清单内唯一并可作为 FFmpeg 元数据选择符；DASH ID 须唯一。图形字幕（含 IMSC 图像档 `im1i`）显示为不可选；后端同样拒绝，不能只改持久化字段绕过。
+
+TTML/IMSC 文本字幕和 MP4 封装的 WebVTT 由本库转换后再交给 FFmpeg（`src/subtitle/`），仅限点播：DASH 的独立 TTML 文档（`application/ttml+xml`）、分片 MP4 内的 `stpp` 与 `wvtt`，以及 HLS 带 `EXT-X-MAP` 的 fMP4 字幕（清单 `CODECS` 含 `stpp` 时按 TTML，否则按 `wvtt`）。下载开始前经同一受控传输（会话认证、代理、限速、重试）取回所选字幕的全部分片，转成一份只存在内存中的 WebVTT，由网关以 loopback 能力地址提供，FFmpeg 把它作为独立的 `-f webvtt` 输入；协议白名单不变，不写临时字幕文件。HLS 字幕时间按所选视频清单首片的呈现时间对齐（fMP4 读 `tfdt` 与单条 `elst`，MPEG-TS 读首个 PES PTS），DASH 按 Period 起点与 `presentationTimeOffset` 对齐。TTML 只取文本、起止时间和换行，区域、样式、图像不保留；相邻且内容相同的条目合并。直播选择这类字幕返回 `LiveSubtitlesUnsupported`，界面中同样不可选；任何一片取不到都会使下载失败，不会生成缺字幕的成品。
+
+直播的原生文本字幕不再一概禁止，但实际组合仍受 FFmpeg 能力限制：本机 FFmpeg 9.0.1 的 fMP4 HLS 直播字幕夹具产生重复 MOOV 诊断，严格失败且不发布；不能把已通过的 MPEG-TS 组合扩大为所有直播封装验收。
 
 MP4 文本字幕编码为 mov_text，MKV 编码为 SubRip/SRT；语言按容器能力保存（MP4 要求三字母 ISO 639 标签；清单只有两字母或地区标签时，播放器可能显示未指定），复杂字体、排版和样式不承诺保留。FFmpeg 须具备对应字幕 decoder/demuxer，以及 mov_text（MP4）或 SubRip（MKV）encoder；缺失能力返回明确错误。字幕采用独立且受同样协议/头部/TLS 限制的清单输入，避免 FFmpeg 通用探测跳过 HLS 开头字幕、重复 DASH 字幕。音视频正常探测；字幕输入关闭未使用的音视频及其声道猜测。输出显式映射一条字幕，并启用 `empty_output_stream` 失败保护；空字幕、缺失后续字幕片、失效选择不会触发完成。没有降低诊断级别或去掉 `-xerror`。
 
@@ -100,7 +104,7 @@ let info = downloader.inspect_with_auth(&source, &auth, &cancel).await?;
 let result = downloader.download_with_auth(request, auth, cancel, on_event).await?;
 ```
 
-`new_with_network` 支持手动 HTTP / HTTPS / SOCKS5 / SOCKS5h 代理和排除规则；代理 URL 禁止内嵌账号密码。默认 `use_system_proxy=false`；只有明确选择时才使用系统代理。可配置连接/读取超时、重定向上限、资源数和并发请求数；默认分别 15 秒 / 30 秒 / 8 跳 / 20,000 个 / 16 个。`request_retries` 默认 2（允许 0–10），`retry_delay_ms` 默认 250（0–30,000）；只对响应正文开始前的连接/超时、408、429、5xx 做指数退避（最长 30 秒），不重试 401/403 或掩盖已经中断的正文。`live_manifest_refresh_ms` 默认 250（50–30,000），限制同一直播清单的刷新频率，避免 FFmpeg 在下一片发布前空转耗尽重新加载次数。取消可中断等待。单请求总超时仍受 `MediaConfig.network_timeout` 限制。桌面媒体设置可选“直连 / 跟随全局 / 手动代理”；切换全局网络后，新任务等待现有任务结束才采用新策略，活动任务继续使用自己的原始配置。非法或损坏的设置会阻断任务，不静默回退。上游 HLS/DASH 请求经 `swoop-core` 的代理客户端（libcurl）发送，支持代理账号认证：HTTP(S) 代理可用 Basic / Digest / NTLM / Negotiate，SOCKS5 代理用用户名密码。跟随全局时继承全局代理的账号和已保存凭据；手动代理的密码只在本次会话有效，不写入媒体设置，代理地址变更后必须重新输入。代理凭据只用于代理握手，不进入源站请求头，也不交给 FFmpeg。
+`new_with_network` 支持手动 HTTP / HTTPS / SOCKS5 / SOCKS5h 代理和排除规则；代理 URL 禁止内嵌账号密码。默认 `use_system_proxy=false`；只有明确选择时才使用系统代理。可配置连接/读取超时、重定向上限、资源数和并发请求数；默认分别 15 秒 / 30 秒 / 8 跳 / 20,000 个 / 16 个。`request_retries` 默认 2（允许 0–10），`retry_delay_ms` 默认 250（0–30,000）；只对响应正文开始前的连接/超时、408、429、5xx 做指数退避（最长 30 秒），不重试 401/403 或掩盖已经中断的正文。`live_manifest_refresh_ms` 默认 250（50–30,000），限制同一直播清单的刷新频率，避免 FFmpeg 在下一片发布前空转耗尽重新加载次数。取消可中断等待。单请求总超时仍受 `MediaConfig.network_timeout` 限制。桌面媒体设置可选“直连 / 跟随全局 / 手动代理”；切换全局网络后，新任务等待现有任务结束才采用新策略，活动任务继续使用自己的原始配置。非法或损坏的设置会阻断任务，不静默回退。上游 HLS/DASH 请求经 `swoop-core` 的代理客户端（libcurl）发送，支持代理账号认证：HTTP(S) 代理可用 Basic / Digest / NTLM / Negotiate，SOCKS5 代理用用户名密码。跟随全局时继承全局代理的账号和已保存凭据；手动代理的密码默认只在本次会话有效；系统凭据库可用时可在媒体设置里选择保存到系统凭据库（与全局代理认证同一套机制），重启后继续使用。媒体设置只保存认证方式、账号和凭据库条目的引用，从不保存密码；代理地址、账号、认证方式或保存位置变更后必须重新输入密码，取消认证或换用其他登录保存成功后删除旧条目。凭据库读取失败或条目已被删除时相关请求明确失败并提示重新保存密码，不回退为匿名代理或直连。代理凭据只用于代理握手，不进入源站请求头，也不交给 FFmpeg。
 
 所有 HLS/DASH 下载都经过每任务受控网关，不限于认证、代理或直播：先有界抓取、检查清单，将主清单、音轨、字幕、AES-128 KEY、MAP 初始化段与媒体 URI 全部换成随机 loopback 资源 ID。点播冻结检查后的清单；直播在 FFmpeg 重新请求清单时刷新，并对新增资源执行同样检查与累计预算。相同媒体资源复用 ID，保持显式及隐式 BYTERANGE 偏移；字节范围透传上游。FFmpeg 只接触 `127.0.0.1` 的随机能力地址，不接触上游账号、URL 查询或任意 URL 代理接口。服务校验 Host、拒绝 Origin/请求体/未知路径，关闭 keep-alive 并限制头部读取时间。媒体响应由 Hyper 连接直接持有上游流，背压由消费者控制，断开时释放上游；统一取消和等待所有连接后关闭监听。超过 `max_concurrent_requests` 的连接排队等待许可；积压超过其 4 倍时返回 503 和 `Retry-After`，不重置连接。关闭或取消打断的请求不计为上游失败。
 
@@ -116,7 +120,7 @@ HLS 的 `EXT-X-DEFINE` 在校验和重写之前替换：NAME/VALUE、IMPORT（�
 
 ## 恢复缓存
 
-`MediaNetworkConfig.resume_cache_dir` 默认 `None`（关闭）。设置目录后，只在其专用 `swoop-media-cache-v1` 子目录保存完整媒体资源；`cache_max_mib` 默认 512（16–8192），`cache_resource_mib` 默认 16（1–64，且不超过总预算）。桌面媒体设置提供路径和预算；清单和 AES 密钥不进入缓存；带会话认证的下载按会话的随机作用域缓存，其他会话或凭据不能复用。
+`MediaNetworkConfig.resume_cache_dir` 默认 `None`（关闭）。设置目录后，只在其专用 `swoop-media-cache-v1` 子目录保存媒体资源：完整分片，以及未完成分片已收到的前缀（见下）；`cache_max_mib` 默认 512（16–8192），`cache_resource_mib` 默认 16（1–64，且不超过总预算）。桌面媒体设置提供路径和预算；清单和 AES 密钥不进入缓存；带会话认证的下载按会话的随机作用域缓存，其他会话或凭据不能复用。
 
 每个条目以原始 URL＋公开请求头（含 Range）的 SHA-256 为索引，保存正文哈希、强 ETag、最终重定向 URL 哈希和响应类型；不保存原始 URL、头部或凭据。每次重试/重启复用前先校验本地完整字节，再向源站发送 `If-None-Match`；只有同一最终 URL 的 304 才使用缓存，重定向目标变化时重新拉取正文。损坏、弱 ETag、超过单资源上限、no-store、Vary:* 或七天过期条目均不会复用。目录写入在 downloader 内串行并按预算清理可识别且完整的旧条目，超出有界目录扫描时停止新增缓存；不同进程共用目录的总量不提供全局锁保证。
 
@@ -126,7 +130,7 @@ HLS 的 `EXT-X-DEFINE` 在校验和重写之前替换：NAME/VALUE、IMPORT（�
 
 MMS 不进入普通 HTTP 文件下载引擎。`MediaSource` 支持 `mms://`、`mmsh://`、`mmst://`；`MediaConfig.mms_transport` 为 `MmsTransport::Http`（默认）或 `Tcp`，只决定 `mms://` 映射到 MMSH/MMST，显式 scheme 保持原义。不自动从一种传输回退另一种。能力检查要求 FFmpeg 对应协议和 ASF demuxer，录制必须有时限、目标必须是 MKV；沿用取消、临时输出、同名保护和安全发布流程。
 
-当前 MMS 仅支持直连，不接收结构化网页登录或代理配置，选择这些模式返回 `MmsNetworkUnsupported`。MMSH（含默认映射的 `mms://`）经本机中转（`src/mmsh_gateway.rs`）走受控传输：任务限速和全局限速生效，来源请求头（如 Referer）由中转发送，FFmpeg 的 NSPlayer `User-Agent`、`Pragma` 协商字段原样转发。MMST 是裸 TCP，由 FFmpeg 直连：没有 HTTP 请求头，限速不生效（配置了限速时写一条日志）。本机受控服务已经覆盖真正 MMSH 的双阶段 NSPlayer 请求、ASF 头和数据包，而不是把 ASF 文件伪装成普通 HTTP 下载。MMST 入口及 FFmpeg 能力检查已接入，旧 Windows Media Server、认证服务器和不同服务器方言仍需相应实机服务验收。
+MMSH（含默认映射的 `mms://`）经本机中转（`src/mmsh_gateway.rs`）走与 HLS/DASH 相同的受控传输：配置的代理、代理账号认证、排除规则、任务限速和全局限速都生效，来源请求头（如 Referer）由中转发送，FFmpeg 的 NSPlayer `User-Agent`、`Pragma` 协商字段原样转发。MMST 是裸 TCP，由 FFmpeg 直连：没有 HTTP 请求头，限速不生效（配置了限速时写一条日志），配置了代理时返回 `MmsNetworkUnsupported`，不绕过代理直连。MMS 不接收结构化网页登录（`MediaSessionAuth`），带登录的请求同样返回 `MmsNetworkUnsupported`。本机受控服务已经覆盖真正 MMSH 的双阶段 NSPlayer 请求、ASF 头和数据包，而不是把 ASF 文件伪装成普通 HTTP 下载。MMST 入口及 FFmpeg 能力检查已接入，旧 Windows Media Server、认证服务器和不同服务器方言仍需相应实机服务验收。
 
 ## 验证
 
@@ -140,7 +144,7 @@ cargo clippy -p swoop-media --all-targets -- -D warnings
 
 集成测试使用真实本机 HTTP 服务、由 FFmpeg 生成的 3 秒 H264/AAC HLS/DASH/AES-128 素材，下载后用 FFprobe 检查音视频流与时长；同时覆盖等待并发额度的取消、传输中的取消与临时清理、定稿时目标已存在，以及检查后远程清单切换为 `file://` 的防护。可用 `FFMPEG_BINARY`、`FFPROBE_BINARY` 指定下载/探测工具位置；夹具生成默认使用 PATH 的完整 `ffmpeg`，可另设 `FFMPEG_FIXTURE_BINARY`。
 
-应用层已接入桌面/浏览器和任务历史；重启后公开媒体标记为已停止，私有媒体必须重新登录（已有失败信息和恢复路径继续保留），可从头重新下载。本库仍未实现：TTML/封装 wvtt（转换代码在 `src/subtitle/`，尚未接入下载流程）、FFmpeg 分发/更新、DRM 许可证内容；MMS 的代理/认证也未开放（MMSH 中转已挂载，目前只承担限速和请求头）。Windows 代码路径和原生系统行为必须另外执行，macOS 结果不能替代 Windows 验收。
+应用层已接入桌面/浏览器和任务历史；重启后公开媒体标记为已停止，私有媒体必须重新登录（已有失败信息和恢复路径继续保留）。重试会重新转封装：启用恢复缓存时复用已校验的完整分片并续传未完成的分片（见「恢复缓存」），未启用时从头下载。本库不实现：DRM 许可证内容（不会做）、FFmpeg 分发/更新（只查找已安装的）、直播中的 TTML/封装 wvtt 字幕、图形字幕、MMST 经代理、MMS 会话登录。Windows 代码路径和原生系统行为必须另外执行，macOS 结果不能替代 Windows 验收。
 
 协议白名单及网络超时参数依据 [FFmpeg 官方协议说明](https://ffmpeg.org/ffmpeg-protocols.html)，no-clobber 使用 [tempfile API](https://docs.rs/tempfile/latest/tempfile/struct.TempPath.html#method.persist_noclobber)。
 
@@ -256,7 +260,7 @@ cargo clippy -p swoop-media -p swoop-app --all-targets --locked -- -D warnings
 
 网关生命周期 4 项单元检查包括能力路径/Host/Origin/HEAD、截断正文和不支持标签。新增真实挂起服务回归连续 12 次“上游已发响应头、后续正文永不完成、下游主动断开”：每次上游及时关闭，最大活动上游为 1，结束后全部并发额度归还；保持最后一条活动流时调用 shutdown 同样释放。实现为连接直接持有 `StreamBody`，没有脱离连接的正文 pump。应用回归还确认登录不进入历史、重启拒绝匿名继续、损坏设置不回退直连、修改 URL/外部预填/FIFO 清凭据与 origin 防复用，以及私有任务的恢复路径错误不会被登录状态隐藏。
 
-本轮尚未进行 HTTPS 代理证书链的本地服务夹具、SOCKS5 本地 DNS 分支或原生 Windows/真实桌面点选验收；对应代理方案由 reqwest 实现且没有放宽证书验证，不能将 HTTP/SOCKS5h 的结果称作所有代理环境验收。浏览器原始 Cookie 仍拒绝接收，DASH/直播认证与代理、代理账号认证仍明确未实现。
+本轮尚未进行 HTTPS 代理证书链的本地服务夹具、SOCKS5 本地 DNS 分支或原生 Windows/真实桌面点选验收；对应代理方案由 reqwest 实现且没有放宽证书验证，不能将 HTTP/SOCKS5h 的结果称作所有代理环境验收。浏览器原始 Cookie 仍拒绝接收。当时 DASH/直播的认证与代理、代理账号认证尚未实现；三者已在后续批次完成，现状见上文「HLS/DASH 会话认证、代理与直播」。
 
 
 ### 媒体完成批次：DASH/直播认证、文本字幕、恢复缓存与 MMSH
@@ -300,3 +304,21 @@ cargo clippy -p swoop-media -p swoop-app --all-targets --locked -- -D warnings
 - 新增确定性测试覆盖：被动/LL-HLS 标签剥离与变量替换、直播窗口淘汰、许可排队与 503、缓存流式转发、缓存不可写降级、追加式检查点、8 MiB/s 限速在粗粒度计时器下达标、MMSH 中转的请求头与限速、FFmpeg 参数不含 `-headers`/TLS 协议、只读原文件覆盖、回滚保留属性、目标被占用预检、被占用的暂存文件延迟清理、`\\?\` 路径简化。
 
 未覆盖：FFmpeg 6/7 等旧版本没有实际运行（只移除了对 TLS 默认值的要求）；没有对公网 Unified Streaming 或 LL-HLS 服务做实测，以上均为本地夹具；MMST、FAT/exFAT、网络共享、`canonicalize` 失败的虚拟盘没有验证；macOS 未在本批执行。
+
+### 转换字幕、MMSH 代理、FFmpeg 查找与代理密码保存批次（Windows 11 本机）
+
+TTML/IMSC 与封装 wvtt 字幕接入下载流程、MMSH 中转经代理、查找已安装的 FFmpeg、手动代理密码保存到系统凭据库。执行环境同上一批（Windows 11、NTFS、PATH 上的 FFmpeg 9.0.2 gyan.dev full build）。
+
+```powershell
+cargo test -p swoop-media --all-targets --locked --no-fail-fast
+cargo test -p swoop-media --test real_media --locked -- --ignored
+cargo test -p swoop-media --lib --locked -- --ignored real_ffmpeg
+cargo test -p swoop-app --all-targets --locked
+cargo clippy -p swoop-media -p swoop-app -p swoop-core --all-targets --locked -- -D warnings
+```
+
+- 媒体单元与本地服务测试：库内 75 项中 73 项通过、1 项默认忽略、1 项未通过（仍是上一批记录的 `real_proxy_challenges_and_socks_keep_credentials_out_of_origin` NTLM 分支；夹具所用 Python 的 `hashlib` 不支持 MD4）；`network_auth` 6 项通过。应用 142 项通过、1 项原生通知测试忽略，CLI 16 项通过；严格 Clippy 通过。
+- 真实 FFmpeg：`real_media` 17 项和库内分片续传 1 项全部通过。新增的 `converted_ttml_stpp_and_boxed_webvtt_subtitles_match_language_timing_and_container` 用 FFmpeg 生成的音视频配上手工构造的字幕分片，覆盖 DASH 独立 TTML 文档、DASH `stpp`、DASH `wvtt`、HLS fMP4 `wvtt`、HLS fMP4 `stpp` 五种来源，各输出 MP4 与 MKV；FFprobe 检查字幕编码与语言，重新解码核对字幕正文与起止时间，缺少字幕分片（404）时不完成、不留目标文件。
+- 确定性测试：转换结果的转义与条目合并、HLS 时间对齐（含单条 `elst`）、网关以能力地址提供内存中的 WebVTT、直播选择转换字幕被拒绝；MMSH 中转经本地需认证的 HTTP 代理取到不可直连的 `media.invalid` 来源，代理收到账号密码和播放器协商字段，密码错误时录制失败，MMST 配置代理时被拒绝；FFmpeg 候选位置的顺序与去重；代理密码写入凭据库后设置 JSON 只含引用、重启后可用、取消登录后条目删除（应用测试使用内存凭据库）。
+
+未覆盖：真实播出系统产出的 TTML/IMSC 或 `wvtt` 流没有实测，字幕分片均为按规范手工构造；IMSC 的样式、区域与图像档不转换。没有真实 MMS 服务器经真实代理的录制，MMSH 代理只由本地夹具验证；MMST 没有验证。FFmpeg 查找只在本机（WinGet Links 命中）实际运行，scoop、Chocolatey、手动安装目录和程序目录由候选顺序测试覆盖，未在装有这些来源的机器上执行。系统凭据库的保存与读取没有针对真实 Windows 凭据管理器做端到端测试；文件选择对话框没有自动化测试。macOS 未在本批执行。
