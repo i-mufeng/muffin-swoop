@@ -4,7 +4,7 @@ Swoop 的普通桌面启动在打开数据库前获取跨进程文件锁。同�
 
 ## 使用
 
-macOS 可使用 `swoop` 的命令参数或包内的 `swoop-cli`；Windows 自动化必须使用 `swoop-cli.exe`，它使用 console subsystem，支持 stdout 重定向与可靠的 shell 等待/退出码。`swoop.exe` 仍是无控制台 GUI；带参数时尝试附着父控制台，但不作为 Windows 脚本入口。
+macOS 可使用 `swoop` 的命令参数或包内的 `swoop-cli`；Windows 自动化必须使用 `swoop-cli.exe`，它使用 console subsystem，支持 stdout 重定向与可靠的 shell 等待/退出码。`swoop.exe` 仍是无控制台 GUI；带参数时附着父控制台，并把缺失的 stdout/stderr 绑定到该控制台（已重定向的句柄保持不变），但 GUI 子系统的进程不会被 shell 等待，不作为 Windows 脚本入口。
 
 ```sh
 swoop-cli --help
@@ -16,6 +16,10 @@ swoop-cli resume 12
 swoop-cli queue-stop 1
 swoop-cli queue-start 1
 swoop-cli show
+swoop-cli exit
+swoop-cli add https://example.com/file.bin --referer https://example.com/page --cookie 'session=…' --header 'Accept-Language: zh-CN'
+swoop-cli add https://example.com/file.bin --header-file headers.txt
+swoop-cli --lang en-US --help
 swoop-cli conflict-policy
 swoop-cli conflict-policy ask
 swoop-cli resolve 12 --action rename
@@ -34,9 +38,19 @@ swoop-cli --data-dir '/path/to/isolated data' status
 
 先正常启动桌面应用。没有运行实例时控制命令明确失败；CLI 不会自动启动 GUI、headless daemon 或打开/创建数据库。启动独立桌面实例使用 `SWOOP_DATA_DIR` 环境变量，CLI 可使用同一变量或 `--data-dir`。相对目录参数相对于 CLI 当前目录解析，传给实例的是绝对路径。`add --queue ID` 可选择已有队列，默认主队列 ID 1。`--dir` 省略时按链接/指定文件名应用桌面当前分类规则，使用默认目录或分类目录；显式 `--dir` 覆盖分类规则；新增任务使用 HTTP(S)/FTP(S) 文件引擎。FTP 使用保存的连接默认值；登录信息需在桌面新建或任务属性中输入，URL 不接受用户名密码。
 
+全局选项 `--data-dir PATH`、`--json`、`--lang zh-CN|en-US` 只在命令之前识别；写在命令之后时，出现在选项位置即报 usage 错误（返回 2）并指出应前移，作为选项的值（如 `--name --json`）则原样属于该选项。
+
+`add` 可附加 HTTP 请求头：`--header 'Name: Value'` 可重复；`--header-file FILE` 读取 UTF-8 文本（最多 64 KiB，允许 BOM，每行一个 `Name: Value`，空行忽略）；`--cookie`、`--referer`、`--user-agent` 分别对应 Cookie、Referer、User-Agent。请求头按出现顺序传给引擎，与浏览器桥走同一条 `build_headers` 校验：名称或值非法、值为空或超过 8 KiB、超过 32 个、`Range`/`Host`/`Proxy-Authorization` 等由引擎管理的头、`X-Swoop-*` 内部头、Cookie/Referer/User-Agent/Authorization 重复，以及 FTP(S) 链接带请求头，都在发送前以 usage 错误拒绝；错误信息只给出请求头名称，不回显值。请求头随任务保存并用于续传，`status` 和任何控制响应都不输出它们，也不写日志。命令行参数对同一用户的其他进程可见，Cookie、令牌等机密优先用 `--header-file`。媒体命令仍不接受请求头。
+
+`exit`（别名 `quit`）让桌面应用按托盘菜单「退出」的同一路径退出：取消“全部完成后”倒计时和更新，停止媒体、抓取与浏览器桥，等后台工作收尾后关闭窗口并释放实例锁。成功响应为 `{"ok":true,"data":{"accepted":true}}`，只表示退出请求已被接受；需要确认进程已结束时，轮询 `status` 直到返回 3。
+
 ## 输出与退出码
 
 控制命令始终输出一条 JSON；`--json` 还可让 help/version 输出 JSON。成功为 `{"ok":true,"data":...}`，失败为 `{"ok":false,"error":{"code":"...","message":"..."}}`，输出均在 stdout。无参数的 `swoop-cli` 显示帮助，无参数的 `swoop` 启动或唤醒桌面。
+
+帮助和错误信息的语言依次取 `--lang`、`SWOOP_LANG`、系统显示语言（Windows 为用户界面语言，其他平台为 `LC_ALL`/`LC_MESSAGES`/`LANG`，未设置或 `C` 时为中文）；CLI 不打开数据库，因此不读取桌面的语言设置。命令语法、JSON 键和 `error.code` 在各语言下相同，脚本应依据它们而不是 `message`。
+
+Windows 上输出到控制台时按 UTF-16 写入，任何代码页都能正确显示；输出被管道或重定向时，JSON 中的非 ASCII 字符一律写成 `\uXXXX` 转义（解析结果不变），因此 PowerShell、cmd `for /f`、Python 等无论按哪个代码页读取都能得到正确文本；帮助等纯文本按控制台输出代码页编码。其他平台输出 UTF-8。
 
 | 返回码 | 意义 |
 | --- | --- |
@@ -47,7 +61,9 @@ swoop-cli --data-dir '/path/to/isolated data' status
 
 `add` 成功只表示已加入引擎，下载状态通过 `status` 查看。同名文件默认等待确认，`status` 显示 `waiting_for_confirmation`；未决期间不会覆盖旧文件，也不占下载槽位。最终文件名/路径以状态为准，选择重命名后可能与 `--name` 不同。`status.data.tasks` 提供 ID、文件名/路径、状态、已下载字节、总量和速度；`queues` 提供队列 ID、名称、运行状态、并发数及成员。响应不输出源 URL、请求头或可能包含签名链接的失败详情。
 
-通信失败后**不自动重发变更命令**。若 `add` 的响应丢失，先查看 `status`，避免重复创建任务。重复桌面启动在定位信息未就绪时等待最多约 3 秒，失败返回非零并保持数据库未打开。
+通信失败后**不自动重发变更命令**。若 `add` 的响应丢失，先查看 `status`，避免重复创建任务。重复桌面启动在定位信息未就绪时等待最多约 10 秒；已有实例未显示窗口（多半正在退出）时，再等最多约 5 秒让它释放实例锁后由新进程接手，仍未释放则弹出“已在运行但没有响应”的系统对话框并以 3 退出，期间不打开数据库。
+
+桌面启动失败（实例锁或数据目录不可用、数据库无法打开、运行时或渲染器无法建立）都会写日志并弹出系统错误对话框（Windows、macOS），而不是无声退出；对话框文字按 `SWOOP_LANG` 或系统语言显示。客户端探测锁时只短暂持有，启动方在锁被占用时会短暂重试，探测不会让正在启动的桌面误判为已有实例。
 
 ## 本机控制协议
 
@@ -57,19 +73,21 @@ swoop-cli --data-dir '/path/to/isolated data' status
 
 控制请求是 `POST /v1/control`，要求精确的 loopback Host、`Content-Type: application/json` 及 `Authorization: Bearer TOKEN`。所有 `Origin`（包括浏览器扩展）以及 `Sec-Fetch-Site` 请求均拒绝，不提供 CORS。请求体上限 64 KiB，连接限时 5 秒，同时最多 16 条连接。客户端禁用代理和重定向，令牌只发到指定 loopback 端口，不写日志。
 
-请求示例结构：`{"command":"status"}`、`{"command":"pause","id":12}`、`{"command":"add","url":"https://example.com/a.zip","directory":"/absolute/path","name":null,"queue":null}`。控制文件属于本机用户身份凭据，不应复制或共享。
+请求示例结构：`{"command":"status"}`、`{"command":"quit"}`、`{"command":"pause","id":12}`、`{"command":"add","url":"https://example.com/a.zip","directory":"/absolute/path","name":null,"queue":null}`。`add` 可带可选字段 `"headers":[["Name","Value"],…]`，服务端按与 CLI 相同的规则校验；省略即无附加请求头。控制服务 accept 出错（如握手中断、句柄耗尽）时记日志并退避重试（50 ms 起，最长 1 秒），不会停止服务。控制文件属于本机用户身份凭据，不应复制或共享。
 
-Unix 控制目录权限为 `0700`，控制文件为 `0600`，拒绝其他用户可写的数据目录及控制文件符号链接。Windows 安装受保护 DACL，仅文件所有者拥有访问权限，并对新文件继承；ACL 设置失败则拒绝启动。自定义数据目录应位于当前用户拥有的本地目录；不支持把锁目录放到不能保证操作系统文件锁/ACL语义的共享文件系统。
+Unix 控制目录权限为 `0700`，控制文件为 `0600`，拒绝其他用户可写的数据目录及控制文件符号链接。Windows 安装受保护 DACL，只允许当前用户账户（按 SID）和 SYSTEM 访问，并对新文件继承；不使用“所有者权限”，因为提权启动创建的文件归 Administrators 组所有，同一账户随后的普通启动会被锁在外面。每次启动都重新写入该 DACL。旧版本由提权启动建立的控制目录，普通令牌无权改写其 DACL：此时启动会弹出“无法使用数据目录”的错误对话框，需以管理员身份运行一次新版 Swoop 完成替换。ACL 设置失败则拒绝启动。自定义数据目录应位于当前用户拥有的本地目录；不支持把锁目录放到不能保证操作系统文件锁/ACL语义的共享文件系统。
 
 ## 验证边界
 
 自动测试覆盖严格命令解析、真实子进程互斥/锁释放、目录隔离、过期 locator 拒绝、token/Origin 授权，以及真实 HTTP 控制端点到同一控制器线程的媒体并发添加、停止、重试、既有文件保护、抓取创建/停止/重新打开/完成/异步失败、状态脱敏和历史恢复。过期或接收方已关闭的命令不会在稍后执行。
 
+`crates/app/tests/cli.rs` 以子进程运行真实 `swoop-cli`，对接测试进程内的真实实例锁、locator 和控制服务：覆盖各退出码、`exit`/`quit` 送达桌面、`add` 的请求头确实随下载请求发到本地 HTTP 服务且不出现在任何输出中、中英文帮助与错误、全局选项位置，以及 Windows 管道输出为纯 ASCII JSON。Windows 单元测试回读控制目录与文件的 DACL，确认只含当前用户 SID 与 SYSTEM 且旧所有者 DACL 被替换；另测探测锁不抢占启动方、accept 失败退避后继续服务。2026-12 在 Windows 11 开发机上手动确认：PowerShell 7（UTF-8）、Windows PowerShell 5.1 与 cmd（代码页 936）读取管道 JSON 和帮助文本均无乱码；数据库无法打开时出现中英文系统错误对话框。提权首启后普通启动的场景只有上述 DACL 测试覆盖，没有在实机上切换管理员令牌验证。
+
 `scripts/smoke-desktop.py PATH --with-cli-actions` 使用当前构建的真实桌面与 CLI，验证 HTTP 下载、完成扫描 fixture、媒体在清单阶段停止/重试、站点抓取项目完整生命周期，以及 SQLite 拒绝 settings 写入时的失败反馈。烟测必须针对修改后的双入口重新构建；脚本存在不等于已经通过。Windows 的文件锁、DACL、console 子系统与打包有实现和 CI 路径；没有 Windows 实机时保留验收项。
 
 2026-10-11 同名策略批次 macOS 回归：GUI 71 项测试通过、1 项原生通知测试忽略，CLI 10 项测试通过；严格 workspace Clippy 通过。测试包含媒体三种同名决定、单次授权不跨重试保留、状态恢复、HTTP/媒体共享路径占用、零字节暂停分段保护及恢复文件错误在取消后仍可见。新 release 双入口真实应用烟测已通过，报告为 `target/iteration-validation/file-conflicts-release-smoke/desktop-smoke-bsj67ooo/report.json`，包含新增媒体同名和保存失败用例。媒体控制烟测停在清单阶段取消/重试，编码合并与覆盖发布由另行通过的 7 项真实 FFmpeg 测试验证。完整产物哈希见 [桌面验收记录](desktop-validation.md)。Windows 没有实机执行本轮流程。
 
-当前没有 CLI 认证请求头、daemon 或退出命令；`status` 表示 HTTP(S)/FTP(S) 引擎任务与队列，媒体使用 `media-status`，抓取使用 `grabber-status`。CLI 与桌面共用控制器，不会创建第二套引擎。
+当前没有 daemon；`status` 表示 HTTP(S)/FTP(S) 引擎任务与队列，媒体使用 `media-status`，抓取使用 `grabber-status`。CLI 与桌面共用控制器，不会创建第二套引擎。
 
 2026-10-11 最新配置与协议批次：GUI 89、CLI 11 项通过，严格 workspace Clippy 通过；新增回归验证退出时显式释放文件锁，避免子进程继承句柄使过期 locator 被误认成存活实例。最新 release 包的 HTTP/CLI 与 FTP 真进程烟测均通过，报告分别为 `target/iteration-validation/configured-parity-release-smoke/desktop-smoke-o2nrg926/report.json` 和 `target/iteration-validation/configured-parity-ftp-release-smoke/ftp-desktop-uozkzz1b/report.json`。后者验证普通 `add` 使用保存的 FTP 默认值、同名询问及传输最终失败保留原件。两者均未验证原生 UI 点击；产物哈希及平台边界见 [桌面验收记录](desktop-validation.md)。
 
