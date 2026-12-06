@@ -62,9 +62,9 @@ impl StartupController {
                     if enabled && !packaged_path(&exe) {
                         return Err(swoop_i18n::tr!("请从完整安装包启动 Swoop 后配置开机启动").into());
                     }
-                    platform::configure(&exe, enabled)?;
+                    configure(&exe, enabled)?;
                 }
-                platform::read(&exe)
+                read(&exe)
             });
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -94,6 +94,92 @@ impl StartupController {
                 Err(error) => self.error = Some(error),
             }
         }
+    }
+}
+
+/// 商店（MSIX）版用清单声明的启动任务，其余用当前用户的系统启动项。
+fn configure(exe: &Path, enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    if crate::browsers::is_msix() {
+        return package_task::configure(enabled);
+    }
+    platform::configure(exe, enabled)
+}
+fn read(exe: &Path) -> Result<StartupState, String> {
+    #[cfg(windows)]
+    if crate::browsers::is_msix() {
+        return package_task::read();
+    }
+    platform::read(exe)
+}
+
+/// 商店版的启动任务不带 `--background`，靠激活类型识别登录启动。
+pub fn launched_at_login() -> bool {
+    #[cfg(windows)]
+    if crate::browsers::is_msix() {
+        // 在独立线程里初始化 WinRT，不影响主线程之后的 OLE 单线程套间。
+        return std::thread::spawn(package_task::activated_by_startup_task).join().unwrap_or(false);
+    }
+    false
+}
+
+/// `Windows.ApplicationModel.StartupTaskState` 的取值。
+#[cfg(any(windows, test))]
+fn task_state(value: i32) -> StartupState {
+    let (enabled, detail) = match value {
+        2 => (true, swoop_i18n::tr!("已开启")),
+        4 => (true, swoop_i18n::tr!("已由组织策略开启")),
+        1 => (false, swoop_i18n::tr!("系统已禁用，请在系统启动项中启用后刷新")),
+        3 => (false, swoop_i18n::tr!("已被组织策略禁用")),
+        _ => (false, swoop_i18n::tr!("未开启")),
+    };
+    StartupState { enabled, matches_current: enabled, packaged: true, detail: detail.into() }
+}
+
+/// 清单 `windows.startupTask`（scripts/windows-store/AppxManifest.xml）对应的启动任务。
+#[cfg(windows)]
+mod package_task {
+    use super::{StartupState, task_state};
+    use windows::ApplicationModel::StartupTask;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+
+    const TASK_ID: &str = "SwoopStartup";
+
+    fn in_apartment<T>(work: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
+        let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+        let result = work();
+        if initialized {
+            unsafe { RoUninitialize() };
+        }
+        result
+    }
+    fn task() -> windows::core::Result<StartupTask> {
+        StartupTask::GetAsync(&windows::core::HSTRING::from(TASK_ID))?.get()
+    }
+    pub fn read() -> Result<StartupState, String> {
+        in_apartment(|| task()?.State())
+            .map(|state| task_state(state.0))
+            .map_err(|e| swoop_i18n::trf!("无法访问应用包启动任务：{e}"))
+    }
+    pub fn configure(enabled: bool) -> Result<(), String> {
+        let state = in_apartment(|| {
+            let task = task()?;
+            if enabled {
+                task.RequestEnableAsync()?.get()
+            } else {
+                task.Disable()?;
+                task.State()
+            }
+        })
+        .map_err(|e| swoop_i18n::trf!("无法访问应用包启动任务：{e}"))?;
+        let state = task_state(state.0);
+        // 用户在系统里关掉或策略禁用时，应用不能自行改回，原因原样说明。
+        if state.enabled != enabled { Err(state.detail) } else { Ok(()) }
+    }
+    pub fn activated_by_startup_task() -> bool {
+        use windows::ApplicationModel::{Activation::ActivationKind, AppInstance};
+        in_apartment(|| AppInstance::GetActivatedEventArgs()?.Kind())
+            .is_ok_and(|kind| kind == ActivationKind::StartupTask)
     }
 }
 
@@ -172,7 +258,12 @@ fn state(exe: &Path, configured: Option<PathBuf>, disabled: bool) -> StartupStat
         None => StartupState { packaged, detail: swoop_i18n::tr!("未开启").into(), ..Default::default() },
         Some(path) => {
             let exists = path.is_file();
-            let matches_current = path == exe;
+            // Windows 路径不区分大小写。
+            let matches_current = if cfg!(windows) {
+                path.as_os_str().eq_ignore_ascii_case(exe.as_os_str())
+            } else {
+                path == exe
+            };
             let detail = if disabled {
                 swoop_i18n::tr!("系统已禁用，请在系统启动项中启用后刷新")
             } else if !exists {
@@ -573,6 +664,16 @@ mod tests {
         }
         assert_eq!(approval(Some(&[2])), Approval::Unknown);
         assert_eq!(approval(Some(&[3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])), Approval::Unknown);
+    }
+    #[test]
+    fn package_startup_task_states_map_to_settings_states() {
+        // Disabled, DisabledByUser, Enabled, DisabledByPolicy, EnabledByPolicy, 未知值
+        let states: Vec<_> = (0..=5).map(task_state).collect();
+        assert_eq!(states.iter().map(|s| s.enabled).collect::<Vec<_>>(), [false, false, true, false, true, false]);
+        assert!(states.iter().all(|s| s.packaged && s.matches_current == s.enabled));
+        let details: std::collections::HashSet<_> = states[1..=4].iter().map(|s| s.detail.as_str()).collect();
+        assert_eq!(details.len(), 4, "用户禁用、开启、策略禁用、策略开启各有不同说明");
+        assert_eq!(states[0].detail, states[5].detail);
     }
     #[test]
     fn serialization_preserves_unicode_spaces_and_xml_specials() {

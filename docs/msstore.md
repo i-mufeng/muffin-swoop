@@ -107,6 +107,21 @@ MSIX 安装位置在 `Program Files\WindowsApps` 下；Swoop 的 per-user 数据
 该接口需要真实的商店包身份与授权；普通开发 exe 的单元测试覆盖渠道隔离和结果处理，
 不能替代已签名商店包的在线更新验证。
 
+## 登录启动与通知
+
+打包进程写 `HKCU\…\Run` 不起作用：Windows 11 会把写入虚拟化到包的私有注册表，Windows 10
+会记下带版本号、商店更新后就失效的 WindowsApps 路径。商店版因此改用清单里的
+`windows.startupTask`（`TaskId="SwoopStartup"`，默认关闭）：设置页的「开机启动」在有包身份时
+调用 `StartupTask.RequestEnableAsync` / `Disable` 并读取 `State`；用户在 Windows「启动应用」里
+关掉或组织策略禁用时显示对应原因，不再写 Run 键。启动任务不带 `--background` 参数，程序用
+`AppInstance.GetActivatedEventArgs` 识别「登录启动」激活并直接驻留托盘。
+
+有包身份时系统通知使用包的 AUMID（`<PackageFamilyName>!Swoop`），不再在
+`HKCU\Software\Classes\AppUserModelId` 下登记自己的标识。
+
+以上只在本机用单元测试覆盖状态映射；启动任务的开关、登录后实际启动和通知来源显示
+需要在已签名或侧载的 MSIX 中复核。
+
 ## 浏览器集成
 
 - 打包必须有 Node.js / npm，构建失败或负载缺失即中止。包内包含 CRX、XPI、扩展信息、

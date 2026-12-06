@@ -54,15 +54,82 @@ struct JournalEntry {
     new_hash: String,
 }
 
+/// Windows `canonicalize` yields `\\?\C:\…`. Plans store the ordinary form whenever it names
+/// the same file, so the relaunched application sees the paths a normal start would.
+fn canonical(path: &Path) -> Result<PathBuf> {
+    fs::canonicalize(path).map(plain_path).map_err(|e| e.to_string())
+}
+#[cfg(windows)]
+fn plain_path(path: PathBuf) -> PathBuf {
+    use std::path::Prefix;
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else { return path };
+    let mut plain = match prefix.kind() {
+        Prefix::VerbatimDisk(letter) => PathBuf::from(format!("{}:\\", letter as char)),
+        Prefix::VerbatimUNC(server, share) => {
+            PathBuf::from(format!(r"\\{}\{}\", server.to_string_lossy(), share.to_string_lossy()))
+        }
+        _ => return path,
+    };
+    for part in parts {
+        match part {
+            Component::RootDir => {}
+            // Names Win32 would reinterpret without the verbatim prefix keep it.
+            Component::Normal(name) if portable_name(&name.to_string_lossy()) => plain.push(name),
+            _ => return path,
+        }
+    }
+    if plain.as_os_str().len() >= 248 { path } else { plain }
+}
+#[cfg(not(windows))]
+fn plain_path(path: PathBuf) -> PathBuf {
+    path
+}
+fn same_path(left: &Path, right: &Path) -> bool {
+    let (left, right) = (plain_path(left.to_owned()), plain_path(right.to_owned()));
+    if cfg!(windows) {
+        left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+    } else {
+        left == right
+    }
+}
+
+/// Fails while the application is still running when the installation directory cannot be
+/// changed by this account (for example a per-machine install under Program Files).
+pub fn preflight(executable: &Path) -> Result<()> {
+    let executable = canonical(executable)?;
+    ensure_writable(&install_destinations(&executable, None)?)
+}
+fn ensure_writable(destinations: &[(String, PathBuf)]) -> Result<()> {
+    let mut checked = HashSet::new();
+    for (_, destination) in destinations {
+        let parent = destination.parent().ok_or("应用目录无效")?;
+        if !checked.insert(parent) {
+            continue;
+        }
+        let probe = parent.join(format!(".swoop-probe-{}", uuid::Uuid::new_v4()));
+        let created = OpenOptions::new().write(true).create_new(true).open(&probe);
+        let removed = fs::remove_file(&probe);
+        if let Err(error) = created.and(removed) {
+            return Err(format!(
+                "当前账户无法写入安装目录 {}，不能在应用内更新；请下载安装包覆盖安装（{error}）",
+                parent.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn prepare(
     candidate: &Candidate,
     archive: &Path,
     executable: &Path,
     data: &Path,
 ) -> Result<(PathBuf, PathBuf, String)> {
-    let executable = fs::canonicalize(executable).map_err(|e| e.to_string())?;
-    let destinations = install_destinations(&executable)?;
-    let archive = fs::canonicalize(archive).map_err(|e| e.to_string())?;
+    let executable = canonical(executable)?;
+    let archive = canonical(archive)?;
+    let destinations = install_destinations(&executable, Some((&archive, candidate)))?;
+    ensure_writable(&destinations)?;
     let directory = archive.parent().ok_or("更新包目录无效")?.join(format!("install-{}", uuid::Uuid::new_v4()));
     private_directory(&directory)?;
     let token = uuid::Uuid::new_v4().to_string();
@@ -77,7 +144,7 @@ pub fn prepare(
         candidate: candidate.clone(),
         archive,
         executable: executable.clone(),
-        data_directory: fs::canonicalize(data).map_err(|e| e.to_string())?,
+        data_directory: canonical(data)?,
         current_sha256: file_hash(&executable)?,
         token: token.clone(),
         journal_path: directory.join("journal.json"),
@@ -113,7 +180,7 @@ fn validate_shape(plan: &InstallPlan) -> Result<()> {
         return Err("更新计划路径或授权无效".into());
     }
     let destinations =
-        expected_destinations(&plan.executable, plan.targets.iter().any(|target| target.name == "swoop-cli"))?;
+        expected_destinations(&plan.executable, plan.targets.iter().any(|target| target.name == OPTIONAL_TARGET))?;
     if destinations.len() != plan.targets.len() {
         return Err("更新目标清单无效".into());
     }
@@ -149,16 +216,47 @@ fn validate_originals(plan: &InstallPlan) -> Result<()> {
     Ok(())
 }
 
-fn install_destinations(executable: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let targets = expected_destinations(
-        executable,
+/// The target whose presence marks the optional group: the standalone CLI beside a macOS
+/// bundle, or the browser-extension payload the Windows packages ship beside the executables.
+#[cfg(not(windows))]
+const OPTIONAL_TARGET: &str = "swoop-cli";
+#[cfg(windows)]
+const OPTIONAL_TARGET: &str = EXTENSION_PAYLOAD[0];
+#[cfg(windows)]
+const EXTENSION_PAYLOAD: [&str; 3] = ["swoop-extension.crx", "swoop-extension.xpi", "swoop-extension-info.json"];
+
+/// `package` is the downloaded archive; without it only the always-present targets are listed.
+fn install_destinations(executable: &Path, package: Option<(&Path, &Candidate)>) -> Result<Vec<(String, PathBuf)>> {
+    #[cfg(target_os = "macos")]
+    let optional = {
+        let _ = package;
         executable
             .parent()
             .and_then(Path::parent)
             .and_then(Path::parent)
             .and_then(Path::parent)
-            .is_some_and(|parent| parent.join("swoop-cli").is_file()),
-    )?;
+            .is_some_and(|parent| parent.join("swoop-cli").is_file())
+    };
+    // The extension payload is replaced only as a whole, and only when this installation
+    // already has one and the new package ships one.
+    #[cfg(windows)]
+    let optional = match (executable.parent(), package) {
+        (Some(parent), Some((archive, candidate)))
+            if EXTENSION_PAYLOAD.iter().all(|name| parent.join(name).is_file()) =>
+        {
+            if file_hash(archive)? != candidate.artifact.sha256.to_ascii_lowercase() {
+                return Err("待安装更新包已改变".into());
+            }
+            archive_has_root_files(archive, &EXTENSION_PAYLOAD)?
+        }
+        _ => false,
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let optional = {
+        let _ = package;
+        false
+    };
+    let targets = expected_destinations(executable, optional)?;
     #[cfg(target_os = "macos")]
     if !targets[0].1.join("Contents/Info.plist").is_file() {
         return Err("请从完整 Swoop.app 安装包中更新".into());
@@ -169,7 +267,17 @@ fn install_destinations(executable: &Path) -> Result<Vec<(String, PathBuf)>> {
     }
     Ok(targets)
 }
-fn expected_destinations(executable: &Path, with_cli: bool) -> Result<Vec<(String, PathBuf)>> {
+#[cfg(windows)]
+fn archive_has_root_files(archive: &Path, names: &[&str]) -> Result<bool> {
+    let zip =
+        zip::ZipArchive::new(File::open(archive).map_err(|e| e.to_string())?).map_err(|_| "更新包 ZIP 格式无效")?;
+    Ok(names.iter().all(|name| {
+        zip.file_names().any(|entry| {
+            entry.split_once('/').is_some_and(|(root, rest)| root.starts_with("Swoop-") && rest == *name)
+        })
+    }))
+}
+fn expected_destinations(executable: &Path, optional: bool) -> Result<Vec<(String, PathBuf)>> {
     if !executable.is_absolute()
         || executable.components().any(|part| matches!(part, Component::ParentDir | Component::CurDir))
     {
@@ -188,27 +296,30 @@ fn expected_destinations(executable: &Path, with_cli: bool) -> Result<Vec<(Strin
             return Err("请从完整 Swoop.app 安装包中更新".into());
         }
         let mut targets = vec![("Swoop.app".into(), bundle.into())];
-        if with_cli {
+        if optional {
             targets.push(("swoop-cli".into(), bundle.parent().ok_or("应用路径无效")?.join("swoop-cli")));
         }
         Ok(targets)
     }
     #[cfg(windows)]
     {
-        let _ = with_cli;
         let parent = executable.parent().ok_or("应用路径无效")?;
         if executable.file_name().and_then(|s| s.to_str()) != Some("swoop.exe") {
             return Err("Windows 应用名称应为 swoop.exe".into());
         }
-        Ok(vec![
-            ("swoop.exe".into(), executable.into()),
-            ("swoop-cli.exe".into(), parent.join("swoop-cli.exe")),
-            ("build-info.txt".into(), parent.join("build-info.txt")),
-        ])
+        let mut targets = vec![
+            ("swoop.exe".to_owned(), executable.to_owned()),
+            ("swoop-cli.exe".to_owned(), parent.join("swoop-cli.exe")),
+            ("build-info.txt".to_owned(), parent.join("build-info.txt")),
+        ];
+        if optional {
+            targets.extend(EXTENSION_PAYLOAD.iter().map(|name| (name.to_string(), parent.join(name))));
+        }
+        Ok(targets)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = with_cli;
+        let _ = optional;
         Err("此平台尚未提供安装器".into())
     }
 }
@@ -615,29 +726,54 @@ fn rename_exclusive(source: &Path, destination: &Path) -> std::io::Result<()> {
     }
     let from: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
     let to: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
-    // WRITE_THROUGH; deliberately omit REPLACE_EXISTING.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x8) } != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+    // Security scanners briefly open freshly written executables without delete sharing.
+    // Retry only those transient codes; an occupied destination is never retried or replaced.
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    let mut delay = Duration::from_millis(25);
+    let deadline = Instant::now() + RENAME_RETRY;
+    loop {
+        // WRITE_THROUGH; deliberately omit REPLACE_EXISTING.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x8) } != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        let transient = matches!(error.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION));
+        if !transient || Instant::now() + delay > deadline || fs::symlink_metadata(destination).is_ok() {
+            return Err(error);
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(400));
     }
 }
+#[cfg(windows)]
+const RENAME_RETRY: Duration = Duration::from_secs(3);
 #[cfg(not(any(target_os = "macos", windows)))]
 fn rename_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "unsupported install platform"))
 }
 
+/// How long the helper waits for the application to release its instance lock.
+const EXIT_WAIT: Duration = Duration::from_secs(120);
+
 pub fn run_helper(plan_path: &Path, token: &str) -> Result<()> {
-    run_helper_inner(plan_path, token, None)
+    run_helper_inner(plan_path, token, None, EXIT_WAIT)
 }
 
 /// Announce successful startup before waiting for the parent application's instance lock.
 /// The caller must keep that lock until it reads the matching token from the ready file.
 pub fn run_helper_ready(plan_path: &Path, token: &str, ready_path: &Path) -> Result<()> {
-    run_helper_inner(plan_path, token, Some(ready_path))
+    run_helper_inner(plan_path, token, Some(ready_path), EXIT_WAIT)
 }
 
-fn run_helper_inner(plan_path: &Path, token: &str, ready_path: Option<&Path>) -> Result<()> {
+/// [`run_helper_ready`] with a caller-chosen wait for the application to exit.
+#[doc(hidden)]
+pub fn run_helper_ready_within(plan_path: &Path, token: &str, ready_path: &Path, exit_wait: Duration) -> Result<()> {
+    run_helper_inner(plan_path, token, Some(ready_path), exit_wait)
+}
+
+fn run_helper_inner(plan_path: &Path, token: &str, ready_path: Option<&Path>, exit_wait: Duration) -> Result<()> {
     let plan: InstallPlan = read_json(plan_path)?;
     if plan.token != token || uuid::Uuid::parse_str(token).is_err() || plan_path.parent() != plan.journal_path.parent()
     {
@@ -661,10 +797,19 @@ fn run_helper_inner(plan_path: &Path, token: &str, ready_path: Option<&Path>) ->
     if let Some(ready_path) = ready_path {
         write_new_json(ready_path, &serde_json::json!({"token":token}))?;
     }
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let version = &plan.candidate.release.version;
+    let report_path = plan_path.with_file_name(format!("result-{}.json", uuid::Uuid::new_v4()));
+    let deadline = Instant::now() + exit_wait;
     while !acquired {
         if Instant::now() >= deadline {
-            return Err("应用没有在两分钟内退出，未安装更新".into());
+            // The application still owns the lock, so nothing was touched and nothing is
+            // restarted here; the record is shown the next time it starts.
+            let error = "应用没有在两分钟内退出，未安装更新";
+            let _ = write_new_json(
+                &report_path,
+                &serde_json::json!({"version":version,"installed":false,"error":error,"journal":plan.journal_path,"original_restored":true}),
+            );
+            return Err(error.into());
         }
         std::thread::sleep(Duration::from_millis(200));
         acquired = try_instance_lock(&lock)?;
@@ -674,25 +819,236 @@ fn run_helper_inner(plan_path: &Path, token: &str, ready_path: Option<&Path>) ->
     let restart_safe = installed || validate_originals(&plan).is_ok();
     let report = match &result {
         Ok(backups) => {
-            serde_json::json!({"version":plan.candidate.release.version,"backups":backups,"installed":true,"journal":plan.journal_path})
+            serde_json::json!({"version":version,"backups":backups,"installed":true,"journal":plan.journal_path})
         }
         Err(error) => {
-            serde_json::json!({"installed":false,"error":error,"journal":plan.journal_path,"original_restored":restart_safe})
+            serde_json::json!({"version":version,"installed":false,"error":error,"journal":plan.journal_path,"original_restored":restart_safe})
         }
     };
-    let report_result =
-        write_new_json(&plan_path.with_file_name(format!("result-{}.json", uuid::Uuid::new_v4())), &report);
+    let report_result = write_new_json(&report_path, &report);
     FileExt::unlock(&lock).map_err(|e| e.to_string())?;
     drop(lock);
     if restart_safe {
+        // The helper's own output goes to installer.log; the application must not inherit it.
         std::process::Command::new(&plan.executable)
             .env("SWOOP_DATA_DIR", &plan.data_directory)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| format!("更新处理结束，重启失败：{e}；恢复记录：{}", plan.journal_path.display()))?;
     }
     result?;
     report_result?;
     Ok(())
+}
+
+/// What the last helper run did, for the application to report after it starts again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub installed: bool,
+    /// The version the update was for; empty when an older helper wrote a failure record.
+    pub version: String,
+    pub error: Option<String>,
+    /// False when the original files could not be verified and need manual recovery.
+    pub original_restored: bool,
+}
+
+/// Returns the newest unreported helper result and marks every pending result as reported.
+pub fn take_outcome(updates: &Path) -> Option<Outcome> {
+    let mut newest: Option<(std::time::SystemTime, Outcome)> = None;
+    for directory in install_directories(updates) {
+        let Ok(entries) = fs::read_dir(&directory) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !uuid_named(&name, "result-", ".json") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(value) = read_json::<serde_json::Value>(&path) else { continue };
+            let modified = entry.metadata().and_then(|meta| meta.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            // A result that cannot be marked is not reported, so it can never repeat.
+            if fs::rename(&path, path.with_file_name(name.replacen("result-", "reported-", 1))).is_err() {
+                continue;
+            }
+            let Some(installed) = value["installed"].as_bool() else { continue };
+            let outcome = Outcome {
+                installed,
+                version: value["version"].as_str().unwrap_or_default().to_owned(),
+                error: value["error"].as_str().map(str::to_owned),
+                original_restored: installed || value["original_restored"].as_bool().unwrap_or(false),
+            };
+            if newest.as_ref().is_none_or(|(at, _)| modified >= *at) {
+                newest = Some((modified, outcome));
+            }
+        }
+    }
+    newest.map(|(_, outcome)| outcome)
+}
+
+fn uuid_named(name: &str, prefix: &str, suffix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(suffix))
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+fn install_directories(updates: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(updates) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter(|entry| uuid_named(&entry.file_name().to_string_lossy(), "install-", ""))
+        .map(|entry| entry.path())
+        .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+        .collect()
+}
+
+#[derive(Debug, Default)]
+pub struct Cleanup {
+    pub removed: Vec<PathBuf>,
+    pub kept: Vec<PathBuf>,
+    pub errors: Vec<String>,
+}
+
+/// Removes what finished updates left behind: staging directories with their helper copy and
+/// unpacked package, downloaded archives, and the old-version backups in the installation
+/// directory. Call it from the running application once it holds the instance lock.
+///
+/// Backups go only when `executable` is the installation the plan updated and it now runs
+/// `current` at or above the plan's version. Every file removed from an installation
+/// directory is first matched against the hash the journal recorded for it. Interrupted or
+/// manually recoverable updates are left exactly as they are.
+pub fn cleanup(updates: &Path, executable: &Path, current: &str) -> Cleanup {
+    let mut report = Cleanup::default();
+    let executable = canonical(executable).ok();
+    let current = semver::Version::parse(current).ok();
+    let mut retained_archives = HashSet::new();
+    for directory in install_directories(updates) {
+        let (leftovers, archive) = match settle(&directory, executable.as_deref(), current.as_ref()) {
+            (Some(leftovers), archive) => (leftovers, archive),
+            (None, archive) => {
+                retained_archives.extend(archive);
+                report.kept.push(directory);
+                continue;
+            }
+        };
+        let removed = leftovers.iter().try_for_each(|path| remove_tree(path)).and_then(|()| remove_tree(&directory));
+        match removed {
+            Ok(()) => report.removed.push(directory),
+            Err(error) => {
+                // Retried at the next start; the archive stays until its plan is gone.
+                retained_archives.extend(archive);
+                report.errors.push(format!("{}：{error}", directory.display()));
+            }
+        }
+    }
+    let Ok(entries) = fs::read_dir(updates) else { return report };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !uuid_named(&name.to_string_lossy(), "swoop-update-", ".zip")
+            || retained_archives.contains(&name)
+            || !fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.is_file())
+        {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => report.removed.push(entry.path()),
+            Err(error) => report.errors.push(format!("{}：{error}", entry.path().display())),
+        }
+    }
+    report
+}
+
+/// Decides one staging directory: `Some(files)` lists the verified installation-directory
+/// leftovers to delete together with it, `None` keeps everything. The second value is the
+/// archive file name its plan refers to.
+fn settle(
+    directory: &Path,
+    executable: Option<&Path>,
+    current: Option<&semver::Version>,
+) -> (Option<Vec<PathBuf>>, Option<std::ffi::OsString>) {
+    let journal_path = directory.join("journal.json");
+    let has_journal = fs::symlink_metadata(&journal_path).is_ok();
+    let plan = read_json::<InstallPlan>(&directory.join("plan.json"))
+        .ok()
+        .filter(|plan| validate_shape(plan).is_ok() && same_path(&plan.journal_path, &journal_path));
+    let Some(plan) = plan else {
+        // Without a usable plan nothing outside this directory can be identified. Staging
+        // that never reached the installation is disposable; a journal is kept for a person.
+        return ((!has_journal).then(Vec::new), None);
+    };
+    let archive = plan.archive.file_name().map(|name| name.to_owned());
+    let verdict = if has_journal { settle_journal(&plan, executable, current) } else { settle_unapplied(&plan) };
+    (verdict, archive)
+}
+/// Never applied, or failed before the journal: only replacements named by this plan's
+/// random token can exist.
+fn settle_unapplied(plan: &InstallPlan) -> Option<Vec<PathBuf>> {
+    let mut leftovers = Vec::new();
+    for (index, target) in plan.targets.iter().enumerate() {
+        let replacement = target.destination.parent()?.join(format!(".swoop-new-{}-{index}", plan.token));
+        if fs::symlink_metadata(&replacement).is_ok() {
+            leftovers.push(replacement);
+        }
+    }
+    Some(leftovers)
+}
+fn settle_journal(
+    plan: &InstallPlan,
+    executable: Option<&Path>,
+    current: Option<&semver::Version>,
+) -> Option<Vec<PathBuf>> {
+    let journal = read_journal(plan).ok()?;
+    // `Some(true)`: present and exactly what the journal recorded. `None` keeps everything,
+    // because a present file with other content is not ours to delete.
+    let recorded = |path: &Path, hash: &str| -> Option<bool> {
+        if fs::symlink_metadata(path).is_err() {
+            return Some(false);
+        }
+        (tree_hash(path).ok()? == hash).then_some(true)
+    };
+    let mut leftovers = Vec::new();
+    match journal.phase {
+        Phase::Committed => {
+            let version = semver::Version::parse(&plan.candidate.release.version).ok()?;
+            if !executable.is_some_and(|executable| same_path(executable, &plan.executable)) || *current? < version {
+                return None;
+            }
+            for entry in &journal.entries {
+                if recorded(&entry.backup, &entry.old_hash)? {
+                    leftovers.push(entry.backup.clone());
+                }
+            }
+        }
+        Phase::RolledBack => {
+            for entry in &journal.entries {
+                if recorded(&entry.replacement, &entry.new_hash)? {
+                    leftovers.push(entry.replacement.clone());
+                }
+                if recorded(&entry.backup, &entry.old_hash)? {
+                    leftovers.push(entry.backup.clone());
+                }
+                // Recovery parks an already published new version under an unrecorded name.
+                for sibling in fs::read_dir(entry.destination.parent()?).ok()?.flatten() {
+                    if sibling.file_name().to_string_lossy().starts_with(".swoop-rollback-")
+                        && tree_hash(&sibling.path()).is_ok_and(|hash| hash == entry.new_hash)
+                    {
+                        leftovers.push(sibling.path());
+                    }
+                }
+            }
+        }
+        Phase::Prepared | Phase::RecoveryRequired => return None,
+    }
+    leftovers.sort();
+    leftovers.dedup();
+    Some(leftovers)
+}
+fn remove_tree(path: &Path) -> Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    if metadata.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }.map_err(|e| e.to_string())
 }
 
 fn try_instance_lock(lock: &File) -> Result<bool> {
@@ -723,6 +1079,94 @@ mod tests {
         fs::create_dir(&destination).unwrap();
         assert!(move_exclusive(&source, &destination).is_err());
         assert!(source.is_dir() && destination.is_dir());
+    }
+    #[test]
+    #[cfg(windows)]
+    fn canonical_paths_drop_the_verbatim_prefix_only_when_equivalent() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("安装 目录").join("swoop.exe");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"exe").unwrap();
+        assert!(fs::canonicalize(&file).unwrap().to_string_lossy().starts_with(r"\\?\"));
+        let plain = canonical(&file).unwrap();
+        assert!(!plain.to_string_lossy().starts_with(r"\\"), "{}", plain.display());
+        assert_eq!(fs::read(&plain).unwrap(), b"exe");
+        assert!(same_path(&plain, &fs::canonicalize(&file).unwrap()));
+        assert!(same_path(&plain, Path::new(&plain.to_string_lossy().to_uppercase())));
+        assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\server\share\a\b.txt")), Path::new(r"\\server\share\a\b.txt"));
+        // Win32 would reinterpret these without the prefix, so they stay verbatim.
+        for kept in [r"\\?\C:\a\con\swoop.exe", r"\\?\C:\a\trailing.\swoop.exe", r"\\?\Volume{0}\swoop.exe"] {
+            assert_eq!(plain_path(PathBuf::from(kept)), Path::new(kept));
+        }
+        let long = format!(r"\\?\C:\{}\swoop.exe", "x".repeat(250));
+        assert_eq!(plain_path(PathBuf::from(&long)), Path::new(&long));
+    }
+    #[test]
+    #[cfg(windows)]
+    fn rename_waits_out_a_brief_sharing_violation_but_fails_on_a_lasting_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::write(&source, b"new version").unwrap();
+        // Share mode without FILE_SHARE_DELETE, as a scanner inspecting a new executable holds it.
+        let scanner = OpenOptions::new().read(true).share_mode(1).open(&source).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(scanner);
+        });
+        let started = Instant::now();
+        move_exclusive(&source, &temp.path().join("destination")).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(250), "{:?}", started.elapsed());
+        release.join().unwrap();
+        assert_eq!(fs::read(temp.path().join("destination")).unwrap(), b"new version");
+
+        let held = temp.path().join("held");
+        fs::write(&held, b"still scanned").unwrap();
+        let scanner = OpenOptions::new().read(true).share_mode(1).open(&held).unwrap();
+        let started = Instant::now();
+        assert!(move_exclusive(&held, &temp.path().join("never")).is_err());
+        assert!(started.elapsed() >= RENAME_RETRY - Duration::from_millis(500), "{:?}", started.elapsed());
+        drop(scanner);
+        assert!(held.is_file() && !temp.path().join("never").exists());
+    }
+    #[test]
+    #[cfg(any(target_os = "macos", windows))]
+    fn unwritable_installation_directory_is_reported_before_anything_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("installed");
+        fs::create_dir(&directory).unwrap();
+        let destinations = vec![
+            ("a".to_owned(), directory.join("a")),
+            ("b".to_owned(), directory.join("b")),
+        ];
+        ensure_writable(&destinations).unwrap();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0, "the probe file must not remain");
+        let deny = |on: bool| {
+            #[cfg(windows)]
+            {
+                // Deny "create files" to everyone, the right a Program Files install lacks.
+                let rule = if on { "/deny" } else { "/remove:d" };
+                let grant = if on { "*S-1-1-0:(WD)" } else { "*S-1-1-0" };
+                let status = std::process::Command::new("icacls")
+                    .arg(&directory)
+                    .args([rule, grant])
+                    .stdout(std::process::Stdio::null())
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&directory, fs::Permissions::from_mode(if on { 0o555 } else { 0o755 })).unwrap();
+            }
+        };
+        deny(true);
+        let error = ensure_writable(&destinations);
+        deny(false);
+        let error = error.unwrap_err();
+        assert!(error.contains("无法写入安装目录") && error.contains("installed"), "{error}");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
     }
     #[test]
     fn portable_zip_names_reject_windows_aliases() {

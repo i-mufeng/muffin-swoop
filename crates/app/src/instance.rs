@@ -217,6 +217,8 @@ fn conflict_policy_name(policy: swoop_core::FileConflictPolicy) -> &'static str 
 pub enum Command {
     Status,
     Show,
+    /// Same as the tray's quit: cancels desktop work and closes once it has stopped.
+    Quit,
     Resolve {
         id: u64,
         action: ConflictAction,
@@ -288,7 +290,8 @@ impl Command {
     pub fn desktop(&self) -> bool {
         matches!(
             self,
-            Self::MediaAdd { .. }
+            Self::Quit
+                | Self::MediaAdd { .. }
                 | Self::MediaStatus { .. }
                 | Self::MediaStop { .. }
                 | Self::MediaLimit { .. }

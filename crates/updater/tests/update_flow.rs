@@ -1,9 +1,9 @@
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use std::io::{Cursor, Write};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use std::path::Path;
 use swoop_updater::{Artifact, Candidate, Channel, Release, SignedFeed, UpdateConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -283,7 +283,36 @@ async fn wrong_hash_short_response_and_cancellation_never_publish_a_package() {
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
+/// 安装布局：macOS 是 `Swoop.app` 加同级 `swoop-cli`，Windows 是并排的三件套。
 #[cfg(target_os = "macos")]
+mod layout {
+    pub const EXECUTABLE: &str = "Swoop.app/Contents/MacOS/swoop";
+    pub const CLI: &str = "swoop-cli";
+    /// 可执行文件之外、同样受指纹保护的安装内容。
+    pub const RESOURCE: &str = "Swoop.app/Contents/Info.plist";
+    pub const TARGETS: usize = 2;
+    pub fn target() -> String {
+        format!("{}-apple-darwin", std::env::consts::ARCH)
+    }
+    pub fn backup_executable(backups: &[std::path::PathBuf]) -> std::path::PathBuf {
+        backups[0].join("Contents/MacOS/swoop")
+    }
+}
+#[cfg(windows)]
+mod layout {
+    pub const EXECUTABLE: &str = "swoop.exe";
+    pub const CLI: &str = "swoop-cli.exe";
+    pub const RESOURCE: &str = "build-info.txt";
+    pub const TARGETS: usize = 3;
+    pub fn target() -> String {
+        format!("{}-pc-windows-msvc", std::env::consts::ARCH)
+    }
+    pub fn backup_executable(backups: &[std::path::PathBuf]) -> std::path::PathBuf {
+        backups[0].clone()
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
 fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, body) in entries {
@@ -293,63 +322,122 @@ fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn installation(directory: &Path) -> std::path::PathBuf {
-    let executable = directory.join("installed/Swoop.app/Contents/MacOS/swoop");
+    let installed = directory.join("installed");
+    let executable = installed.join(layout::EXECUTABLE);
     std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
     std::fs::write(&executable, b"old executable").unwrap();
-    std::fs::write(directory.join("installed/Swoop.app/Contents/Info.plist"), b"old plist").unwrap();
-    std::fs::write(directory.join("installed/swoop-cli"), b"old cli").unwrap();
-    std::fs::write(directory.join("installed/user-file.txt"), b"user file").unwrap();
+    std::fs::write(installed.join(layout::RESOURCE), b"old resource").unwrap();
+    std::fs::write(installed.join(layout::CLI), b"old cli").unwrap();
+    std::fs::write(installed.join("user-file.txt"), b"user file").unwrap();
     executable
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
+fn build_info(executable: &[u8]) -> String {
+    format!(
+        "name=Swoop\napplication_id=com.muffin.swoop\nversion={}\ntarget={}\nbinary_sha256={}\ncli_sha256={}\n",
+        feed_version(),
+        layout::target(),
+        swoop_updater::hex(&Sha256::digest(executable)),
+        swoop_updater::hex(&Sha256::digest(b"new cli"))
+    )
+}
+/// 完整更新包的条目；`extra` 追加在根目录下。
+#[cfg(any(target_os = "macos", windows))]
+fn package(executable: &[u8], build: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let root = |name: &str| format!("Swoop-test/{name}");
+    let mut entries = vec![(root(layout::EXECUTABLE), executable), (root(layout::CLI), b"new cli".as_slice())];
+    #[cfg(target_os = "macos")]
+    entries.push((root(layout::RESOURCE), b"new plist".as_slice()));
+    entries.push((root("build-info.txt"), build.as_bytes()));
+    entries.extend(extra.iter().map(|(name, body)| (root(name), *body)));
+    archive(&entries.iter().map(|(name, body)| (name.as_str(), *body)).collect::<Vec<_>>())
+}
+#[cfg(any(target_os = "macos", windows))]
 fn good_archive() -> Vec<u8> {
     archive_with_executable(b"new executable")
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn archive_with_executable(executable: &[u8]) -> Vec<u8> {
-    let build = format!(
-        "name=Swoop\napplication_id=com.muffin.swoop\nversion={}\ntarget={}-apple-darwin\nbinary_sha256={}\ncli_sha256={}\n",
-        feed_version(),
-        std::env::consts::ARCH,
-        swoop_updater::hex(&Sha256::digest(executable)),
-        swoop_updater::hex(&Sha256::digest(b"new cli"))
-    );
-    archive(&[
-        ("Swoop-test/Swoop.app/Contents/MacOS/swoop", executable),
-        ("Swoop-test/Swoop.app/Contents/Info.plist", b"new plist"),
-        ("Swoop-test/swoop-cli", b"new cli"),
-        ("Swoop-test/build-info.txt", build.as_bytes()),
-    ])
+    package(executable, &build_info(executable), &[])
 }
-#[cfg(target_os = "macos")]
-fn plan(directory: &Path, bytes: &[u8]) -> swoop_updater::InstallPlan {
-    let executable = installation(directory);
-    let path = directory.join("update.zip");
+/// 下载目录与真实应用一致：`updates/swoop-update-<uuid>.zip`。
+#[cfg(any(target_os = "macos", windows))]
+fn stage_archive(directory: &Path, bytes: &[u8]) -> std::path::PathBuf {
+    let updates = directory.join("updates");
+    std::fs::create_dir_all(&updates).unwrap();
+    let path = updates.join(format!("swoop-update-{}.zip", uuid::Uuid::new_v4()));
     std::fs::write(&path, bytes).unwrap();
+    path
+}
+#[cfg(any(target_os = "macos", windows))]
+fn plan_for(directory: &Path, executable: &Path, bytes: &[u8]) -> swoop_updater::InstallPlan {
+    let path = stage_archive(directory, bytes);
     let data = directory.join("data");
-    std::fs::create_dir(&data).unwrap();
-    let (path, _, _) = swoop_updater::prepare(&candidate(bytes), &path, &executable, &data).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let (path, _, _) = swoop_updater::prepare(&candidate(bytes), &path, executable, &data).unwrap();
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+#[cfg(any(target_os = "macos", windows))]
+fn plan(directory: &Path, bytes: &[u8]) -> swoop_updater::InstallPlan {
+    plan_for(directory, &installation(directory), bytes)
+}
+#[cfg(any(target_os = "macos", windows))]
+fn journal(plan: &swoop_updater::InstallPlan) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(&plan.journal_path).unwrap()).unwrap()
+}
+#[cfg(any(target_os = "macos", windows))]
+fn set_phase(plan: &swoop_updater::InstallPlan, phase: &str) {
+    let mut journal = journal(plan);
+    journal["phase"] = phase.into();
+    std::fs::write(&plan.journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+}
+/// 安装目录里除原有文件外的名字（备份、未发布的新版、回滚暂存）。
+#[cfg(any(target_os = "macos", windows))]
+fn leftovers(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory.join("installed"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".swoop-"))
+        .collect();
+    names.sort();
+    names
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn installation_replaces_only_app_and_cli_and_keeps_backups() {
     let directory = tempfile::tempdir().unwrap();
     let plan = plan(directory.path(), &good_archive());
     let backups = swoop_updater::apply(&plan).unwrap();
     assert_eq!(std::fs::read(&plan.executable).unwrap(), b"new executable");
-    assert_eq!(std::fs::read(directory.path().join("installed/swoop-cli")).unwrap(), b"new cli");
+    assert_eq!(std::fs::read(directory.path().join("installed").join(layout::CLI)).unwrap(), b"new cli");
     assert_eq!(std::fs::read(directory.path().join("installed/user-file.txt")).unwrap(), b"user file");
-    assert_eq!(backups.len(), 2);
-    assert_eq!(std::fs::read(backups[0].join("Contents/MacOS/swoop")).unwrap(), b"old executable");
+    assert_eq!(backups.len(), layout::TARGETS);
+    assert_eq!(std::fs::read(layout::backup_executable(&backups)).unwrap(), b"old executable");
     assert_eq!(std::fs::read(&backups[1]).unwrap(), b"old cli");
+    #[cfg(windows)]
+    {
+        assert_eq!(plan.targets.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), [
+            "swoop.exe",
+            "swoop-cli.exe",
+            "build-info.txt"
+        ]);
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("installed/build-info.txt")).unwrap(),
+            build_info(b"new executable")
+        );
+        assert_eq!(std::fs::read(&backups[2]).unwrap(), b"old resource");
+        // 计划与助手重启应用使用普通盘符路径，而不是 canonicalize 的 \\?\ 形式。
+        for path in [&plan.executable, &plan.archive, &plan.data_directory, &plan.journal_path] {
+            assert!(!path.to_string_lossy().starts_with(r"\\"), "{}", path.display());
+        }
+    }
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn changed_installed_executable_or_archive_blocks_installation() {
     for change_executable in [true, false] {
         let directory = tempfile::tempdir().unwrap();
@@ -364,7 +452,7 @@ fn changed_installed_executable_or_archive_blocks_installation() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn traversal_and_case_aliases_are_rejected_before_modifying_app() {
     for bytes in [archive(&[("../outside", b"evil")]), archive(&[("Swoop-test/a", b"a"), ("Swoop-test/A", b"b")])] {
         let directory = tempfile::tempdir().unwrap();
@@ -372,16 +460,17 @@ fn traversal_and_case_aliases_are_rejected_before_modifying_app() {
         assert!(swoop_updater::apply(&plan).is_err());
         assert_eq!(std::fs::read(&plan.executable).unwrap(), b"old executable");
         assert!(!directory.path().join("outside").exists());
+        assert!(!directory.path().join("updates/outside").exists());
     }
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn changed_cli_or_bundle_resource_blocks_installation_before_any_move() {
-    for relative in ["installed/swoop-cli", "installed/Swoop.app/Contents/Info.plist"] {
+    for relative in [layout::CLI, layout::RESOURCE] {
         let directory = tempfile::tempdir().unwrap();
         let plan = plan(directory.path(), &good_archive());
-        let changed = directory.path().join(relative);
+        let changed = directory.path().join("installed").join(relative);
         std::fs::write(&changed, b"external resource edit").unwrap();
         assert!(swoop_updater::apply(&plan).is_err());
         assert_eq!(std::fs::read(&plan.executable).unwrap(), b"old executable");
@@ -391,86 +480,74 @@ fn changed_cli_or_bundle_resource_blocks_installation_before_any_move() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn interrupted_publication_recovers_from_durable_journal_at_each_boundary() {
-    for boundary in 0..3 {
-        let directory = tempfile::tempdir().unwrap();
-        let plan = plan(directory.path(), &good_archive());
-        swoop_updater::apply(&plan).unwrap();
-        let mut journal: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&plan.journal_path).unwrap()).unwrap();
-        // Reproduce persisted Prepared state after the first backup move, first publication,
-        // and final publication respectively. Files are real filesystem objects.
-        journal["phase"] = "Prepared".into();
-        if boundary < 2 {
-            let cli = &journal["entries"][1];
-            let destination = Path::new(cli["destination"].as_str().unwrap());
-            let replacement = Path::new(cli["replacement"].as_str().unwrap());
-            let backup = Path::new(cli["backup"].as_str().unwrap());
-            std::fs::rename(destination, replacement).unwrap();
-            std::fs::rename(backup, destination).unwrap();
+    // `moved_out` 个目标的原件已移入备份，其中 `published` 个已发布新版：覆盖每个目标
+    // “原件移出后”“新版发布后”两个中断点，以及全部发布但尚未记录完成。
+    for moved_out in 1..=layout::TARGETS {
+        for published in [moved_out - 1, moved_out] {
+            let directory = tempfile::tempdir().unwrap();
+            let plan = plan(directory.path(), &good_archive());
+            swoop_updater::apply(&plan).unwrap();
+            let recorded = journal(&plan);
+            let entry = |index: usize, field: &str| {
+                std::path::PathBuf::from(recorded["entries"][index][field].as_str().unwrap())
+            };
+            // 从完整安装的真实文件倒推出中断时的磁盘状态。
+            for index in (published..layout::TARGETS).rev() {
+                std::fs::rename(entry(index, "destination"), entry(index, "replacement")).unwrap();
+                if index >= moved_out {
+                    std::fs::rename(entry(index, "backup"), entry(index, "destination")).unwrap();
+                }
+            }
+            set_phase(&plan, "Prepared");
+            let state = format!("moved_out={moved_out} published={published}");
+            assert!(swoop_updater::apply(&plan).unwrap_err().contains("已恢复原版本"), "{state}");
+            assert_eq!(std::fs::read(&plan.executable).unwrap(), b"old executable", "{state}");
+            assert_eq!(
+                std::fs::read(directory.path().join("installed").join(layout::CLI)).unwrap(),
+                b"old cli",
+                "{state}"
+            );
+            assert_eq!(
+                std::fs::read(directory.path().join("installed").join(layout::RESOURCE)).unwrap(),
+                b"old resource",
+                "{state}"
+            );
+            assert_eq!(journal(&plan)["phase"], "RolledBack", "{state}");
         }
-        if boundary == 0 {
-            let bundle = &journal["entries"][0];
-            std::fs::rename(
-                Path::new(bundle["destination"].as_str().unwrap()),
-                Path::new(bundle["replacement"].as_str().unwrap()),
-            )
-            .unwrap();
-        }
-        std::fs::write(&plan.journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
-        assert!(swoop_updater::apply(&plan).unwrap_err().contains("已恢复原版本"));
-        assert_eq!(std::fs::read(&plan.executable).unwrap(), b"old executable");
-        assert_eq!(std::fs::read(directory.path().join("installed/swoop-cli")).unwrap(), b"old cli");
-        let recovered: serde_json::Value = serde_json::from_slice(&std::fs::read(&plan.journal_path).unwrap()).unwrap();
-        assert_eq!(recovered["phase"], "RolledBack");
     }
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn recovery_keeps_external_replacement_and_retains_original_backup() {
     let directory = tempfile::tempdir().unwrap();
     let plan = plan(directory.path(), &good_archive());
     let backups = swoop_updater::apply(&plan).unwrap();
-    let mut journal: serde_json::Value = serde_json::from_slice(&std::fs::read(&plan.journal_path).unwrap()).unwrap();
-    journal["phase"] = "Prepared".into();
-    std::fs::write(&plan.journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    set_phase(&plan, "Prepared");
     std::fs::write(&plan.executable, b"external user replacement").unwrap();
     assert!(swoop_updater::apply(&plan).unwrap_err().contains("人工恢复"));
     assert_eq!(std::fs::read(&plan.executable).unwrap(), b"external user replacement");
-    assert_eq!(std::fs::read(backups[0].join("Contents/MacOS/swoop")).unwrap(), b"old executable");
-    let recorded: serde_json::Value = serde_json::from_slice(&std::fs::read(&plan.journal_path).unwrap()).unwrap();
-    assert_eq!(recorded["phase"], "RecoveryRequired");
+    assert_eq!(std::fs::read(layout::backup_executable(&backups)).unwrap(), b"old executable");
+    assert_eq!(journal(&plan)["phase"], "RecoveryRequired");
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn wrong_platform_binary_hash_and_reserved_archive_names_are_rejected() {
-    for field in ["target=x86_64-pc-windows-msvc", "binary_sha256=0000", "application_id=other.app"] {
-        let build = format!(
-            "name=Swoop\napplication_id=com.muffin.swoop\nversion={}\ntarget={}-apple-darwin\nbinary_sha256={}\ncli_sha256={}\n",
-            feed_version(),
-            std::env::consts::ARCH,
-            swoop_updater::hex(&Sha256::digest(b"new executable")),
-            swoop_updater::hex(&Sha256::digest(b"new cli"))
-        );
+    for field in ["target=other-unknown-target", "binary_sha256=0000", "application_id=other.app"] {
         let field_name = field.split_once('=').unwrap().0;
-        let build = build
+        let build = build_info(b"new executable")
             .lines()
             .map(|line| if line.starts_with(&format!("{field_name}=")) { field } else { line })
             .collect::<Vec<_>>()
             .join("\n");
-        let bytes = archive(&[
-            ("Swoop-test/Swoop.app/Contents/MacOS/swoop", b"new executable"),
-            ("Swoop-test/Swoop.app/Contents/Info.plist", b"new plist"),
-            ("Swoop-test/swoop-cli", b"new cli"),
-            ("Swoop-test/build-info.txt", build.as_bytes()),
-        ]);
         let directory = tempfile::tempdir().unwrap();
-        let plan = plan(directory.path(), &bytes);
-        assert!(swoop_updater::apply(&plan).is_err());
+        let plan = plan(directory.path(), &package(b"new executable", &build, &[]));
+        assert!(swoop_updater::apply(&plan).is_err(), "{field}");
         assert_eq!(std::fs::read(&plan.executable).unwrap(), b"old executable");
+        assert!(leftovers(directory.path()).is_empty(), "{field}");
     }
     for name in ["Swoop-test/CON", "Swoop-test/file.", "Swoop-test/file ", "Swoop-test/a:stream", "Swoop-test/a\\b"] {
         let directory = tempfile::tempdir().unwrap();
@@ -478,6 +555,242 @@ fn wrong_platform_binary_hash_and_reserved_archive_names_are_rejected() {
         assert!(swoop_updater::apply(&plan).is_err(), "{name}");
         assert_eq!(std::fs::read(&plan.executable).unwrap(), b"old executable");
     }
+}
+
+#[test]
+#[cfg(any(target_os = "macos", windows))]
+fn committed_journal_is_idempotent_but_never_accepts_later_external_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = plan(directory.path(), &good_archive());
+    let backups = swoop_updater::apply(&plan).unwrap();
+    assert_eq!(swoop_updater::apply(&plan).unwrap(), backups);
+    std::fs::write(&plan.executable, b"external edit after completion").unwrap();
+    assert!(swoop_updater::apply(&plan).is_err());
+    assert_eq!(std::fs::read(&plan.executable).unwrap(), b"external edit after completion");
+}
+
+#[cfg(windows)]
+const PAYLOAD: [&str; 3] = ["swoop-extension.crx", "swoop-extension.xpi", "swoop-extension-info.json"];
+
+/// 安装包与 zip 把浏览器扩展负载放在 exe 旁；自更新必须把它与程序一起换成新版本。
+#[test]
+#[cfg(windows)]
+fn windows_update_replaces_the_bundled_extension_payload_as_a_whole() {
+    let new_payload: Vec<(&str, &[u8])> = PAYLOAD.iter().map(|name| (*name, b"new payload".as_slice())).collect();
+    let with_payload = package(b"new executable", &build_info(b"new executable"), &new_payload);
+    let install_payload = |directory: &Path, names: &[&str]| {
+        let executable = installation(directory);
+        for name in names {
+            std::fs::write(directory.join("installed").join(name), b"old payload").unwrap();
+        }
+        executable
+    };
+    let read = |directory: &Path, name: &str| std::fs::read(directory.join("installed").join(name)).ok();
+
+    // 安装目录和更新包都带完整负载：六个目标一起替换，旧负载进备份。
+    let directory = tempfile::tempdir().unwrap();
+    let executable = install_payload(directory.path(), &PAYLOAD);
+    let plan = plan_for(directory.path(), &executable, &with_payload);
+    assert_eq!(plan.targets.len(), 6);
+    let backups = swoop_updater::apply(&plan).unwrap();
+    assert_eq!(backups.len(), 6);
+    for (index, name) in PAYLOAD.iter().enumerate() {
+        assert_eq!(read(directory.path(), name).as_deref(), Some(b"new payload".as_slice()), "{name}");
+        assert_eq!(std::fs::read(&backups[3 + index]).unwrap(), b"old payload", "{name}");
+    }
+    assert_eq!(std::fs::read(&plan.executable).unwrap(), b"new executable");
+
+    // 更新包没有负载：只换三件套，已装的旧负载原样保留。
+    let directory = tempfile::tempdir().unwrap();
+    let executable = install_payload(directory.path(), &PAYLOAD);
+    let plan = plan_for(directory.path(), &executable, &good_archive());
+    assert_eq!(plan.targets.len(), 3);
+    swoop_updater::apply(&plan).unwrap();
+    for name in PAYLOAD {
+        assert_eq!(read(directory.path(), name).as_deref(), Some(b"old payload".as_slice()), "{name}");
+    }
+
+    // 安装目录没有负载或只有一部分：不新增，也不替换零散文件。
+    for present in [&PAYLOAD[..0], &PAYLOAD[..2]] {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = install_payload(directory.path(), present);
+        let plan = plan_for(directory.path(), &executable, &with_payload);
+        assert_eq!(plan.targets.len(), 3);
+        swoop_updater::apply(&plan).unwrap();
+        for name in PAYLOAD {
+            let expected = present.contains(&name).then_some(b"old payload".as_slice());
+            assert_eq!(read(directory.path(), name).as_deref(), expected, "{name}");
+        }
+    }
+}
+
+/// 新版本启动后清理：暂存目录、助手副本、解压内容、下载的更新包和安装目录里的旧版备份。
+#[test]
+#[cfg(any(target_os = "macos", windows))]
+fn cleanup_after_a_committed_update_needs_the_updated_installation_running_the_new_version() {
+    let directory = tempfile::tempdir().unwrap();
+    let updates = directory.path().join("updates");
+    let plan = plan(directory.path(), &good_archive());
+    let staging = plan.journal_path.parent().unwrap().to_owned();
+    swoop_updater::apply(&plan).unwrap();
+    assert_eq!(leftovers(directory.path()).len(), layout::TARGETS);
+    assert!(staging.join(if cfg!(windows) { "swoop-update-helper.exe" } else { "swoop-update-helper" }).exists());
+
+    // 仍是旧版本在运行（例如用户手动换回了旧程序）：备份要留着。
+    let report = swoop_updater::cleanup(&updates, &plan.executable, env!("CARGO_PKG_VERSION"));
+    assert!(report.removed.is_empty() && report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.kept, std::slice::from_ref(&staging));
+    // 共用数据目录的另一份安装在运行：不动别人的备份。
+    let other = tempfile::tempdir().unwrap();
+    let other_executable = installation(other.path());
+    let report = swoop_updater::cleanup(&updates, &other_executable, &feed_version());
+    assert!(report.removed.is_empty() && report.errors.is_empty(), "{report:?}");
+    assert_eq!(leftovers(directory.path()).len(), layout::TARGETS);
+    assert!(plan.archive.exists() && plan.journal_path.exists());
+
+    // 不认识的文件不属于更新器，留在原处。
+    std::fs::write(updates.join("notes.txt"), b"user note").unwrap();
+    std::fs::write(updates.join("swoop-update-not-a-uuid.zip"), b"user archive").unwrap();
+    let report = swoop_updater::cleanup(&updates, &plan.executable, &feed_version());
+    assert!(report.errors.is_empty() && report.kept.is_empty(), "{report:?}");
+    assert!(leftovers(directory.path()).is_empty());
+    assert!(!staging.exists() && !plan.archive.exists());
+    assert_eq!(std::fs::read(&plan.executable).unwrap(), b"new executable");
+    assert_eq!(std::fs::read(directory.path().join("installed/user-file.txt")).unwrap(), b"user file");
+    let mut remaining: Vec<_> =
+        std::fs::read_dir(&updates).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    remaining.sort();
+    assert_eq!(remaining, ["notes.txt", "swoop-update-not-a-uuid.zip"]);
+    // 重复执行是空操作。
+    let report = swoop_updater::cleanup(&updates, &plan.executable, &feed_version());
+    assert!(report.removed.is_empty() && report.kept.is_empty() && report.errors.is_empty(), "{report:?}");
+}
+
+#[test]
+#[cfg(any(target_os = "macos", windows))]
+fn cleanup_never_deletes_a_backup_that_no_longer_matches_the_journal() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = plan(directory.path(), &good_archive());
+    let backups = swoop_updater::apply(&plan).unwrap();
+    std::fs::write(&backups[1], b"someone edited the backup").unwrap();
+    let report = swoop_updater::cleanup(&directory.path().join("updates"), &plan.executable, &feed_version());
+    assert!(report.removed.is_empty() && report.errors.is_empty(), "{report:?}");
+    assert_eq!(leftovers(directory.path()).len(), layout::TARGETS);
+    assert_eq!(std::fs::read(&backups[1]).unwrap(), b"someone edited the backup");
+    assert!(plan.journal_path.exists() && plan.archive.exists());
+}
+
+#[test]
+#[cfg(any(target_os = "macos", windows))]
+fn cleanup_removes_rolled_back_and_never_applied_attempts_with_their_archives() {
+    // 回滚后：已发布过的新版被停放在 .swoop-rollback-*，原件已回到原位。
+    let directory = tempfile::tempdir().unwrap();
+    let updates = directory.path().join("updates");
+    let rolled_back = plan(directory.path(), &good_archive());
+    swoop_updater::apply(&rolled_back).unwrap();
+    set_phase(&rolled_back, "Prepared");
+    assert!(swoop_updater::apply(&rolled_back).unwrap_err().contains("已恢复原版本"));
+    assert_eq!(leftovers(directory.path()).len(), layout::TARGETS);
+    assert!(leftovers(directory.path()).iter().all(|name| name.starts_with(".swoop-rollback-")));
+    // 同一安装上另一次只准备、未安装的尝试，外加一次在写 journal 前失败留下的新版副本。
+    let prepared = plan_for(directory.path(), &rolled_back.executable, &good_archive());
+    let stray = directory.path().join("installed").join(format!(".swoop-new-{}-0", prepared.token));
+    std::fs::write(&stray, b"copied before the failure").unwrap();
+    // 下载后从未准备安装的更新包。
+    let orphan = stage_archive(directory.path(), b"downloaded, never installed");
+    // 用户自己放在安装目录里、名字相似的文件：内容对不上记录，不删。
+    let foreign = directory.path().join("installed/.swoop-rollback-user");
+    std::fs::write(&foreign, b"not ours").unwrap();
+
+    // 这两类清理不依赖当前运行的是哪份安装、哪个版本。
+    let elsewhere = tempfile::tempdir().unwrap();
+    let report = swoop_updater::cleanup(&updates, &installation(elsewhere.path()), "0.0.1");
+    assert!(report.errors.is_empty() && report.kept.is_empty(), "{report:?}");
+    assert_eq!(leftovers(directory.path()), [".swoop-rollback-user"]);
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"not ours");
+    assert_eq!(std::fs::read_dir(&updates).unwrap().count(), 0, "{:?}", report.removed);
+    assert!(!orphan.exists() && !prepared.archive.exists() && !rolled_back.archive.exists());
+    assert_eq!(std::fs::read(&rolled_back.executable).unwrap(), b"old executable");
+    assert_eq!(std::fs::read(directory.path().join("installed/user-file.txt")).unwrap(), b"user file");
+}
+
+#[test]
+#[cfg(any(target_os = "macos", windows))]
+fn cleanup_leaves_interrupted_and_manually_recoverable_updates_untouched() {
+    for phase in ["Prepared", "RecoveryRequired"] {
+        let directory = tempfile::tempdir().unwrap();
+        let updates = directory.path().join("updates");
+        let plan = plan(directory.path(), &good_archive());
+        swoop_updater::apply(&plan).unwrap();
+        set_phase(&plan, phase);
+        let before = leftovers(directory.path());
+        let report = swoop_updater::cleanup(&updates, &plan.executable, &feed_version());
+        assert!(report.removed.is_empty() && report.errors.is_empty(), "{phase}: {report:?}");
+        assert_eq!(report.kept.len(), 1, "{phase}");
+        assert_eq!(leftovers(directory.path()), before, "{phase}");
+        assert!(plan.archive.exists() && plan.journal_path.exists(), "{phase}");
+        assert_eq!(journal(&plan)["phase"], phase);
+    }
+    // 计划损坏但 journal 还在：无法判断安装目录状态，整份保留给人工处理。
+    let directory = tempfile::tempdir().unwrap();
+    let plan = plan(directory.path(), &good_archive());
+    swoop_updater::apply(&plan).unwrap();
+    std::fs::write(plan.journal_path.with_file_name("plan.json"), b"{ damaged").unwrap();
+    let report = swoop_updater::cleanup(&directory.path().join("updates"), &plan.executable, &feed_version());
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.kept.len(), 1);
+    assert_eq!(leftovers(directory.path()).len(), layout::TARGETS);
+}
+
+/// 助手把结果写进 result-*.json；应用重启后读取一次并标记，不重复提示。
+#[test]
+fn helper_outcome_is_reported_once_and_understands_records_from_older_helpers() {
+    let directory = tempfile::tempdir().unwrap();
+    let updates = directory.path().join("updates");
+    assert!(swoop_updater::take_outcome(&updates).is_none(), "missing directory");
+    let attempt = |records: &[serde_json::Value]| {
+        let staging = updates.join(format!("install-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&staging).unwrap();
+        for record in records {
+            let path = staging.join(format!("result-{}.json", uuid::Uuid::new_v4()));
+            std::fs::write(path, serde_json::to_vec(record).unwrap()).unwrap();
+            // 保证“最新一条”按修改时间可区分。
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        staging
+    };
+    // 旧版助手的失败记录没有 version 字段。
+    let legacy = attempt(&[serde_json::json!({
+        "installed": false, "error": "待安装更新包已改变", "journal": "j", "original_restored": true
+    })]);
+    let outcome = swoop_updater::take_outcome(&updates).unwrap();
+    assert_eq!(
+        outcome,
+        swoop_updater::Outcome {
+            installed: false,
+            version: String::new(),
+            error: Some("待安装更新包已改变".into()),
+            original_restored: true
+        }
+    );
+    assert!(swoop_updater::take_outcome(&updates).is_none(), "a result is reported once");
+    let names: Vec<_> =
+        std::fs::read_dir(&legacy).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    assert!(names.len() == 1 && names[0].starts_with("reported-"), "{names:?}");
+
+    // 多条未读记录只报告最新的一条，其余同样标记为已读。
+    attempt(&[serde_json::json!({"version": "9.9.8", "installed": false, "error": "较早的失败", "original_restored": false})]);
+    attempt(&[
+        serde_json::json!({"not": "a result"}),
+        serde_json::json!({"version": "9.9.9", "backups": [], "installed": true, "journal": "j"}),
+    ]);
+    std::fs::write(updates.join("install-not-a-uuid"), b"ignored").unwrap();
+    let outcome = swoop_updater::take_outcome(&updates).unwrap();
+    assert_eq!(
+        outcome,
+        swoop_updater::Outcome { installed: true, version: "9.9.9".into(), error: None, original_restored: true }
+    );
+    assert!(swoop_updater::take_outcome(&updates).is_none());
 }
 
 #[test]
@@ -505,18 +818,6 @@ fn helper_restarts_verified_original_after_install_failure() {
     }
     assert_eq!(std::fs::read(&executable).unwrap(), script);
     assert_eq!(std::fs::read(data.join("restarted.txt")).unwrap(), b"restarted");
-}
-
-#[test]
-#[cfg(target_os = "macos")]
-fn committed_journal_is_idempotent_but_never_accepts_later_external_changes() {
-    let directory = tempfile::tempdir().unwrap();
-    let plan = plan(directory.path(), &good_archive());
-    let backups = swoop_updater::apply(&plan).unwrap();
-    assert_eq!(swoop_updater::apply(&plan).unwrap(), backups);
-    std::fs::write(&plan.executable, b"external edit after completion").unwrap();
-    assert!(swoop_updater::apply(&plan).is_err());
-    assert_eq!(std::fs::read(&plan.executable).unwrap(), b"external edit after completion");
 }
 
 #[cfg(target_os = "macos")]

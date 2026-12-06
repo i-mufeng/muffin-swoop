@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use crate::browsers;
 use crate::instance::{self, Command, ConflictAction};
 
-const HELP: &str = "Swoop 命令行\n\n用法：swoop-cli [--data-dir PATH] [--json] COMMAND\n  --help, -h             显示帮助\n  --version, -V          显示版本\n  status                 输出任务与队列 JSON（不含 URL 和请求头）\n  show                   显示已有桌面窗口\n  resolve ID --action overwrite|rename|skip\n                         处理单个同名冲突\n  conflict-policy [ask|rename|overwrite|skip]\n                         查询或保存同名文件默认策略\n  add URL [--dir PATH] [--name NAME] [--queue ID]\n                         将 HTTP(S)/FTP(S) 链接加入已有实例\n  pause ID               暂停任务\n  resume ID              继续任务\n  queue-start ID         启动队列\n  queue-stop ID          停止队列及其在途任务\n  media-add URL --output FILE [--duration SEC] [--max-height N] [--audio-language TAG] [--speed-limit BPS]\n  media-status [ID]       查询媒体任务（不含源链接/请求头）\n  media-stop ID          停止媒体任务\n  media-limit ID BPS     设置媒体任务限速，0 不限速\n  media-retry ID         继续已停止/失败媒体任务\n  media-resolve ID --action overwrite|rename|skip\n                         处理媒体同名冲突\n  grabber-create URL --dir PATH [--depth N] [--pages N] [--bytes N] [--concurrency N]\n                         创建项目（不开始抓取）\n  grabber-open PATH      打开已有项目\n  grabber-run            运行当前项目\n  grabber-stop           停止当前抓取\n  grabber-status         查询当前项目及最近异步操作\n  browsers list          扫描已安装的浏览器并输出扩展状态\n  browsers install --all|--id ID [--silent] [--ext-dir PATH]\n                         把扩展登记到识别到的浏览器；--silent 时跳过引导类策略\n  browsers uninstall     移除已登记的扩展（注册表 / policies.json）\n  browsers guide --id ID 打开扩展页并定位安装包，引导拖拽安装\n\n所有控制命令均输出 JSON。没有实例时返回非零，不启动 GUI、不写数据库。\nWindows 脚本请使用 swoop-cli.exe；swoop.exe 保留无控制台桌面启动方式。\n";
+const HELP: &str = "Swoop 命令行\n\n用法：swoop-cli [--data-dir PATH] [--json] COMMAND\n  --help, -h             显示帮助\n  --version, -V          显示版本\n  status                 输出任务与队列 JSON（不含 URL 和请求头）\n  show                   显示已有桌面窗口\n  quit                   让已有实例正常退出（与托盘「退出 Swoop」相同）\n  resolve ID --action overwrite|rename|skip\n                         处理单个同名冲突\n  conflict-policy [ask|rename|overwrite|skip]\n                         查询或保存同名文件默认策略\n  add URL [--dir PATH] [--name NAME] [--queue ID]\n                         将 HTTP(S)/FTP(S) 链接加入已有实例\n  pause ID               暂停任务\n  resume ID              继续任务\n  queue-start ID         启动队列\n  queue-stop ID          停止队列及其在途任务\n  media-add URL --output FILE [--duration SEC] [--max-height N] [--audio-language TAG] [--speed-limit BPS]\n  media-status [ID]       查询媒体任务（不含源链接/请求头）\n  media-stop ID          停止媒体任务\n  media-limit ID BPS     设置媒体任务限速，0 不限速\n  media-retry ID         继续已停止/失败媒体任务\n  media-resolve ID --action overwrite|rename|skip\n                         处理媒体同名冲突\n  grabber-create URL --dir PATH [--depth N] [--pages N] [--bytes N] [--concurrency N]\n                         创建项目（不开始抓取）\n  grabber-open PATH      打开已有项目\n  grabber-run            运行当前项目\n  grabber-stop           停止当前抓取\n  grabber-status         查询当前项目及最近异步操作\n  browsers list          扫描已安装的浏览器并输出扩展状态\n  browsers install --all|--id ID [--silent] [--ext-dir PATH]\n                         把扩展登记到识别到的浏览器；--silent 时跳过引导类策略\n  browsers uninstall     移除已登记的扩展（注册表 / policies.json）\n  browsers guide --id ID 打开扩展页并定位安装包，引导拖拽安装\n\n所有控制命令均输出 JSON。没有实例时返回非零，不启动 GUI、不写数据库。\nWindows 脚本请使用 swoop-cli.exe；swoop.exe 保留无控制台桌面启动方式。\n";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
@@ -67,6 +67,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
         }
         "status" => Command::Status,
         "show" => Command::Show,
+        "quit" => Command::Quit,
         "resolve" | "media-resolve" => {
             let id = id(rest.next().ok_or(swoop_i18n::tr!("需要任务 ID"))?)?;
             if rest.next().as_deref() != Some(std::ffi::OsStr::new("--action")) {
@@ -355,6 +356,9 @@ mod tests {
         assert_eq!(parse(args(&["--json", "--help"])).unwrap(), Invocation::Help(true));
         assert!(parse(args(&["pause", "0"])).is_err());
         assert!(parse(args(&["status", "ignored"])).is_err());
+        assert!(matches!(parse(args(&["quit"])).unwrap(), Invocation::Request { command: Command::Quit, .. }));
+        assert!(parse(args(&["quit", "now"])).is_err());
+        assert!(Command::Quit.desktop(), "quit runs on the UI thread");
         assert!(parse(args(&["add", "file:///tmp/a"])).is_err());
         assert!(parse(args(&["add", "https://user:password@example.com/a"])).is_err());
         assert!(parse(args(&["add", "https://example.com/a", "--dir", "a", "--dir", "b"])).is_err());

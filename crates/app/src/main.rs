@@ -46,7 +46,8 @@ fn main() -> eframe::Result {
     let mut args: Vec<_> = std::env::args_os().collect();
     // 登录自启的启动项会带上 --background（见 startup.rs）：开机后直接驻留托盘，不显示主窗口。
     // 先剥离该参数，其余参数仍按 CLI 处理；双击快捷方式等正常启动不受影响。
-    let start_hidden = args.iter().skip(1).any(|arg| arg == crate::startup::BACKGROUND_ARG);
+    let start_hidden = args.iter().skip(1).any(|arg| arg == crate::startup::BACKGROUND_ARG)
+        || crate::startup::launched_at_login();
     if start_hidden {
         args.retain(|arg| arg != crate::startup::BACKGROUND_ARG);
     }

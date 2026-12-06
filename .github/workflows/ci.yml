@@ -135,6 +135,13 @@ jobs:
           $version = & (Join-Path $dir 'swoop-cli.exe') --json --version
           if ($LASTEXITCODE -ne 0) { throw "Installed CLI failed: $LASTEXITCODE" }
           Write-Output "Installed CLI: $version"
+          # The app's own login-startup value (startup.rs) and in-app update leftovers (crates/updater)
+          # belong to this installation, so the uninstaller must remove them.
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          Set-ItemProperty -LiteralPath $run -Name Swoop -Value ('"{0}" --background' -f (Join-Path $dir 'swoop.exe'))
+          foreach ($name in '.swoop-backup-test-0', '.swoop-new-test-1', '.swoop-rollback-test') {
+            Set-Content -LiteralPath (Join-Path $dir $name) -Value 'updater leftover'
+          }
           # _?= keeps the uninstaller in place so -Wait covers the whole removal.
           $p = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Uninstaller exited with $($p.ExitCode)" }
@@ -142,6 +149,9 @@ jobs:
             if (Test-Path -LiteralPath (Join-Path $dir $name)) { throw "Uninstall left $name behind" }
           }
           if (Test-Path -LiteralPath $key) { throw 'Uninstall entry was not removed' }
+          if ($null -ne (Get-ItemProperty -LiteralPath $run -Name Swoop -ErrorAction SilentlyContinue)) { throw 'Uninstall kept its login-startup value' }
+          $left = @(Get-ChildItem -Force -LiteralPath $dir -Filter '.swoop-*' -ErrorAction SilentlyContinue)
+          if ($left.Count -ne 0) { throw "Uninstall left updater files: $($left.Name -join ', ')" }
       - name: Upload explicitly requested validation artifacts
         if: github.event_name == 'workflow_dispatch' && inputs.upload_artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

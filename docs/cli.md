@@ -16,6 +16,7 @@ swoop-cli resume 12
 swoop-cli queue-stop 1
 swoop-cli queue-start 1
 swoop-cli show
+swoop-cli quit
 swoop-cli conflict-policy
 swoop-cli conflict-policy ask
 swoop-cli resolve 12 --action rename
@@ -32,7 +33,7 @@ swoop-cli grabber-open '/path/to/site'
 swoop-cli --data-dir '/path/to/isolated data' status
 ```
 
-先正常启动桌面应用。没有运行实例时控制命令明确失败；CLI 不会自动启动 GUI、headless daemon 或打开/创建数据库。启动独立桌面实例使用 `SWOOP_DATA_DIR` 环境变量，CLI 可使用同一变量或 `--data-dir`。相对目录参数相对于 CLI 当前目录解析，传给实例的是绝对路径。`add --queue ID` 可选择已有队列，默认主队列 ID 1。`--dir` 省略时按链接/指定文件名应用桌面当前分类规则，使用默认目录或分类目录；显式 `--dir` 覆盖分类规则；新增任务使用 HTTP(S)/FTP(S) 文件引擎。FTP 使用保存的连接默认值；登录信息需在桌面新建或任务属性中输入，URL 不接受用户名密码。
+先正常启动桌面应用。没有运行实例时控制命令明确失败；CLI 不会自动启动 GUI、headless daemon 或打开/创建数据库。启动独立桌面实例使用 `SWOOP_DATA_DIR` 环境变量，CLI 可使用同一变量或 `--data-dir`。相对目录参数相对于 CLI 当前目录解析，传给实例的是绝对路径。`add --queue ID` 可选择已有队列，默认主队列 ID 1。`--dir` 省略时按链接/指定文件名应用桌面当前分类规则，使用默认目录或分类目录；显式 `--dir` 覆盖分类规则；新增任务使用 HTTP(S)/FTP(S) 文件引擎。FTP 使用保存的连接默认值；登录信息需在桌面新建或任务属性中输入，URL 不接受用户名密码。`quit` 与托盘「退出 Swoop」相同：返回 `{"quitting":true}` 后实例停止媒体/抓取等桌面任务、保存状态再退出，命令本身不等待进程结束；Windows 安装包与卸载程序先用它请求退出，十秒后仍在运行才结束进程。正在安装应用内更新时返回失败。
 
 ## 输出与退出码
 
