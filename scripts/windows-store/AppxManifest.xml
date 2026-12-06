@@ -68,6 +68,12 @@
         Square44x44Logo="Assets\Square44x44Logo.png" />
       <Extensions>
         <desktop:Extension Category="windows.fullTrustProcess" Executable="swoop.exe" />
+        <!-- Login startup for the packaged app (crates/app/src/startup.rs). A packaged process
+             cannot use the HKCU Run key: Windows 11 virtualizes the write and Windows 10 would
+             record a versioned WindowsApps path. Off until the user turns it on in Settings. -->
+        <desktop:Extension Category="windows.startupTask" Executable="swoop.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="SwoopStartup" Enabled="false" DisplayName="__DISPLAY_NAME__" />
+        </desktop:Extension>
       </Extensions>
     </Application>
   </Applications>

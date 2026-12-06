@@ -299,13 +299,27 @@ const WINDOWS_APP_ID: &str = "com.muffin.swoop";
 #[cfg(windows)]
 fn windows_app_id() -> &'static str {
     static ID: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    ID.get_or_init(|| match register_windows_app_id() {
+    ID.get_or_init(|| {
+        // 商店（MSIX）版有包身份：用包的 AUMID，包内的注册表写入会被虚拟化。
+        if crate::browsers::is_msix() {
+            match windows::ApplicationModel::Package::Current().and_then(|p| p.Id()).and_then(|id| id.FamilyName()) {
+                Ok(family) => return Box::leak(format!("{family}!Swoop").into_boxed_str()),
+                Err(error) => tracing::warn!(%error, "读取应用包身份失败，改用自行登记的通知标识"),
+            }
+        }
+        windows_app_id_registered()
+    })
+}
+
+#[cfg(windows)]
+fn windows_app_id_registered() -> &'static str {
+    match register_windows_app_id() {
         Ok(()) => WINDOWS_APP_ID,
         Err(error) => {
             tracing::warn!(%error, "登记通知标识失败，改用 PowerShell 标识");
             tauri_winrt_notification::Toast::POWERSHELL_APP_ID
         }
-    })
+    }
 }
 
 #[cfg(windows)]
