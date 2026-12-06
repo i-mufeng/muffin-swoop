@@ -135,6 +135,35 @@ async fn basic_digest_and_ntlm_real_challenges_feed_segmented_engine() {
     }
 }
 
+/// `/ntlm-legacy` omits the computer name from its challenge, as some third-party NTLM
+/// servers do. Recent Windows builds refuse to answer it and older ones still do, so the
+/// request either authenticates or fails with the security provider's own status.
+#[tokio::test(flavor = "multi_thread")]
+async fn incomplete_ntlm_challenge_authenticates_or_reports_the_system_refusal() {
+    let server = Server::start();
+    let engine = engine(None);
+    let saved = engine.set_site_auth(
+        rule(&server.origin, HttpAuthScheme::Ntlm, CredentialStorage::Session),
+        Some(AuthSecret::new("Password".into()).unwrap()),
+    );
+    if !auth_capabilities().ntlm {
+        assert!(matches!(saved, Err(Error::Authentication(_))));
+        return;
+    }
+    saved.unwrap();
+    let result = engine.probe_url(&format!("{}/ntlm-legacy", server.origin), &[]).await;
+    let answered = server.history().await.iter().any(|r| r["auth"].as_str().unwrap().starts_with("NTLM TlRMTVNTUAAD"));
+    match result {
+        Ok(_) => assert!(answered),
+        Err(Error::Authentication(message)) => {
+            assert!(message.contains("站点") && message.contains("SSPI 0x"), "{message}");
+            assert!(!message.contains("Password") && !answered);
+            eprintln!("system refused the incomplete NTLM challenge: {message}");
+        }
+        Err(other) => panic!("unexplained failure: {other}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_password_is_rejected_and_cross_origin_round_trip_never_restores_secrets() {
     let first = Server::start();

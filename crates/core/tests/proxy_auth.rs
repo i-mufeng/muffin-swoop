@@ -62,7 +62,7 @@ impl Server {
         let scheme = match method {
             "basic" => ProxyAuthScheme::Basic,
             "digest" => ProxyAuthScheme::Digest,
-            "ntlm" => ProxyAuthScheme::Ntlm,
+            "ntlm" | "ntlm-legacy" => ProxyAuthScheme::Ntlm,
             "socks" => ProxyAuthScheme::Socks5,
             _ => unreachable!(),
         };
@@ -72,7 +72,7 @@ impl Server {
                 ProxyAuthRule::new(
                     &self.endpoint(method),
                     scheme,
-                    if method == "ntlm" { "TEST\\user" } else { "user" }.into(),
+                    if method.starts_with("ntlm") { "TEST\\user" } else { "user" }.into(),
                     storage,
                 )
                 .unwrap(),
@@ -147,6 +147,31 @@ async fn real_basic_digest_ntlm_and_socks_proxy_auth_feed_segmented_downloads() 
     assert!(history.iter().any(|r| r["kind"] == "socks" && r["accepted"] == false));
     for entry in history.iter().filter(|r| r["kind"] == "origin") {
         assert_eq!(entry["proxy_auth"], "");
+    }
+}
+/// The `ntlm-legacy` proxy omits the computer name from its challenge, as some third-party
+/// NTLM proxies do. Recent Windows builds refuse to answer it and older ones still do, so the
+/// request either authenticates or fails with the security provider's own status.
+#[tokio::test(flavor = "multi_thread")]
+async fn incomplete_ntlm_proxy_challenge_authenticates_or_reports_the_system_refusal() {
+    let server = Server::start();
+    let engine = engine(None);
+    let saved = engine.save_network_policy(server.policy("ntlm-legacy", CredentialStorage::Session), secret("Password"));
+    if !swoop_core::auth_capabilities().ntlm {
+        assert!(matches!(saved, Err(Error::Authentication(_))));
+        return;
+    }
+    saved.unwrap();
+    let result = engine.probe_url(&format!("{}/data", server.endpoint("origin")), &[]).await;
+    let reached_origin = server.history().await.iter().any(|r| r["kind"] == "origin");
+    match result {
+        Ok(_) => assert!(reached_origin),
+        Err(Error::Authentication(message)) => {
+            assert!(message.contains("代理") && message.contains("SSPI 0x"), "{message}");
+            assert!(!message.contains("Password") && !reached_origin);
+            eprintln!("system refused the incomplete NTLM proxy challenge: {message}");
+        }
+        Err(other) => panic!("unexplained failure: {other}"),
     }
 }
 #[tokio::test(flavor = "multi_thread")]

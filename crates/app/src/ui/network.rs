@@ -7,6 +7,8 @@ use zeroize::{Zeroize, Zeroizing};
 pub struct NetworkEditor {
     pub policy: NetworkPolicy,
     original: Option<ProxyAuthRule>,
+    /// 打开对话框时系统代理的端点；没有固定地址的系统代理不能配置认证。
+    system_endpoint: Option<String>,
     password: Zeroizing<String>,
     password_changed: bool,
     pending: Option<mpsc::Receiver<Result<(), String>>>,
@@ -15,6 +17,7 @@ impl NetworkEditor {
     pub fn new(policy: NetworkPolicy) -> Self {
         Self {
             original: policy.proxy_auth.clone(),
+            system_endpoint: swoop_core::system_proxy_endpoints().into_iter().next(),
             policy,
             password: Zeroizing::new(String::new()),
             password_changed: false,
@@ -75,6 +78,7 @@ impl SwoopApp {
         };
         let busy = editor.busy();
         let previous_identity = editor.policy.proxy_auth.clone();
+        let system_endpoint = editor.system_endpoint.clone();
         let draft = &mut editor.policy;
         let p = self.palette;
         let mut save = false;
@@ -154,43 +158,56 @@ impl SwoopApp {
                                     draft.proxy.as_ref().map(|p| p.bypass.join(", ")).unwrap_or_default();
                             }
                         });
-                        let Some(proxy) = &mut draft.proxy else { return };
-                        dialog::row(ui, &p, swoop_i18n::tr!("地址"), None, |ui| {
-                            ui.add(
-                                super::field(&mut proxy.url)
-                                    .desired_width(300.0)
-                                    .hint_text(swoop_i18n::tr!("http:// 或 socks5h://")),
-                            );
-                        });
-                        dialog::row(ui, &p, swoop_i18n::tr!("不使用代理"), None, |ui| {
-                            if ui
-                                .add(
-                                    super::field(&mut self.network_bypass)
+                        // 认证绑定的代理地址：手动填写的，或系统当前使用的固定地址。
+                        let address = if let Some(proxy) = &mut draft.proxy {
+                            dialog::row(ui, &p, swoop_i18n::tr!("地址"), None, |ui| {
+                                ui.add(
+                                    super::field(&mut proxy.url)
                                         .desired_width(300.0)
-                                        .hint_text(swoop_i18n::tr!("主机或 IP，以逗号分隔")),
-                                )
-                                .changed()
-                            {
-                                proxy.bypass = self
-                                    .network_bypass
-                                    .split(',')
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string)
-                                    .collect();
-                            }
-                        });
+                                        .hint_text(swoop_i18n::tr!("http:// 或 socks5h://")),
+                                );
+                            });
+                            dialog::row(ui, &p, swoop_i18n::tr!("不使用代理"), None, |ui| {
+                                if ui
+                                    .add(
+                                        super::field(&mut self.network_bypass)
+                                            .desired_width(300.0)
+                                            .hint_text(swoop_i18n::tr!("主机或 IP，以逗号分隔")),
+                                    )
+                                    .changed()
+                                {
+                                    proxy.bypass = self
+                                        .network_bypass
+                                        .split(',')
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .collect();
+                                }
+                            });
+                            proxy.url.clone()
+                        } else {
+                            // 已保存的认证保持绑定原地址；系统代理换了地址后，关闭再开启才绑定新地址。
+                            let saved = draft.proxy_auth.as_ref().map(|rule| rule.endpoint.clone());
+                            let Some(address) = saved.or(system_endpoint).filter(|_| draft.use_system_proxy) else {
+                                return;
+                            };
+                            dialog::row(ui, &p, swoop_i18n::tr!("地址"), None, |ui| {
+                                ui.label(egui::RichText::new(address.trim_end_matches('/')).color(p.text_muted));
+                            });
+                            address
+                        };
                         dialog::row(ui, &p, swoop_i18n::tr!("代理认证"), None, |ui| {
                             let mut enabled = draft.proxy_auth.is_some();
                             if super::toggle(ui, &p, &mut enabled).changed() {
                                 draft.proxy_auth = if enabled {
-                                    let scheme = if proxy.url.trim().starts_with("socks5") {
+                                    let scheme = if address.trim().starts_with("socks5") {
                                         ProxyAuthScheme::Socks5
                                     } else {
                                         ProxyAuthScheme::Basic
                                     };
                                     match ProxyAuthRule::new(
-                                        &proxy.url,
+                                        &address,
                                         scheme,
                                         String::new(),
                                         CredentialStorage::Session,
@@ -207,7 +224,7 @@ impl SwoopApp {
                             }
                         });
                         let Some(rule) = &mut draft.proxy_auth else { return };
-                        if let Ok(endpoint) = url::Url::parse(proxy.url.trim()) {
+                        if let Ok(endpoint) = url::Url::parse(address.trim()) {
                             rule.endpoint = endpoint.to_string();
                         }
                         dialog::row(ui, &p, swoop_i18n::tr!("认证方式"), None, |ui| {

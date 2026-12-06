@@ -41,8 +41,25 @@ impl CredentialVault for SystemCredentialVault {
 #[cfg(windows)]
 impl CredentialVault for SystemCredentialVault {
     fn get(&self, key: &str) -> Result<Option<AuthSecret>> {
+        credential_manager::read(SERVICE, key)
+    }
+    fn set(&self, key: &str, secret: &AuthSecret) -> Result<()> {
+        credential_manager::write(SERVICE, key, secret)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        credential_manager::erase(SERVICE, key)
+    }
+}
+
+/// Generic credentials named `<service>/<key>`. The service is a parameter so tests can use
+/// targets no installed Swoop will ever read.
+#[cfg(windows)]
+mod credential_manager {
+    use super::{AuthSecret, Error, Result};
+
+    pub(super) fn read(service: &str, key: &str) -> Result<Option<AuthSecret>> {
         use windows_sys::Win32::Security::Credentials::*;
-        let target = target(key);
+        let target = target(service, key);
         let mut credential = std::ptr::null_mut();
         // CredRead allocates the record and blob together; CredFree owns both.
         if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
@@ -66,9 +83,9 @@ impl CredentialVault for SystemCredentialVault {
         let text = std::str::from_utf8(&bytes).map_err(|_| Error::Authentication("系统凭据编码无效".into()))?;
         Ok(Some(AuthSecret::new(text.to_owned())?))
     }
-    fn set(&self, key: &str, secret: &AuthSecret) -> Result<()> {
+    pub(super) fn write(service: &str, key: &str, secret: &AuthSecret) -> Result<()> {
         use windows_sys::Win32::Security::Credentials::*;
-        let mut target = target(key);
+        let mut target = target(service, key);
         let mut username: Vec<u16> = "Swoop\0".encode_utf16().collect();
         let mut bytes = zeroize::Zeroizing::new(secret.expose().as_bytes().to_vec());
         let record = CREDENTIALW {
@@ -85,9 +102,9 @@ impl CredentialVault for SystemCredentialVault {
         }
         Ok(())
     }
-    fn delete(&self, key: &str) -> Result<()> {
+    pub(super) fn erase(service: &str, key: &str) -> Result<()> {
         use windows_sys::Win32::Security::Credentials::*;
-        if unsafe { CredDeleteW(target(key).as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+        if unsafe { CredDeleteW(target(service, key).as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
             let code = std::io::Error::last_os_error().raw_os_error().unwrap_or_default();
             if code != 1168 {
                 return Err(vault_error("删除", code));
@@ -95,14 +112,58 @@ impl CredentialVault for SystemCredentialVault {
         }
         Ok(())
     }
-}
-#[cfg(windows)]
-fn target(key: &str) -> Vec<u16> {
-    format!("{SERVICE}/{key}\0").encode_utf16().collect()
-}
-#[cfg(windows)]
-fn vault_error(action: &str, code: i32) -> Error {
-    Error::Authentication(format!("Windows 凭据{action}失败（系统错误 {code}）"))
+    fn target(service: &str, key: &str) -> Vec<u16> {
+        format!("{service}/{key}\0").encode_utf16().collect()
+    }
+    fn vault_error(action: &str, code: i32) -> Error {
+        Error::Authentication(format!("Windows 凭据{action}失败（系统错误 {code}）"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A service name unique to this test run. Whatever the test wrote is removed again,
+        /// also when an assertion fails.
+        struct Scratch(String);
+        impl Scratch {
+            const KEYS: [&str; 3] = ["first", "second", "empty"];
+        }
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                for key in Self::KEYS {
+                    let _ = erase(&self.0, key);
+                }
+            }
+        }
+        fn secret(value: &str) -> AuthSecret {
+            AuthSecret::new(value.into()).unwrap()
+        }
+
+        #[test]
+        fn credential_manager_stores_replaces_and_removes_exactly_the_named_entry() {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let scratch = Scratch(format!("xin.muffin.swoop.vault-test.{}.{nanos}", std::process::id()));
+            let service = scratch.0.as_str();
+            assert!(read(service, "first").unwrap().is_none());
+            erase(service, "first").unwrap();
+
+            write(service, "first", &secret("pässwörd 密码 ✓")).unwrap();
+            write(service, "second", &secret("other")).unwrap();
+            write(service, "empty", &secret("")).unwrap();
+            assert_eq!(read(service, "first").unwrap().unwrap().expose(), "pässwörd 密码 ✓");
+            assert_eq!(read(service, "empty").unwrap().unwrap().expose(), "");
+            write(service, "first", &secret("replaced")).unwrap();
+            assert_eq!(read(service, "first").unwrap().unwrap().expose(), "replaced");
+
+            erase(service, "first").unwrap();
+            assert!(read(service, "first").unwrap().is_none());
+            assert_eq!(read(service, "second").unwrap().unwrap().expose(), "other");
+            // The longest password the engine accepts still fits one credential blob.
+            write(service, "second", &secret(&"x".repeat(2048))).unwrap();
+            assert_eq!(read(service, "second").unwrap().unwrap().expose().len(), 2048);
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]

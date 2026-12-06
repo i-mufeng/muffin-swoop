@@ -25,7 +25,7 @@ mod util;
 
 pub use auth::{
     AuthCapabilities, AuthSecret, CredentialStorage, CredentialVault, HttpAuthScheme, ProxyAuthRule, ProxyAuthScheme, ProxyCredentials,
-    SiteAuthRule, SystemCredentialVault, auth_capabilities,
+    SiteAuthRule, SystemCredentialVault, auth_capabilities, system_proxy_endpoints,
 };
 pub use conflict::FileConflictPolicy;
 pub use engine::{AddOptions, Config, Engine, Event, MAX_CONNECTIONS, Quiescence, SPEED_HISTORY_LEN};

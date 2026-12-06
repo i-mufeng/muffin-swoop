@@ -24,6 +24,22 @@ def record(value):
         HISTORY.append(value)
 
 
+def ntlm_challenge(complete):
+    """NTLM CHALLENGE_MESSAGE (Type 2).
+
+    MS-NLMP 3.1.5.1.2 has an NTLMv2 client refuse a challenge whose TargetInfo lacks
+    MsvAvNbComputerName or MsvAvNbDomainName. Windows SSPI enforces it on recent builds
+    (SEC_E_INVALID_TOKEN), so the default challenge carries both. `complete=False` keeps
+    only the domain name: the shape some third-party NTLM proxies still send.
+    """
+    def pair(kind, text):
+        value = text.encode('utf-16le')
+        return struct.pack('<HH', kind, len(value)) + value
+    info = pair(2, 'TEST') + (pair(1, 'SWOOP') if complete else b'') + b'\0' * 4
+    packet = b'NTLMSSP\0' + struct.pack('<IHHII', 2, 0, 0, 48, 0x00888201)
+    return packet + CHALLENGE + b'\0' * 8 + struct.pack('<HHI', len(info), len(info), 48) + info
+
+
 class HTTP(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
@@ -80,17 +96,12 @@ class Proxy(HTTP):
             if value.startswith('Digest ') and items.get('uri') in (self.path, urllib.parse.urlsplit(self.path).path + (('?' + urllib.parse.urlsplit(self.path).query) if urllib.parse.urlsplit(self.path).query else '')) and items.get('username') == 'user' and hmac.compare_digest(items.get('response', ''), expected):
                 return True
             self.respond(407, Proxy_Authenticate='Digest realm="Swoop", nonce="fixed-local-nonce", algorithm=MD5, qop="auth"')
-        elif method == 'ntlm':
+        elif method in ('ntlm', 'ntlm-legacy'):
             try:
                 msg = base64.b64decode(value[5:]) if value.startswith('NTLM ') else b''
                 kind = struct.unpack_from('<I', msg, 8)[0] if msg[:8] == b'NTLMSSP\0' else 0
                 if kind == 1:
-                    info = struct.pack('<HH', 2, 8) + 'TEST'.encode('utf-16le') + struct.pack('<HH', 1, 6) + 'SRV'.encode('utf-16le') + struct.pack('<HHQ', 7, 8, 132000000000000000) + b'\0' * 4
-                    # Complete Type 2 (target name, version, target info): Windows SSPI rejects truncated ones.
-                    name = 'TEST'.encode('utf-16le')
-                    packet = b'NTLMSSP\0' + struct.pack('<IHHII', 2, len(name), len(name), 56, 0xE2898215)
-                    packet += CHALLENGE + b'\0' * 8 + struct.pack('<HHI', len(info), len(info), 56 + len(name))
-                    packet += bytes([10, 0, 0x61, 0x58, 0, 0, 0, 15]) + name + info
+                    packet = ntlm_challenge(method == 'ntlm')
                     self.respond(407, Proxy_Authenticate='NTLM ' + base64.b64encode(packet).decode())
                     return False
                 if kind == 3:
@@ -206,7 +217,7 @@ class SocksServer(socketserver.ThreadingTCPServer):
 
 
 servers = {name: HTTPServer(('127.0.0.1', 0), HTTP) for name in ('origin', 'second')}
-for method in ('basic', 'digest', 'ntlm'):
+for method in ('basic', 'digest', 'ntlm', 'ntlm-legacy'):
     servers[method] = HTTPServer(('127.0.0.1', 0), Proxy)
     servers[method].method = method
 servers['socks'] = SocksServer(('127.0.0.1', 0), Socks)
