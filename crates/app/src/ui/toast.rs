@@ -3,10 +3,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use egui::epaint::Shadow;
 use egui::{
-    Align, Align2, Area, Color32, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Order, RichText, Sense,
-    Stroke, vec2,
+    Align, Align2, Area, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Order, RichText, Sense, Stroke, vec2,
 };
 use swoop_core::AddOptions;
 
@@ -164,12 +162,7 @@ impl SwoopApp {
                                 .stroke(Stroke::new(1.0, p.border))
                                 .corner_radius(CornerRadius::same(R_CARD))
                                 .inner_margin(Margin::same(14))
-                                .shadow(Shadow {
-                                    offset: [0, 8],
-                                    blur: 24,
-                                    spread: 0,
-                                    color: Color32::from_black_alpha(90),
-                                });
+                                .shadow(p.toast_shadow);
                             let resp = frame.show(ui, |ui| {
                                 ui.set_width(width - 28.0);
                                 ui.with_layout(Layout::left_to_right(Align::Min), |ui| {

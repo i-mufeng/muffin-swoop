@@ -193,8 +193,8 @@ pub fn modal_body<R>(ui: &mut Ui, id: &str, below: f32, add_contents: impl FnOnc
 
 /// 主操作按钮（强调色填充）
 pub fn primary_button(ui: &mut Ui, p: &Palette, text: &str) -> Response {
-    let hover = p.accent.lerp_to_gamma(Color32::WHITE, 0.12);
-    text_button(ui, text, p.accent, hover, Color32::WHITE, None)
+    let hover = p.accent.lerp_to_gamma(p.on_accent, 0.12);
+    text_button(ui, text, p.accent, hover, p.on_accent, None)
 }
 
 /// 次级按钮（描边）
@@ -233,7 +233,7 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool) -> Response {
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(11), p.toggle_off.lerp_to_gamma(p.accent, t));
         let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
-        painter.circle_filled(pos2(x, rect.center().y), 8.0, Color32::WHITE);
+        painter.circle_filled(pos2(x, rect.center().y), 8.0, p.on_accent);
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -286,7 +286,7 @@ impl egui::Widget for Check<'_> {
             let painter = ui.painter();
             painter.rect(b, CornerRadius::same(4), fill, Stroke::new(1.0, border), egui::StrokeKind::Inside);
             if on > 0.01 {
-                let c = Color32::WHITE.gamma_multiply(on);
+                let c = Palette::of(v).on_accent.gamma_multiply(on);
                 painter.line(
                     vec![
                         pos2(b.left() + 3.8, b.center().y + 0.2),
@@ -405,7 +405,7 @@ pub fn nav_item(
         );
         let mut right = rect.right() - 8.0;
         if let Some(badge) = badge {
-            let (bg, color) = if selected { (p.accent, Color32::WHITE) } else { (p.soft(p.text_muted), p.text_muted) };
+            let (bg, color) = if selected { (p.accent, p.on_accent) } else { (p.soft(p.text_muted), p.text_muted) };
             let galley = painter.layout_no_wrap(badge.to_owned(), FontId::proportional(11.5), color);
             let w = (galley.size().x + 12.0).max(20.0);
             let pill = Rect::from_min_size(pos2(right - w, rect.center().y - 9.0), vec2(w, 18.0));

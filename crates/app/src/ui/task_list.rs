@@ -271,7 +271,12 @@ impl SwoopApp {
             };
             ui.label(RichText::new(title).size(16.0).strong().color(p.text));
             ui.add_space(4.0);
-            ui.label(RichText::new(swoop_i18n::tr!("按 ⌘N 新建，或直接 ⌘V 粘贴链接")).size(13.0).color(p.text_muted));
+            let hint = if cfg!(target_os = "macos") {
+                swoop_i18n::tr!("按 ⌘N 新建，或直接 ⌘V 粘贴链接")
+            } else {
+                swoop_i18n::tr!("按 Ctrl+N 新建，或直接 Ctrl+V 粘贴链接")
+            };
+            ui.label(RichText::new(hint).size(13.0).color(p.text_muted));
             if self.filter == super::Filter::All {
                 ui.add_space(16.0);
                 if primary_button(ui, &p, swoop_i18n::tr!("新建任务")).clicked() {

@@ -469,7 +469,12 @@ impl SwoopApp {
                         ui.add(egui::Spinner::new().size(12.0).color(p.text_muted));
                         ui.label(RichText::new(swoop_i18n::tr!("正在获取文件信息…")).size(12.0).color(p.text_muted));
                     } else {
-                        ui.label(RichText::new(swoop_i18n::tr!("⌘↩ 开始  ·  Esc 取消")).size(12.0).color(p.text_muted));
+                        let hint = if cfg!(target_os = "macos") {
+                            swoop_i18n::tr!("⌘↩ 开始  ·  Esc 取消")
+                        } else {
+                            swoop_i18n::tr!("Ctrl+Enter 开始  ·  Esc 取消")
+                        };
+                        ui.label(RichText::new(hint).size(12.0).color(p.text_muted));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;

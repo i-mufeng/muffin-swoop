@@ -116,7 +116,7 @@ fn cells(ui: &mut egui::Ui, rect: Rect, p: &Palette, t: &TaskSnapshot, total: u6
     let time = ui.input(|i| i.time) as f32;
     // 呼吸：约 0.5Hz
     let pulse = 0.5 + 0.5 * (time * 3.0).sin();
-    let bright = color.lerp_to_gamma(Color32::WHITE, 0.55);
+    let bright = color.lerp_to_gamma(p.glow, 0.55);
 
     // 每格的完成度、以及它离最近活动头有多远（用于彗星尾）
     let mut frac = vec![0.0f32; grid.n];
@@ -222,7 +222,7 @@ fn completed(ui: &mut egui::Ui, rect: Rect, p: &Palette, color: Color32, t: f32,
     if t < 1.0 {
         // 扫光前沿的亮边
         let edge = Rect::from_min_max(pos2((x - 10.0).max(rect.left()), rect.top()), pos2(x, rect.bottom()));
-        painter.rect_filled(edge, CornerRadius::same(3), color.lerp_to_gamma(Color32::WHITE, 0.5));
+        painter.rect_filled(edge, CornerRadius::same(3), color.lerp_to_gamma(p.glow, 0.5));
         ui.ctx().request_repaint();
     }
 }
@@ -230,12 +230,12 @@ fn completed(ui: &mut egui::Ui, rect: Rect, p: &Palette, color: Color32, t: f32,
 // ───────────────────────── 轨道式 / 叠加式（备选） ─────────────────────────
 
 /// 活动下载头：亮点 + 柔光
-fn head(ui: &egui::Ui, x: f32, cy: f32, color: Color32, active: bool) {
+fn head(ui: &egui::Ui, p: &Palette, x: f32, cy: f32, color: Color32, active: bool) {
     if !active {
         return;
     }
     let painter = ui.painter();
-    let bright = color.lerp_to_gamma(Color32::WHITE, 0.45);
+    let bright = color.lerp_to_gamma(p.glow, 0.45);
     painter.circle_filled(pos2(x, cy), 6.0, color.gamma_multiply(0.35));
     painter.circle_filled(pos2(x, cy), 3.0, bright);
 }
@@ -263,7 +263,7 @@ fn lanes(ui: &mut egui::Ui, rect: Rect, p: &Palette, t: &TaskSnapshot, total: u6
         }
     }
     for x in heads {
-        head(ui, x, rect.center().y, color, active);
+        head(ui, p, x, rect.center().y, color, active);
     }
 }
 
@@ -294,6 +294,6 @@ fn overlay(ui: &mut egui::Ui, rect: Rect, p: &Palette, t: &TaskSnapshot, total: 
         }
     }
     for x in heads {
-        head(ui, x, rect.center().y, color, active);
+        head(ui, p, x, rect.center().y, color, active);
     }
 }

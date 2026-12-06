@@ -402,11 +402,16 @@ fn show_windows(message: DesktopNotification, responder: &Responder) -> Result<(
                 .and_then(|args| args.cast::<ToastActivatedEventArgs>().ok())
                 .and_then(|args| args.Arguments().ok())
                 .map(|args| args.to_string());
-            responder.send(match (argument.as_deref(), &path) {
+            let action = match (argument.as_deref(), &path) {
                 (Some("open"), Some(path)) => NotificationAction::Open(path.clone()),
                 (Some("reveal"), Some(path)) => NotificationAction::Reveal(path.clone()),
                 _ => NotificationAction::Show,
-            });
+            };
+            // 窗口隐藏到托盘时帧循环不一定在跑，和托盘一样直接用 Win32 调出窗口，再由界面同步状态
+            if action == NotificationAction::Show {
+                crate::tray::raise_window();
+            }
+            responder.send(action);
             Ok(())
         }))?;
         if let Some(old) = &recent.visible[slot] {

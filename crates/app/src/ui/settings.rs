@@ -617,7 +617,11 @@ impl SwoopApp {
                     ui,
                     &p,
                     swoop_i18n::tr!("关闭窗口后"),
-                    Some(swoop_i18n::tr!("保留在菜单栏，继续下载")),
+                    Some(if cfg!(target_os = "macos") {
+                        swoop_i18n::tr!("保留在菜单栏，继续下载")
+                    } else {
+                        swoop_i18n::tr!("保留在系统托盘，继续下载")
+                    }),
                     |ui| changes.dirty |= toggle(ui, &p, &mut self.close_to_tray).changed(),
                 );
                 if cfg!(target_os = "macos") {

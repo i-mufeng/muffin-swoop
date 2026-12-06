@@ -10,14 +10,13 @@
 //! });
 //! ```
 
-use egui::epaint::Shadow;
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin, Rect, Response, RichText, Sense,
     Stroke, Ui, UiBuilder, pos2, vec2,
 };
 
 use super::icon_button;
-use crate::theme::{Mode, Palette, R_CTRL};
+use crate::theme::{Palette, R_CTRL};
 
 /// 底部按钮区高度（上边距 14 + 按钮 34 + 下边距 16）
 const FOOTER_H: f32 = 64.0;
@@ -27,15 +26,11 @@ const PAD_X: i8 = 24;
 
 /// 弹窗外框：零内边距，内容各段自带边距
 pub fn frame(p: &Palette) -> Frame {
-    let shadow_alpha = match p.mode {
-        Mode::Dark => 140,
-        Mode::Light => 46,
-    };
     Frame::new()
         .fill(p.surface)
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(CornerRadius::same(14))
-        .shadow(Shadow { offset: [0, 16], blur: 44, spread: 0, color: Color32::from_black_alpha(shadow_alpha) })
+        .shadow(p.dialog_shadow)
 }
 
 pub fn modal(id: impl std::hash::Hash + std::fmt::Debug, p: &Palette) -> egui::Modal {
