@@ -531,7 +531,7 @@ pub fn run(action: Action, json: bool) -> u8 {
     match run_inner(action, json) {
         Ok(code) => code,
         Err(error) => {
-            println!("{}", crate::instance::failure("browser_bridge", &error));
+            crate::cli::print_json(&crate::instance::failure("browser_bridge", &error));
             1
         }
     }
@@ -568,17 +568,17 @@ fn run_inner(action: Action, json: bool) -> Result<u8, String> {
                         .collect()
                 };
                 if json {
-                    println!("{}", serde_json::json!({"ok": true, "data": {"browsers": rows}}));
+                    crate::cli::print_json(&serde_json::json!({"ok": true, "data": {"browsers": rows}}));
                 } else if rows.is_empty() {
-                    println!("{}", swoop_i18n::tr!("未检测到支持的浏览器"));
+                    crate::cli::print_text(&format!("{}\n", swoop_i18n::tr!("未检测到支持的浏览器")));
                 } else {
                     for row in rows {
-                        println!(
-                            "{}  {}  {}",
+                        crate::cli::print_text(&format!(
+                            "{}  {}  {}\n",
                             row["name"].as_str().unwrap_or(""),
                             row["version"].as_str().unwrap_or(""),
                             row["status"].as_str().unwrap_or(""),
-                        );
+                        ));
                     }
                 }
                 Ok(0)
@@ -643,7 +643,7 @@ fn run_inner(action: Action, json: bool) -> Result<u8, String> {
                         }
                     }
                 }
-                println!("{}", serde_json::json!({"ok": code == 0, "data": {"results": results}}));
+                crate::cli::print_json(&serde_json::json!({"ok": code == 0, "data": {"results": results}}));
                 Ok(code)
             }
             Action::Uninstall { ext_dir } => {
@@ -652,7 +652,7 @@ fn run_inner(action: Action, json: bool) -> Result<u8, String> {
                     swoop_browser_bridge::uninstall_extension(browser, &ext).map_err(|e| e.to_string())
                 });
                 let ok = failed.is_empty();
-                println!("{}", serde_json::json!({"ok": ok, "data": {"removed": removed, "failed": failed}}));
+                crate::cli::print_json(&serde_json::json!({"ok": ok, "data": {"removed": removed, "failed": failed}}));
                 Ok(if ok { 0 } else { 1 })
             }
             Action::Guide { id, ext_dir } => {
@@ -660,9 +660,8 @@ fn run_inner(action: Action, json: bool) -> Result<u8, String> {
                 let browser =
                     detected.iter().find(|b| b.id() == id).ok_or_else(|| swoop_i18n::trf!("未知的浏览器：{id}"))?;
                 let (outcome, unpacked) = guide_browser(browser, &ext)?;
-                println!(
-                    "{}",
-                    serde_json::json!({"ok": true, "data": {"id": browser.id(), "outcome": outcome_label(&outcome), "unpacked": unpacked}})
+                crate::cli::print_json(
+                    &serde_json::json!({"ok": true, "data": {"id": browser.id(), "outcome": outcome_label(&outcome), "unpacked": unpacked}}),
                 );
                 Ok(0)
             }

@@ -42,6 +42,23 @@ use swoop_core::{Config, Engine, Store};
 
 use crate::settings::{AppSettings, default_download_dir};
 
+/// 已有实例不响应唤醒时，等它退出并释放实例锁的时间
+const EXITING_INSTANCE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 发布版在 Windows 上没有控制台，macOS 的应用包也不带终端：启动失败只写日志等于没有任何反应，
+/// 必须弹出系统对话框。
+fn fail_startup(code: i32, message: &str) -> ! {
+    tracing::error!("{message}");
+    #[cfg(any(windows, target_os = "macos"))]
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Swoop")
+        .set_description(message)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+    std::process::exit(code)
+}
+
 fn main() -> eframe::Result {
     let mut args: Vec<_> = std::env::args_os().collect();
     // 登录自启的启动项会带上 --background（见 startup.rs）：开机后直接驻留托盘，不显示主窗口。
@@ -85,33 +102,43 @@ fn main() -> eframe::Result {
         )
         .init();
 
+    // 界面语言存在数据库里；打开数据库之前的失败提示先按 SWOOP_LANG / 系统语言显示。
+    swoop_i18n::set_language(cli::preferred_language());
     let data = instance::data_dir();
-    let ownership = match instance::InstanceGuard::acquire(&data) {
-        Ok(ownership) => ownership,
-        Err(error) => {
-            tracing::error!("无法取得实例锁：{error}");
-            std::process::exit(1);
-        }
+    let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build() {
+        Ok(rt) => rt,
+        Err(error) => fail_startup(1, &swoop_i18n::trf!("Swoop 无法启动：{error}")),
     };
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .expect(swoop_i18n::tr!("启动 tokio runtime 失败"));
-
-    let Some(ownership) = ownership else {
-        // 登录自启只负责确保进程驻留，不能唤醒已在后台的窗口。
-        if start_hidden {
-            return Ok(());
-        }
-        match rt.block_on(instance::send(&data, &instance::Command::Show, true)) {
-            Ok(result) if result.get("ok").and_then(serde_json::Value::as_bool) == Some(true) => {
+    let acquire = || {
+        instance::InstanceGuard::acquire(&data).unwrap_or_else(|error| {
+            fail_startup(1, &swoop_i18n::trf!("Swoop 无法使用数据目录：{error}\n\n{}", data.display()))
+        })
+    };
+    let ownership = match acquire() {
+        Some(ownership) => ownership,
+        None => {
+            // 登录自启只负责确保进程驻留，不能唤醒已在后台的窗口。
+            if start_hidden {
                 return Ok(());
             }
-            _ => {
-                tracing::error!("另一个实例持有数据目录，但未能唤醒其窗口；未打开数据库");
-                std::process::exit(3);
+            let shown = rt.block_on(instance::send(&data, &instance::Command::Show, true));
+            if shown.is_ok_and(|result| result.get("ok").and_then(serde_json::Value::as_bool) == Some(true)) {
+                return Ok(());
+            }
+            // 已有实例没有显示窗口，多半正在退出：等它释放锁后由本进程接手，期间不打开数据库。
+            let deadline = std::time::Instant::now() + EXITING_INSTANCE_WAIT;
+            loop {
+                match acquire() {
+                    Some(ownership) => break ownership,
+                    None if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    None => fail_startup(
+                        3,
+                        swoop_i18n::tr!("Swoop 已在运行，但没有响应。请稍后再试，或结束已有的 Swoop 进程后重新启动。"),
+                    ),
+                }
             }
         }
     };
@@ -122,12 +149,19 @@ fn main() -> eframe::Result {
     let fresh_install = !db_path.exists();
     let store = match Store::open(&db_path) {
         Ok(s) => Arc::new(s),
-        Err(e) => {
-            tracing::error!(path = %db_path.display(), "打开数据库失败: {e}");
-            std::process::exit(1);
+        Err(error) => {
+            // SQLite 打不开文件时，错误本身已带路径；其余错误（建目录、库损坏）补上路径
+            let path = db_path.display().to_string();
+            let mut error = error.to_string();
+            if !error.contains(&path) {
+                error = format!("{error}\n\n{path}");
+            }
+            fail_startup(1, &swoop_i18n::trf!("Swoop 无法打开数据库：{error}"))
         }
     };
     let settings = AppSettings::load(&store, default_download_dir());
+    // 数据库已可用：语言回到默认，由设置决定（见 SwoopApp::new）。
+    swoop_i18n::set_language(swoop_i18n::Language::default());
     if fresh_install {
         // 新装：界面语言跟随系统并记下，之后由用户在设置里改，不再随系统变化
         let language = locale::system_language();
@@ -235,5 +269,9 @@ fn main() -> eframe::Result {
     drop(control.lock().unwrap().take());
     drop(rt);
     drop(ownership);
-    result
+    // 渲染器或控制服务没能建立：实例锁已释放，再告诉用户。
+    if let Err(error) = result {
+        fail_startup(1, &swoop_i18n::trf!("Swoop 界面无法启动：{error}"));
+    }
+    Ok(())
 }
