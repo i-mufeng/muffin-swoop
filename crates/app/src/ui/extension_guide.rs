@@ -28,8 +28,8 @@ impl SwoopApp {
             .with_resizable(false);
         let mut close = false;
         let browser = guide.name.as_str();
-        let chrome = guide.id == "chrome";
         let folder = guide.unpacked.as_ref();
+        let unpacked = folder.is_some();
         let dismissed = popup::show_guide(ctx, ViewportId::from_hash_of("swoop-extension-guide"), builder, &p, |ui| {
             dialog::heading(
                 ui,
@@ -39,7 +39,7 @@ impl SwoopApp {
                 Some(browser),
             );
             ui.add_space(3.0);
-            if chrome {
+            if unpacked {
                 step(ui, &p, "1", swoop_i18n::tr!("开启开发者模式"));
                 step(ui, &p, "2", swoop_i18n::tr!("点击「加载已解压的扩展程序」"));
                 step(ui, &p, "3", swoop_i18n::tr!("选择下方文件夹"));

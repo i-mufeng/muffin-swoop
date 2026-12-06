@@ -1,4 +1,5 @@
 {
+  "已跳过：扩展安装包未经 Mozilla 签名": "Skipped: the extension package is not signed by Mozilla",
   "启动项已登记，请到 Windows 设置确认是否启用": "Startup entry registered; check Windows Settings to confirm whether it is enabled",
   "启动项需更新，点击应用后将在后台启动": "Startup entry needs updating; click Apply to start in the background",
   "点击应用以更新启动项": "Click Apply to update the startup entry",
