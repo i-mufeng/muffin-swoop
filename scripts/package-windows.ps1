@@ -120,26 +120,28 @@ try {
     $extensionCrx = Join-Path $stagedPackage 'swoop-extension.crx'
     $extensionXpi = Join-Path $stagedPackage 'swoop-extension.xpi'
     $extensionInfo = Join-Path $stagedPackage 'swoop-extension-info.json'
-    if (Get-Command npm -ErrorAction SilentlyContinue) {
-        $extVersion = (Get-Content -LiteralPath (Join-Path $repoRoot 'extension/package.json') -Raw | ConvertFrom-Json).version
-        Push-Location -LiteralPath (Join-Path $repoRoot 'extension')
-        try {
-            & npm run build:chromium
-            if ($LASTEXITCODE -ne 0) { throw "extension build (chromium) failed: $LASTEXITCODE" }
-            & npm run build:firefox
-            if ($LASTEXITCODE -ne 0) { throw "extension build (firefox) failed: $LASTEXITCODE" }
-            & npm run package:crx
-            if ($LASTEXITCODE -ne 0) { throw "extension package:crx failed: $LASTEXITCODE" }
-        }
-        finally { Pop-Location }
-        $extPackages = Join-Path $metadata.target_directory 'packages'
-        Copy-Item -LiteralPath (Join-Path $extPackages "swoop-extension-chromium-$extVersion.crx") -Destination $extensionCrx
-        Copy-Item -LiteralPath (Join-Path $extPackages "swoop-extension-firefox-$extVersion.xpi") -Destination $extensionXpi
-        Copy-Item -LiteralPath (Join-Path $extPackages 'swoop-extension-info.json') -Destination $extensionInfo
-        Write-Output "Extension payload staged (chromium + firefox, $extVersion)."
-    } else {
-        Write-Output 'npm not found; the installer will ship without the browser extension payload.'
+    # Missing build tools or payloads must fail the build, never silently omit browser support.
+    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+        throw 'npm not found: Node.js is required to build the browser extension payload bundled in the installer.'
     }
+    $extVersion = (Get-Content -LiteralPath (Join-Path $repoRoot 'extension/package.json') -Raw | ConvertFrom-Json).version
+    $extPackages = Join-Path $metadata.target_directory 'packages'
+    $crxArgs = @("--out=$extPackages")
+    if ($RequireExtensionKey) { $crxArgs += '--require-key' }
+    Push-Location -LiteralPath (Join-Path $repoRoot 'extension')
+    try {
+        & npm run build:chromium
+        if ($LASTEXITCODE -ne 0) { throw "extension build (chromium) failed: $LASTEXITCODE" }
+        & npm run build:firefox
+        if ($LASTEXITCODE -ne 0) { throw "extension build (firefox) failed: $LASTEXITCODE" }
+        & npm run package:crx -- @crxArgs
+        if ($LASTEXITCODE -ne 0) { throw "extension package:crx failed: $LASTEXITCODE" }
+    }
+    finally { Pop-Location }
+    Copy-Item -LiteralPath (Join-Path $extPackages "swoop-extension-chromium-$extVersion.crx") -Destination $extensionCrx
+    Copy-Item -LiteralPath (Join-Path $extPackages "swoop-extension-firefox-$extVersion.xpi") -Destination $extensionXpi
+    Copy-Item -LiteralPath (Join-Path $extPackages 'swoop-extension-info.json') -Destination $extensionInfo
+    Write-Output "Extension payload staged (chromium + firefox, $extVersion)."
     $binaryHash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
     $cliHash = (Get-FileHash -LiteralPath $cliBinary -Algorithm SHA256).Hash.ToLowerInvariant()
     $revision = 'unknown'
