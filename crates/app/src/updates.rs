@@ -653,6 +653,32 @@ mod tests {
         }
     }
     #[test]
+    #[cfg(windows)]
+    fn windows_helper_must_acknowledge_before_app_exit_and_failed_start_stays_visible() {
+        for acknowledges in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let helper = directory.path().join("test-helper.cmd");
+            // 参数与真实助手相同：--swoop-install-update 计划 token 就绪文件。
+            let script = if acknowledges {
+                "@echo off\r\n>\"%~4\" echo {\"token\":\"%~3\"}\r\nping -n 20 127.0.0.1 >nul\r\n"
+            } else {
+                "@exit /b 7\r\n"
+            };
+            std::fs::write(&helper, script).unwrap();
+            let result =
+                launch_ready(&directory.path().join("plan.json"), &helper, "fixture-token", &CancellationToken::new());
+            if acknowledges {
+                let mut child = result.unwrap();
+                assert!(child.try_wait().unwrap().is_none());
+                child.kill().unwrap();
+                child.wait().unwrap();
+            } else {
+                assert!(result.unwrap_err().contains("installer.log"));
+                assert!(directory.path().join("installer.log").exists());
+            }
+        }
+    }
+    #[test]
     #[cfg(unix)]
     fn delayed_ready_event_from_an_exited_helper_never_closes_the_app() {
         let rt = tokio::runtime::Runtime::new().unwrap();
