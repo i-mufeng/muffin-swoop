@@ -30,6 +30,18 @@ pub enum DropPayload {
     Urls(String),
     Files(Vec<PathBuf>),
 }
+impl DropPayload {
+    /// 拖到窗口上时就判断能否接收，不能接收的显示禁止光标：链接都可以，文件只接受 1–1000 个 `.txt` / `.url`
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn droppable(&self) -> bool {
+        match self {
+            Self::Urls(_) => true,
+            Self::Files(files) => {
+                (1..=1000).contains(&files.len()) && files.iter().all(|file| crate::link_import::is_link_file(file))
+            }
+        }
+    }
+}
 struct Shared {
     enabled: AtomicBool,
     drops: Mutex<VecDeque<DropPayload>>,
@@ -246,6 +258,16 @@ mod tests {
             assert!(completed_files(&[task(&link, TaskStatus::Completed)]).is_err());
         }
         assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    }
+    #[test]
+    fn only_links_and_link_files_show_the_drop_cursor() {
+        let files = |names: &[&str]| DropPayload::Files(names.iter().map(PathBuf::from).collect());
+        assert!(DropPayload::Urls("https://example.test/file".into()).droppable());
+        assert!(files(&["list.txt", r"C:\Users\me\Desktop\site.URL"]).droppable());
+        assert!(!files(&["list.txt", "setup.exe"]).droppable());
+        assert!(!files(&["folder"]).droppable());
+        assert!(!files(&[]).droppable());
+        assert!(!DropPayload::Files(vec![PathBuf::from("a.txt"); 1001]).droppable());
     }
     #[test]
     fn native_urls_are_literal_bounded_and_do_not_import_credentials() {

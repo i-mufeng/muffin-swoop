@@ -4931,6 +4931,7 @@ dependencies = [
  "egui-phosphor",
  "egui_extras",
  "embed-resource",
+ "encoding_rs",
  "fs2",
  "http-body-util",
  "hyper",

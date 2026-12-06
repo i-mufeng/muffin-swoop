@@ -33,7 +33,8 @@ impl IDropTarget_Impl for Target_Impl {
         _: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let accepted = self.shared.enabled.load(Ordering::Acquire) && object.as_ref().and_then(read_payload).is_some();
+        let accepted = self.shared.enabled.load(Ordering::Acquire)
+            && object.as_ref().and_then(read_payload).is_some_and(|payload| payload.droppable());
         self.accepted.store(accepted, Ordering::Release);
         unsafe {
             if let Some(effect) = effect.as_mut() {
@@ -62,8 +63,11 @@ impl IDropTarget_Impl for Target_Impl {
         _: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let payload =
-            if self.shared.enabled.load(Ordering::Acquire) { object.as_ref().and_then(read_payload) } else { None };
+        let payload = if self.shared.enabled.load(Ordering::Acquire) {
+            object.as_ref().and_then(read_payload).filter(DropPayload::droppable)
+        } else {
+            None
+        };
         let accepted = payload.is_some();
         if let Some(payload) = payload {
             self.shared.push(payload);
