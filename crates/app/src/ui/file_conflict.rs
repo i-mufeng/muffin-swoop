@@ -42,9 +42,8 @@ impl SwoopApp {
         // Reconcile snapshots as well as events: restart or a lagged event must not hide a conflict.
         let current = self.file_conflict.as_ref().map(|prompt| prompt.target);
         let files = self
-            .engine
-            .snapshot()
-            .into_iter()
+            .engine_tasks()
+            .iter()
             .filter(|task| task.status == TaskStatus::FileConflict)
             .map(|task| ConflictTarget::File(task.id));
         let media = self

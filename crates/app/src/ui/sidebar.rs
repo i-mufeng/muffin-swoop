@@ -27,6 +27,7 @@ impl SwoopApp {
     pub fn sidebar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
         let ctx = ui.ctx().clone();
+        self.view.refresh_counts(&self.tasks, &self.categories);
         egui::Panel::left("sidebar")
             .exact_size(208.0)
             .resizable(false)
@@ -45,7 +46,7 @@ impl SwoopApp {
                         self.section_header(ui, swoop_i18n::tr!("任务"), None);
                         let mut clicked = None;
                         for f in Filter::ALL {
-                            let count = self.tasks.iter().filter(|t| f.matches(&t.status)).count();
+                            let count = self.view.filter_count(f);
                             let selected =
                                 self.queue_filter.is_none() && self.category_filter.is_none() && self.filter == f;
                             let badge = (count > 0).then(|| count.to_string());
@@ -114,18 +115,10 @@ impl SwoopApp {
                             self.category_error = None;
                         }
                         let mut picked = None;
-                        for rule in &self.categories.rules {
+                        for (index, rule) in self.categories.rules.iter().enumerate() {
                             let first = rule.extensions.split_whitespace().next().unwrap_or_default();
                             let kind = FileKind::from_name(&format!("x.{first}"));
-                            let count = self
-                                .tasks
-                                .iter()
-                                .filter(|t| {
-                                    self.categories
-                                        .classify(&t.url, Some(&t.file_name))
-                                        .is_some_and(|matched| matched.name == rule.name)
-                                })
-                                .count();
+                            let count = self.view.category_count(index);
                             let badge = (count > 0).then(|| count.to_string());
                             if nav_item(
                                 ui,

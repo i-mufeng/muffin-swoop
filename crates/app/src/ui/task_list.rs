@@ -26,8 +26,9 @@ pub(super) enum RowAction {
 impl SwoopApp {
     pub fn task_list(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
-        let mut tasks = self.visible_tasks();
-        self.task_transfer.sort.sort(&mut tasks);
+        self.refresh_visible();
+        // 画行时要可变借用整个应用，先取出本帧的可见列表，画完放回
+        let tasks = self.view.take_visible();
         self.task_transfer.retain_visible(&tasks);
         let mut actions = Vec::new();
         let mut open_add = false;
@@ -44,17 +45,10 @@ impl SwoopApp {
                 if self.task_transfer.layout.list.mode == crate::list_layout::ListMode::Table {
                     actions.extend(self.task_table(ui, &tasks));
                 } else {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = if self.task_transfer.view.compact { 4.0 } else { 8.0 };
-                        for t in &tasks {
-                            if let Some(a) = self.task_row(ui, t) {
-                                actions.push(a);
-                            }
-                        }
-                        ui.add_space(8.0);
-                    });
+                    actions.extend(self.task_cards(ui, &tasks));
                 }
             });
+        self.view.restore_visible(tasks);
 
         if open_add {
             self.add_dialog.open_with(None);
@@ -288,13 +282,64 @@ impl SwoopApp {
         clicked
     }
 
-    #[allow(clippy::collapsible_match)] // 按状态分支写法更直观，不合并到 match guard
-    fn task_row(&self, ui: &mut egui::Ui, t: &TaskSnapshot) -> Option<RowAction> {
+    /// 卡片视图：只画与可见区域相交的行。各行高度不同（像素格进度条按分段换行），记下每行上次画出的高度来算位置，
+    /// 没画过的行按已知最高的行估算；上千条任务也只画一屏
+    fn task_cards(&self, ui: &mut egui::Ui, tasks: &[TaskSnapshot]) -> Vec<RowAction> {
+        let view = self.task_transfer.view;
+        let spacing = if view.compact { 4.0 } else { 8.0 };
+        let heights_id = ui.id().with(("card_heights", view.compact, view.progress_bar, self.progress_style.as_str()));
+        let mut heights: std::collections::HashMap<TaskId, f32> =
+            ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(heights_id)));
+        let estimate = heights.values().copied().fold(if view.compact { 52.0 } else { 80.0 }, f32::max);
+        let height_of = |heights: &std::collections::HashMap<TaskId, f32>, id: TaskId| {
+            heights.get(&id).copied().unwrap_or(estimate)
+        };
+        let mut tops = Vec::with_capacity(tasks.len());
+        let mut bottom = 0.0;
+        for t in tasks {
+            tops.push(bottom);
+            bottom += height_of(&heights, t.id) + spacing;
+        }
+        let mut actions = Vec::new();
+        let mut changed = false;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+            ui.set_height(bottom);
+            let origin = ui.max_rect().min;
+            let width = ui.available_width();
+            // 从顶边落在可见区域之上的最后一行开始，它的下半截可能还露着
+            let first = tops.partition_point(|top| *top <= viewport.min.y).saturating_sub(1);
+            for (t, top) in tasks.iter().zip(&tops).skip(first).take_while(|(_, top)| **top < viewport.max.y) {
+                // 高度只是上限，卡片按内容画
+                let rect = egui::Rect::from_min_size(origin + vec2(0.0, *top), vec2(width, 4096.0));
+                let (action, height) =
+                    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| self.task_row(ui, t)).inner;
+                if (height - height_of(&heights, t.id)).abs() > 0.5 {
+                    heights.insert(t.id, height);
+                    changed = true;
+                }
+                actions.extend(action);
+            }
+        });
+        if heights.len() > tasks.len() {
+            let present: std::collections::HashSet<TaskId> = tasks.iter().map(|t| t.id).collect();
+            heights.retain(|id, _| present.contains(id));
+        }
+        ui.data_mut(|d| d.insert_temp(heights_id, heights));
+        // 估算的高度被实际高度纠正后，再画一帧让下面的行就位
+        if changed {
+            ui.ctx().request_repaint();
+        }
+        actions
+    }
+
+    /// 画一行卡片；返回行内操作和卡片高度
+    fn task_row(&self, ui: &mut egui::Ui, t: &TaskSnapshot) -> (Option<RowAction>, f32) {
         let p = self.palette;
         let selected = self.selected == Some(t.id);
         let view = self.task_transfer.view;
         let mut action = None;
         let kind = FileKind::from_name(&t.file_name);
+        let margin_y: i8 = if view.compact { 6 } else { 12 };
 
         // UiBuilder::sense 让整行可点击，同时行内按钮优先接收点击
         let scope = ui.scope_builder(UiBuilder::new().id_salt(t.id.0).sense(Sense::click_and_drag()), |ui| {
@@ -302,16 +347,11 @@ impl SwoopApp {
             let t_hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
             let fill = p.surface.lerp_to_gamma(p.surface_hover, if selected { 1.0 } else { t_hover });
             let stroke = Stroke::new(1.0, if selected { p.accent } else { p.border });
-            Frame::new()
+            let frame = Frame::new()
                 .fill(fill)
                 .stroke(stroke)
                 .corner_radius(CornerRadius::same(R_CARD))
-                .inner_margin(Margin {
-                    left: 14,
-                    right: 12,
-                    top: if view.compact { 6 } else { 12 },
-                    bottom: if view.compact { 6 } else { 12 },
-                })
+                .inner_margin(Margin { left: 14, right: 12, top: margin_y, bottom: margin_y })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
 
@@ -352,24 +392,20 @@ impl SwoopApp {
                             {
                                 action = Some(RowAction::Remove(t.id));
                             }
-                            match &t.status {
-                                s if s.is_active() => {
-                                    if icon_button(ui, &p, i::PAUSE, swoop_i18n::tr!("暂停")).clicked() {
-                                        action = Some(RowAction::Pause(t.id));
-                                    }
-                                }
+                            let primary = match &t.status {
+                                s if s.is_active() => Some((i::PAUSE, swoop_i18n::tr!("暂停"), RowAction::Pause(t.id))),
                                 TaskStatus::Paused | TaskStatus::Failed(_) => {
-                                    if icon_button(ui, &p, i::PLAY, swoop_i18n::tr!("继续")).clicked() {
-                                        action = Some(RowAction::Resume(t.id));
-                                    }
+                                    Some((i::PLAY, swoop_i18n::tr!("继续"), RowAction::Resume(t.id)))
                                 }
                                 TaskStatus::Completed => {
-                                    if icon_button(ui, &p, i::FOLDER_OPEN, swoop_i18n::tr!("打开所在目录")).clicked()
-                                    {
-                                        action = Some(RowAction::Reveal(t.id));
-                                    }
+                                    Some((i::FOLDER_OPEN, swoop_i18n::tr!("打开所在目录"), RowAction::Reveal(t.id)))
                                 }
-                                _ => {}
+                                _ => None,
+                            };
+                            if let Some((glyph, tooltip, row)) = primary
+                                && icon_button(ui, &p, glyph, tooltip).clicked()
+                            {
+                                action = Some(row);
                             }
                             ui.add_space(10.0);
                             status_view(ui, &p, t, view.speed);
@@ -381,8 +417,10 @@ impl SwoopApp {
                         super::progress::bar(ui, &p, t, self.progress_style);
                     }
                 });
+            frame.response.rect.height()
         });
 
+        let height = scope.inner;
         let resp = scope.response.on_hover_cursor(egui::CursorIcon::PointingHand);
         resp.context_menu(|ui| row_context_menu(ui, &p, t, &self.queues, &mut action));
         if resp.drag_started()
@@ -395,7 +433,7 @@ impl SwoopApp {
         if resp.clicked() && action.is_none() {
             action = Some(RowAction::Select(t.id));
         }
-        action
+        (action, height)
     }
 }
 

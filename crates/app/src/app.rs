@@ -8,6 +8,7 @@ use tokio::runtime::Handle;
 use tokio::sync::broadcast;
 
 mod events;
+mod view;
 use events::{EngineEvents, Incoming, Ledger};
 
 use crate::bridge::{Bridge, BridgeEvent, BridgeMode};
@@ -32,6 +33,8 @@ pub struct SwoopApp {
     pub tasks: Vec<TaskSnapshot>,
     /// `tasks` 里来自引擎的前若干条
     engine_task_count: usize,
+    /// 由快照派生、每帧共用的可见列表与侧栏计数
+    pub(crate) view: view::ViewCache,
     pub filter: Filter,
     pub search: String,
     pub selected: Option<TaskId>,
@@ -191,6 +194,7 @@ impl SwoopApp {
             native_drag,
             tasks: Vec::new(),
             engine_task_count: 0,
+            view: Default::default(),
             filter: Filter::All,
             search: String::new(),
             // 演示模式默认选中第一条，方便截图看到详情面板
@@ -358,28 +362,18 @@ impl SwoopApp {
         &self.tasks[..self.engine_task_count]
     }
 
-    /// 当前过滤器 + 搜索词下可见的任务
-    pub fn visible_tasks(&self) -> Vec<TaskSnapshot> {
-        let q = self.search.trim().to_lowercase();
-        let members = self.queue_filter.map(|id| {
-            self.queues
-                .iter()
-                .find(|queue| queue.id == id)
-                .map(|queue| queue.task_ids.iter().copied().collect::<std::collections::HashSet<_>>())
-                .unwrap_or_default()
-        });
-        self.tasks
-            .iter()
-            .filter(|t| members.as_ref().is_none_or(|members| members.contains(&t.id)))
-            .filter(|t| self.filter.matches(&t.status))
-            .filter(|t| {
-                self.category_filter.as_ref().is_none_or(|name| {
-                    self.categories.classify(&t.url, Some(&t.file_name)).is_some_and(|rule| &rule.name == name)
-                })
-            })
-            .filter(|t| q.is_empty() || t.file_name.to_lowercase().contains(&q) || t.url.to_lowercase().contains(&q))
-            .cloned()
-            .collect()
+    /// 按当前过滤器、队列、分类、搜索词和排序更新可见任务（`self.view.visible()`）；条件没变时不重算
+    pub(crate) fn refresh_visible(&mut self) {
+        self.view.refresh_visible(
+            &self.tasks,
+            &self.categories,
+            &self.queues,
+            self.filter,
+            &self.search,
+            self.queue_filter,
+            self.category_filter.as_deref(),
+            self.task_transfer.sort,
+        );
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -644,8 +638,7 @@ impl SwoopApp {
 
     pub(crate) fn update_install_idle(&self) -> bool {
         !self
-            .engine
-            .snapshot()
+            .engine_tasks()
             .iter()
             .any(|task| task.status.is_active() || task.status == swoop_core::TaskStatus::FileConflict)
             && !self.media_tasks.active()
@@ -823,6 +816,7 @@ impl eframe::App for SwoopApp {
         if crate::demo::enabled() {
             self.tasks.extend(crate::demo::tasks(&self.default_dir));
         }
+        self.view.snapshot_changed();
         self.poll_tray(ctx);
         self.poll_task_transfers(ctx);
         self.poll_import(ctx);
