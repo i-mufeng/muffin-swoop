@@ -67,13 +67,57 @@ struct Receiver {
     last_activity: Instant,
     read_timeout: Option<Duration>,
     read_timed_out: bool,
+    diagnosis: Option<Diagnosis>,
 }
 impl Receiver {
     fn send_head(&mut self) -> bool {
         self.head.take().is_none_or(|sender| sender.send(Ok((self.status, self.headers.clone()))).is_ok())
     }
 }
+
+/// Why libcurl gave up, recovered from its own informational text. The bare CURLcode
+/// cannot tell an OS-rejected challenge from a revoked certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Diagnosis {
+    /// SSPI / GSS-API refused the handshake; the SECURITY_STATUS when libcurl printed one.
+    Handshake(Option<u32>),
+    CertificateRevoked,
+    RevocationUnknown,
+}
+impl Diagnosis {
+    fn parse(text: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(text).ok()?;
+        if text.contains("CRYPT_E_REVOKED") || text.contains("has been revoked") {
+            return Some(Self::CertificateRevoked);
+        }
+        if text.contains("CRYPT_E_REVOCATION_OFFLINE")
+            || text.contains("CRYPT_E_NO_REVOCATION_CHECK")
+            || text.contains("revocation status is unknown")
+        {
+            return Some(Self::RevocationUnknown);
+        }
+        let handshake = ["handshake failure", "InitializeSecurityContext failed", "CompleteAuthToken failed", "SSPI:"];
+        if !text.starts_with("schannel") && handshake.iter().any(|marker| text.contains(marker)) {
+            let status = text.match_indices("0x").find_map(|(at, _)| {
+                let digits = text.get(at + 2..at + 10)?;
+                u32::from_str_radix(digits, 16).ok()
+            });
+            return Some(Self::Handshake(status));
+        }
+        None
+    }
+}
+
 impl Handler for Receiver {
+    fn debug(&mut self, kind: curl::easy::InfoType, data: &[u8]) {
+        // Only libcurl's own text is classified. Header and body traces carry
+        // credentials and are never kept or printed.
+        if matches!(kind, curl::easy::InfoType::Text)
+            && let Some(found) = Diagnosis::parse(data)
+        {
+            self.diagnosis = Some(found);
+        }
+    }
     fn header(&mut self, data: &[u8]) -> bool {
         self.last_activity = Instant::now();
         if self.cancel.load(Ordering::Acquire) {
@@ -166,13 +210,20 @@ pub(crate) async fn get_with_idle_timeout(
         last_activity: Instant::now(),
         read_timeout: idle_timeout.then(|| Duration::from_secs(policy.read_timeout_secs)),
         read_timed_out: false,
+        diagnosis: None,
     };
     let target = url.clone();
     tokio::task::spawn_blocking(move || {
         let mut easy = Easy2::new(receiver);
         let result =
             configure(&mut easy, &policy, &user_agent, &target, &headers, site.as_ref(), proxy_secret.as_deref())
-                .and_then(|()| easy.perform().map_err(curl_error));
+                .and_then(|()| {
+                    easy.perform().map_err(|error| {
+                        let receiver = easy.get_ref();
+                        let proxy = receiver.status == StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+                        explain(curl_code(&error), proxy, receiver.diagnosis)
+                    })
+                });
         let receiver = easy.get_mut();
         let result = if receiver.read_timed_out { Err(Error::AuthTransport(28)) } else { result };
         if let Err(error) = result {
@@ -223,10 +274,23 @@ fn configure(
         easy.timeout(Duration::from_secs(seconds)).map_err(curl_error)?;
     }
     easy.progress(true).map_err(curl_error)?;
+    // Routes libcurl's trace to `Receiver::debug`, which keeps only a failure classification.
+    easy.verbose(true).map_err(curl_error)?;
     easy.ssl_verify_peer(true).map_err(curl_error)?;
     easy.ssl_verify_host(true).map_err(curl_error)?;
     easy.proxy_ssl_verify_peer(true).map_err(curl_error)?;
     easy.proxy_ssl_verify_host(true).map_err(curl_error)?;
+    #[cfg(windows)]
+    {
+        // Schannel otherwise fails the handshake whenever a CRL/OCSP endpoint cannot be reached,
+        // which is routine behind corporate proxies and offline CAs. Best effort keeps the
+        // revocation check and still rejects a certificate known to be revoked; chain and host
+        // verification are untouched.
+        let mut tls = curl::easy::SslOpt::new();
+        tls.revoke_best_effort(true);
+        easy.ssl_options(&tls).map_err(curl_error)?;
+        easy.proxy_ssl_options(&tls).map_err(curl_error)?;
+    }
     if let Some(proxy) = &policy.proxy {
         easy.proxy(proxy.url.trim()).map_err(curl_error)?;
         easy.noproxy(&proxy.bypass.join(",")).map_err(curl_error)?;
@@ -276,10 +340,109 @@ fn http_auth(scheme: HttpAuthScheme) -> Auth {
     }
     auth
 }
-fn curl_error(error: curl::Error) -> Error {
+fn curl_code(error: &curl::Error) -> u32 {
     // CURLcode 在 MSVC 上是 i32；对外保持既有的非负错误码类型。
     let code = error.code();
     #[cfg(target_env = "msvc")]
     let code = code as u32;
-    Error::AuthTransport(code)
+    code
+}
+fn curl_error(error: curl::Error) -> Error {
+    Error::AuthTransport(curl_code(&error))
+}
+
+/// CURLE_AUTH_ERROR
+const AUTH_ERROR: u32 = 94;
+
+/// Turns a failed transfer into the most specific error available. `proxy` tells whose
+/// challenge was being answered when the handshake stopped.
+fn explain(code: u32, proxy: bool, diagnosis: Option<Diagnosis>) -> Error {
+    let peer = if proxy { "代理" } else { "站点" };
+    let message = match diagnosis {
+        Some(Diagnosis::CertificateRevoked) => format!("{peer}的 TLS 证书已被吊销，已拒绝连接"),
+        Some(Diagnosis::RevocationUnknown) => {
+            format!("无法确认{peer}的 TLS 证书是否已被吊销，已拒绝连接；请检查证书吊销服务（CRL/OCSP）是否可达")
+        }
+        Some(Diagnosis::Handshake(status)) if code == AUTH_ERROR => handshake_message(peer, status),
+        None if code == AUTH_ERROR => handshake_message(peer, None),
+        _ => return Error::AuthTransport(code),
+    };
+    Error::Authentication(message)
+}
+
+/// CURLE_AUTH_ERROR only comes from the OS security provider (SSPI, GSS-API), never from the
+/// network: the server's challenge or the local logon state was refused before any reply was sent.
+fn handshake_message(peer: &str, status: Option<u32>) -> String {
+    match status {
+        // SEC_E_INVALID_TOKEN
+        Some(0x8009_0308) => format!(
+            "系统拒绝了{peer}的认证质询（SSPI 0x80090308）：质询不完整，常见于未提供 NetBIOS 域名和计算机名的第三方 NTLM 实现，当前 Windows 不再接受。请改用 Negotiate、Digest 或 Basic，或让{peer}管理员更新 NTLM 实现"
+        ),
+        // SEC_E_UNSUPPORTED_FUNCTION
+        Some(0x8009_0302) => format!(
+            "系统不支持{peer}要求的认证握手（SSPI 0x80090302）：对方可能只接受 NTLMv1，或系统策略已禁用 NTLM。请改用 Negotiate/Kerberos，或联系管理员"
+        ),
+        // SEC_E_LOGON_DENIED
+        Some(0x8009_030C) => format!("系统未能用该账号向{peer}登录（SSPI 0x8009030C）：请检查用户名、域和密码"),
+        // SEC_E_TARGET_UNKNOWN, SEC_E_NO_CREDENTIALS, SEC_E_NO_AUTHENTICATING_AUTHORITY, SEC_E_WRONG_PRINCIPAL
+        Some(code @ (0x8009_0303 | 0x8009_030E | 0x8009_0311 | 0x8009_0322)) => format!(
+            "系统无法为{peer}取得登录凭据（SSPI 0x{code:08X}）：没有可用的 Kerberos 票据或无法联系域控制器。请确认已登录域，或改用账号密码"
+        ),
+        Some(code) => format!(
+            "系统认证组件拒绝了与{peer}的握手（SSPI 0x{code:08X}）：请检查认证方式和账号格式（域\\用户名）"
+        ),
+        None => format!(
+            "系统认证组件拒绝了与{peer}的握手（libcurl 错误 {AUTH_ERROR}）：请检查认证方式、账号格式（域\\用户名）和系统登录状态"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libcurl_text_is_classified_without_keeping_it() {
+        assert_eq!(
+            Diagnosis::parse(b"NTLM handshake failure (type-3 message): Status=0x80090308\n"),
+            Some(Diagnosis::Handshake(Some(0x8009_0308)))
+        );
+        assert_eq!(
+            Diagnosis::parse(b"InitializeSecurityContext failed: SEC_E_LOGON_DENIED (0x8009030C) - denied"),
+            Some(Diagnosis::Handshake(Some(0x8009_030C)))
+        );
+        assert_eq!(Diagnosis::parse(b"SSPI: could not get auth info"), Some(Diagnosis::Handshake(None)));
+        assert_eq!(
+            Diagnosis::parse(
+                b"schannel: next InitializeSecurityContext failed: CRYPT_E_REVOKED (0x80092010) - The certificate is revoked."
+            ),
+            Some(Diagnosis::CertificateRevoked)
+        );
+        assert_eq!(
+            Diagnosis::parse(b"schannel: the revocation status is unknown"),
+            Some(Diagnosis::RevocationUnknown)
+        );
+        // TLS handshake failures that are not about revocation keep their plain transport code.
+        assert_eq!(Diagnosis::parse(b"schannel: next InitializeSecurityContext failed: SEC_E_ILLEGAL_MESSAGE"), None);
+        assert_eq!(Diagnosis::parse(b"Proxy auth using NTLM with user 'TEST\\user'"), None);
+    }
+
+    #[test]
+    fn handshake_refusals_name_the_peer_and_the_status() {
+        let Error::Authentication(message) = explain(94, true, Some(Diagnosis::Handshake(Some(0x8009_0308)))) else {
+            panic!("expected an authentication error");
+        };
+        assert!(message.contains("代理") && message.contains("0x80090308") && message.contains("NetBIOS"));
+        let Error::Authentication(message) = explain(94, false, None) else {
+            panic!("expected an authentication error");
+        };
+        assert!(message.contains("站点") && message.contains("libcurl 错误 94"));
+        let Error::Authentication(message) = explain(60, false, Some(Diagnosis::CertificateRevoked)) else {
+            panic!("expected a certificate error");
+        };
+        assert!(message.contains("吊销"));
+        // A handshake note from an earlier round must not relabel an unrelated network failure.
+        assert!(matches!(explain(56, true, Some(Diagnosis::Handshake(None))), Error::AuthTransport(56)));
+        assert!(matches!(explain(7, false, None), Error::AuthTransport(7)));
+    }
 }

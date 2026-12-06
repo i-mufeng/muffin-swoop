@@ -16,6 +16,22 @@ REQUESTS = []
 LOCK = threading.Lock()
 
 
+def ntlm_challenge(complete):
+    """NTLM CHALLENGE_MESSAGE (Type 2).
+
+    MS-NLMP 3.1.5.1.2 has an NTLMv2 client refuse a challenge whose TargetInfo lacks
+    MsvAvNbComputerName or MsvAvNbDomainName. Windows SSPI enforces it on recent builds
+    (SEC_E_INVALID_TOKEN), so the default challenge carries both. `complete=False` keeps
+    only the domain name: the shape some third-party NTLM servers still send.
+    """
+    def pair(kind, text):
+        value = text.encode('utf-16le')
+        return struct.pack('<HH', kind, len(value)) + value
+    info = pair(2, 'TEST') + (pair(1, 'SWOOP') if complete else b'') + b'\0' * 4
+    packet = b'NTLMSSP\0' + struct.pack('<IHHII', 2, 0, 0, 48, 0x00888201)
+    return packet + CHALLENGE + b'\0' * 8 + struct.pack('<HHI', len(info), len(info), 48) + info
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
@@ -60,14 +76,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     items.get('realm') == 'Swoop' and items.get('nonce') == 'fixed-local-nonce' and
                     items.get('uri') == self.path and hmac.compare_digest(items.get('response', ''), expected)):
                 return self.respond(401, WWW_Authenticate='Digest realm="Swoop", nonce="fixed-local-nonce", algorithm=MD5, qop="auth"')
-        if parsed.path == '/ntlm':
+        if parsed.path in ('/ntlm', '/ntlm-legacy'):
             try:
                 message = base64.b64decode(auth[5:]) if auth.startswith('NTLM ') else b''
                 kind = struct.unpack_from('<I', message, 8)[0] if message[:8] == b'NTLMSSP\0' else 0
                 if kind == 1:
-                    info = struct.pack('<HH', 2, 8) + 'TEST'.encode('utf-16le') + b'\0' * 4
-                    packet = b'NTLMSSP\0' + struct.pack('<IHHII', 2, 0, 0, 48, 0x00888201)
-                    packet += CHALLENGE + b'\0' * 8 + struct.pack('<HHI', len(info), len(info), 48) + info
+                    packet = ntlm_challenge(parsed.path == '/ntlm')
                     return self.respond(401, WWW_Authenticate='NTLM ' + base64.b64encode(packet).decode())
                 if kind != 3:
                     return self.respond(401, WWW_Authenticate='NTLM')
