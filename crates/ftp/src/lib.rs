@@ -6,8 +6,8 @@ mod transport;
 
 pub use bytes::Bytes;
 pub use config::{
-    ActiveMode, FtpConfig, FtpCredentials, FtpDataMode, FtpProxy, FtpProxyKind, FtpRequest,
-    FtpTlsMode,
+    ActiveMode, FtpConfig, FtpCredentials, FtpDataMode, FtpProxy, FtpProxyAuth, FtpProxyCredentials,
+    FtpProxyKind, FtpRequest, FtpTlsMode, read_ca_bundle,
 };
 pub use transport::{Download, FtpClient, Probe};
 
@@ -18,6 +18,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct FtpMetadata {
     pub size: Option<u64>,
     pub modified_unix: Option<i64>,
+    /// Probe only: whether the server accepted the `REST 0` capability query.
+    /// `None` for downloads, which do not ask.
+    pub rest_supported: Option<bool>,
 }
 
 /// Errors deliberately exclude raw server replies, URLs and libcurl's error buffer.
@@ -48,9 +51,25 @@ pub enum Error {
     Multi(u32),
     #[error("linked libcurl does not support FTP and FTPS")]
     UnsupportedBuild,
+    #[error("CA certificate file cannot be read")]
+    CaUnreadable,
+    #[error("CA certificate file contains no PEM certificate")]
+    CaInvalid,
 }
 
 impl Error {
+    /// The server refused `REST` or the offset lies beyond the remote file. Nothing was
+    /// delivered; the caller may restart from zero.
+    pub fn is_resume_rejected(&self) -> bool {
+        matches!(
+            self,
+            Self::Transfer {
+                code: curl_sys::CURLE_FTP_COULDNT_USE_REST | curl_sys::CURLE_BAD_DOWNLOAD_RESUME,
+                ..
+            }
+        )
+    }
+
     /// 仅重试连接/传输暂态故障；认证、证书、配置与协议错误不自动重试。
     pub fn is_retryable(&self) -> bool {
         match self {

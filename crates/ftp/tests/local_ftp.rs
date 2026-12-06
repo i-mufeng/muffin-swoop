@@ -6,8 +6,8 @@ use std::{
 };
 
 use swoop_ftp::{
-    ActiveMode, Error, FtpClient, FtpConfig, FtpCredentials, FtpDataMode, FtpProxy, FtpProxyKind,
-    FtpRequest, FtpTlsMode,
+    ActiveMode, Error, FtpClient, FtpConfig, FtpCredentials, FtpDataMode, FtpProxy, FtpProxyAuth,
+    FtpProxyCredentials, FtpProxyKind, FtpRequest, FtpTlsMode,
 };
 
 struct Server {
@@ -15,6 +15,8 @@ struct Server {
     root: tempfile::TempDir,
     port: u16,
     proxy_ports: [u16; 3],
+    /// HTTP CONNECT (Basic) and SOCKS5 (username/password) proxies that require a login.
+    auth_proxy_ports: [u16; 2],
 }
 
 fn crate_dir() -> PathBuf {
@@ -54,6 +56,8 @@ impl Server {
             port: ready["port"].as_u64().unwrap() as u16,
             proxy_ports: ["http_proxy", "https_proxy", "socks_proxy"]
                 .map(|name| ready[name].as_u64().unwrap() as u16),
+            auth_proxy_ports: ["auth_http_proxy", "auth_socks_proxy"]
+                .map(|name| ready[name].as_u64().unwrap() as u16),
         }
     }
 
@@ -70,6 +74,14 @@ impl Server {
 
     fn events(&self) -> String {
         std::fs::read_to_string(self.root.path().join("events.jsonl")).unwrap_or_default()
+    }
+
+    /// Exact event lines, so `connect` does not also count `disconnect`.
+    fn count(&self, name: &str) -> usize {
+        self.events()
+            .lines()
+            .filter(|line| *line == format!("\"{name}\""))
+            .count()
     }
 }
 
@@ -338,6 +350,161 @@ async fn rest_rejection_does_not_silently_restart_or_deliver_wrong_offset() {
     assert!(body.is_empty());
     assert!(result.is_err());
     assert!(!server.events().contains("RETR"));
+}
+
+#[tokio::test]
+async fn server_without_rest_still_probes_and_downloads_from_zero() {
+    for (mode, supported) in [
+        ("plain", true),
+        ("rest-zero-only", true),
+        ("no-rest", false),
+    ] {
+        let server = Server::start(mode);
+        let client = FtpClient::new(FtpConfig::default()).unwrap();
+        let mut probe = client.probe(server.request("payload.bin")).unwrap();
+        let metadata = probe.finish().await.unwrap();
+        assert_eq!(metadata.size, Some(1024 * 1024), "{mode}");
+        assert_eq!(metadata.rest_supported, Some(supported), "{mode}");
+        let (body, result) = read_all(&client, server.request("payload.bin"), 0).await;
+        let metadata = result.unwrap();
+        assert_eq!(metadata.rest_supported, None);
+        assert_eq!(
+            body,
+            std::fs::read(server.root.path().join("payload.bin")).unwrap()
+        );
+    }
+    let server = Server::start("rest-zero-only");
+    let client = FtpClient::new(FtpConfig::default()).unwrap();
+    let (body, result) = read_all(&client, server.request("payload.bin"), 4096).await;
+    assert!(body.is_empty());
+    assert!(result.unwrap_err().is_resume_rejected());
+    // An offset beyond the remote file is refused the same way, without delivering bytes.
+    let server = Server::start("plain");
+    let (body, result) = read_all(&client, server.request("payload.bin"), 2 * 1024 * 1024).await;
+    assert!(body.is_empty());
+    assert!(result.unwrap_err().is_resume_rejected());
+}
+
+#[tokio::test]
+async fn custom_ca_is_loaded_from_a_path_outside_the_ansi_code_page() {
+    let server = Server::start("explicit");
+    let folder = server.root.path().join("证书 é ж");
+    std::fs::create_dir(&folder).unwrap();
+    let ca = folder.join("自定义 CA.pem");
+    std::fs::copy(server.root.path().join("ca.pem"), &ca).unwrap();
+    let request = server
+        .request("payload.bin")
+        .with_tls(FtpTlsMode::Explicit)
+        .unwrap();
+    let client = FtpClient::new(FtpConfig {
+        ca_certificate: Some(ca.clone()),
+        ..FtpConfig::default()
+    })
+    .unwrap();
+    let (body, result) = read_all(&client, request.clone(), 0).await;
+    result.unwrap();
+    assert_eq!(body.len(), 1024 * 1024);
+    // Unreadable and non-PEM files fail before any connection is opened.
+    let before = server.count("connect");
+    std::fs::write(&ca, b"not a certificate").unwrap();
+    assert_eq!(
+        read_all(&client, request.clone(), 0).await.1.unwrap_err(),
+        Error::CaInvalid
+    );
+    std::fs::remove_file(&ca).unwrap();
+    assert_eq!(
+        read_all(&client, request, 0).await.1.unwrap_err(),
+        Error::CaUnreadable
+    );
+    assert_eq!(server.count("connect"), before);
+}
+
+#[tokio::test]
+async fn implicit_tls_on_an_ftp_address_keeps_its_written_port() {
+    let server = Server::start("implicit");
+    let client = FtpClient::new(server.config()).unwrap();
+    let request = server
+        .request("payload.bin")
+        .with_tls(FtpTlsMode::Implicit)
+        .unwrap();
+    let (body, result) = read_all(&client, request, 0).await;
+    result.unwrap();
+    assert_eq!(body.len(), 1024 * 1024);
+}
+
+#[tokio::test]
+async fn authenticated_proxies_receive_credentials_and_the_ftp_server_never_does() {
+    let server = Server::start("plain");
+    let proxy = |kind, port| FtpConfig {
+        proxy: Some(FtpProxy {
+            kind,
+            host: "127.0.0.1".into(),
+            port,
+            bypass_hosts: Vec::new(),
+        }),
+        ..FtpConfig::default()
+    };
+    let login = |password: &str| {
+        FtpProxyCredentials::new("fixture-proxy-user", password, FtpProxyAuth::Basic).unwrap()
+    };
+    assert!(
+        FtpClient::new(FtpConfig::default())
+            .unwrap()
+            .with_proxy_credentials(login("fixture-proxy-password"))
+            .is_err(),
+        "proxy credentials must not attach to a direct connection"
+    );
+    for (kind, port) in [
+        (FtpProxyKind::HttpTunnel, server.auth_proxy_ports[0]),
+        (FtpProxyKind::Socks5, server.auth_proxy_ports[1]),
+        (FtpProxyKind::Socks5Hostname, server.auth_proxy_ports[1]),
+    ] {
+        let request =
+            FtpRequest::new(&format!("ftp://localhost:{}/payload.bin", server.port)).unwrap();
+        let anonymous = FtpClient::new(proxy(kind, port)).unwrap();
+        assert!(
+            read_all(&anonymous, request.clone(), 0).await.1.is_err(),
+            "{kind:?}"
+        );
+        let wrong = anonymous
+            .clone()
+            .with_proxy_credentials(login("incorrect-proxy-password"))
+            .unwrap();
+        let (body, result) = read_all(&wrong, request.clone(), 0).await;
+        assert!(body.is_empty(), "{kind:?}");
+        let error = result.unwrap_err();
+        assert!(!format!("{error} {error:?} {wrong:?}").contains("proxy-password"));
+        let accepted = server.count("proxy-auth-accepted");
+        let trusted = anonymous
+            .with_proxy_credentials(login("fixture-proxy-password"))
+            .unwrap();
+        let (body, result) = read_all(&trusted, request, 0).await;
+        result.unwrap_or_else(|error| panic!("{kind:?}: {error}"));
+        assert_eq!(body.len(), 1024 * 1024);
+        // Control and data connections both pass the authenticated proxy.
+        assert!(
+            server.count("proxy-auth-accepted") >= accepted + 2,
+            "{kind:?}"
+        );
+    }
+    let events = server.events();
+    assert!(events.contains("proxy-auth-rejected"));
+    assert!(!events.contains("forbidden-at-origin"));
+    // A host on the exclusion list is reached directly and the proxy login stays unused.
+    let mut config = proxy(FtpProxyKind::HttpTunnel, server.auth_proxy_ports[0]);
+    config.proxy.as_mut().unwrap().bypass_hosts = vec!["127.0.0.1".into()];
+    let direct = FtpClient::new(config)
+        .unwrap()
+        .with_proxy_credentials(login("fixture-proxy-password"))
+        .unwrap();
+    let accepted = server.count("proxy-auth-accepted");
+    read_all(&direct, server.request("payload.bin"), 0)
+        .await
+        .1
+        .unwrap();
+    let events = server.events();
+    assert_eq!(server.count("proxy-auth-accepted"), accepted);
+    assert!(!events.contains("forbidden-at-origin"));
 }
 
 #[tokio::test]

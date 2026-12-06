@@ -97,5 +97,6 @@ pub(super) fn metadata<H: Handler>(easy: &Easy2<H>) -> Result<FtpMetadata> {
     Ok(FtpMetadata {
         size: (size >= 0).then_some(size as u64),
         modified_unix: (modified >= 0).then_some(modified),
+        rest_supported: None,
     })
 }
