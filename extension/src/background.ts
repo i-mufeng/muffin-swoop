@@ -4,12 +4,13 @@ import { browser, isFirefox } from "./browser";
 // 交接协议（docs/browser-extension.md §3）：先拿住浏览器下载（Chromium 不确定文件名，Firefox 暂停），
 // Swoop 确认接手（200）才取消；其它任何情况都放行浏览器下载，用户无感。
 
-import { ping, sendTask, supportsMedia, type HandoffResult, type TaskBody } from "./api";
+import { desktopInfo, handoffTimeout, ping, sendTask, type DesktopInfo, type HandoffResult, type TaskBody } from "./api";
 import { badgeFor } from "./badge";
-import { cookieHeader } from "./cookies";
+import { cookieHeader, mediaCookies, type CookieScope } from "./cookies";
 import { knownSize, shouldIntercept, shouldOpenWelcome, manualDownloadBlock } from "./rules";
 import { loadPageBatch, openPageLinks, savePageResult } from "./page-tasks";
-import { contextHeaders, safeReferrer, redirectTarget } from "./request-context";
+import { clearPagePolicy, recordPagePolicy } from "./page-policy";
+import { contextHeaders, safeReferrer, redirectTarget, RedirectLog } from "./request-context";
 import { loadSettings, loadState, saveState, type LastResult } from "./settings";
 import { MediaCatalog } from "./media-catalog";
 import { translate } from "./i18n";
@@ -20,9 +21,13 @@ const PAGE_MENU_ID = "swoop-page-links";
 const mediaCatalog = new MediaCatalog();
 
 browser.webRequest.onHeadersReceived.addListener((response) => {
+  void recordPagePolicy(response).catch(() => {});
   void mediaCatalog.capture(response);
 }, { urls: ["http://*/*", "https://*/*"] }, ["responseHeaders"]);
-browser.tabs.onRemoved.addListener((tabId) => { void mediaCatalog.clearTab(tabId); });
+browser.tabs.onRemoved.addListener((tabId) => {
+  void mediaCatalog.clearTab(tabId);
+  void clearPagePolicy(tabId).catch(() => {});
+});
 browser.tabs.onUpdated.addListener((tabId, change) => { if (change.url) void mediaCatalog.clearTab(tabId); });
 
 // ---- 心跳与徽标 ----
@@ -112,12 +117,22 @@ browser.runtime.onMessage.addListener((msg: unknown, sender, sendResponse) => {
 
 // ---- 交接 ----
 
-async function buildTask(url: string, referrer: string | undefined, withCookies: boolean, tabId?: number, referrerPolicy?: string): Promise<TaskBody> {
+/** cookies 为 false 时不读取浏览器 Cookie（隐身窗口的手动提交）。 */
+async function buildTask(url: string, referrer: string | undefined, cookies: CookieScope | false, referrerPolicy?: string,
+  media?: { structured: boolean }): Promise<TaskBody> {
   // FTP 使用独立协议认证；不能把网页会话、Referer 或 UA 交给 FTP 服务。
   const parsed = new URL(url);
   if (/^ftps?:$/.test(parsed.protocol)) return { url: parsed.href, headers: [] };
-  const cookie = withCookies ? await cookieHeader(url, tabId) : undefined;
-  return { url, referrer: safeReferrer(url, referrer, referrerPolicy), headers: contextHeaders(navigator.userAgent, cookie) };
+  const body: TaskBody = { url, referrer: safeReferrer(url, referrer, referrerPolicy), headers: [] };
+  // 媒体清单的 Cookie 以结构化字段交给桌面，按路径、Secure 和过期时间发送；旧桌面只认 Cookie 头
+  if (cookies && media?.structured) {
+    const list = await mediaCookies(url, cookies);
+    if (list.length) body.media_cookies = list;
+    body.headers = contextHeaders(navigator.userAgent);
+  } else {
+    body.headers = contextHeaders(navigator.userAgent, cookies ? await cookieHeader(url, cookies) : undefined);
+  }
+  return body;
 }
 
 async function record(url: string, result: HandoffResult, fellBack: boolean): Promise<void> {
@@ -132,30 +147,47 @@ async function record(url: string, result: HandoffResult, fellBack: boolean): Pr
   await refreshBadge();
 }
 
+interface Desktop { port: number; info: DesktopInfo }
+
 /** 过滤并确认 Swoop 在线；返回 undefined 表示这次下载不碰。 */
-async function readyToTake(item: chrome.downloads.DownloadItem): Promise<number | undefined> {
+async function readyToTake(item: chrome.downloads.DownloadItem): Promise<Desktop | undefined> {
   const settings = await loadSettings();
   if (!shouldIntercept(item, settings).take) return undefined;
   // Swoop 没开就完全不碰这次下载
-  if (!(await ping(settings.port, 800))) {
+  const info = await desktopInfo(settings.port, 800);
+  if (!info) {
     await saveState({ connected: false });
     await refreshBadge();
     return undefined;
   }
-  return settings.port;
+  return { port: settings.port, info };
+}
+
+// Firefox 的下载项没有 finalUrl，只能从重定向记录里还原跳转目标
+const redirects = new RedirectLog();
+if (!browser.downloads.onDeterminingFilename && browser.webRequest.onBeforeRedirect) {
+  browser.webRequest.onBeforeRedirect.addListener((details) => redirects.record(details.url, details.redirectUrl),
+    { urls: ["http://*/*", "https://*/*"] });
 }
 
 /** 提交给 Swoop；接手成功就取消并抹掉浏览器下载，返回 true。 */
-async function handOff(item: chrome.downloads.DownloadItem, port: number): Promise<boolean> {
+async function handOff(item: chrome.downloads.DownloadItem, { port, info }: Desktop): Promise<boolean> {
+  // Firefox 容器的下载自带 cookieStoreId；分区 Cookie 按发起下载的页面推断
+  const scope: CookieScope = {
+    storeId: (item as { cookieStoreId?: string }).cookieStoreId || undefined,
+    topLevelUrl: item.referrer || undefined,
+  };
   // 用原始 URL 而不是 finalUrl：重定向后的签名链接往往很快过期，续传时还得从头走一遍
-  const body = await buildTask(item.url, item.referrer, true);
+  const body = await buildTask(item.url, item.referrer, scope);
   // 已登录站点常跳到另一个域名再发文件，那个域名的登录 Cookie 也要交给 Swoop
-  const target = redirectTarget(item.url, item.finalUrl);
-  const targetCookie = target ? await cookieHeader(target) : undefined;
+  const target = redirectTarget(item.url, item.finalUrl || redirects.finalUrl(item.url));
+  const targetCookie = target ? await cookieHeader(target, scope) : undefined;
   if (target && targetCookie) body.redirect_cookies = [[new URL(target).origin, targetCookie]];
   body.mime = item.mime || undefined;
   body.size = knownSize(item);
-  const result = await sendTask(port, body);
+  // 浏览器还拿着下载：询问模式下等用户在 Swoop 里确认，取消就继续由浏览器下载
+  if (info.askWaitSecs > 0) body.await_user = true;
+  const result = await sendTask(port, body, handoffTimeout(body, info));
 
   if (result.ok) {
     await browser.downloads.cancel(item.id).catch(() => {});
@@ -169,21 +201,21 @@ async function handOff(item: chrome.downloads.DownloadItem, port: number): Promi
 // 在这里拿住回调交给 Swoop，接手成功就直接取消、不 suggest，Edge / Chrome 的下载面板不会弹出；
 // 失败再 suggest 放行，浏览器照常下载。此阶段下载不会完成，所以不需要 pause。
 async function onDeterminingFilename(item: chrome.downloads.DownloadItem): Promise<boolean> {
-  const port = await readyToTake(item);
-  return port !== undefined && handOff(item, port);
+  const desktop = await readyToTake(item);
+  return desktop !== undefined && handOff(item, desktop);
 }
 
 // Firefox 没有 onDeterminingFilename：下载已开始，先暂停，确认接手再取消，否则恢复。
 async function onDownloadCreated(item: chrome.downloads.DownloadItem): Promise<void> {
-  const port = await readyToTake(item);
-  if (port === undefined) return;
+  const desktop = await readyToTake(item);
+  if (desktop === undefined) return;
   try {
     await browser.downloads.pause(item.id);
   } catch {
     // 小文件可能已经下完，交给浏览器即可
     return;
   }
-  if (!(await handOff(item, port))) await browser.downloads.resume(item.id).catch(() => {});
+  if (!(await handOff(item, desktop))) await browser.downloads.resume(item.id).catch(() => {});
 }
 
 if (browser.downloads.onDeterminingFilename) {
@@ -197,24 +229,38 @@ if (browser.downloads.onDeterminingFilename) {
   });
 }
 
-async function submitManual(url: string, referrer: string | undefined, incognito: boolean, tabId?: number, referrerPolicy?: string,
-  hint?: Pick<TaskBody, "mime" | "size" | "media">): Promise<HandoffResult> {
+interface ManualSubmission {
+  url: string;
+  /** 发起页面（可能是框架页），只用来生成安全的 Referer */
+  referrer?: string;
+  incognito: boolean;
+  tabId?: number;
+  /** 标签的顶层页面，用于推断分区 Cookie */
+  pageUrl?: string;
+  referrerPolicy?: string;
+  hint?: Pick<TaskBody, "mime" | "size" | "media">;
+}
+
+async function submitManual({ url, referrer, incognito, tabId, pageUrl, referrerPolicy, hint }: ManualSubmission): Promise<HandoffResult> {
   const settings = await loadSettings();
   const blocked = manualDownloadBlock(url, settings);
   if (blocked) return { ok: false, error: blocked };
   if (/^ftps?:$/.test(new URL(url).protocol) && !/^https?:\/\//i.test(referrer ?? "")) {
     return { ok: false, error: "请在普通网页上使用此功能" };
   }
-  if (!(await ping(settings.port))) return { ok: false, error: "Swoop 未运行，请先启动 Swoop" };
+  const info = await desktopInfo(settings.port);
+  if (!info) return { ok: false, error: "Swoop 未运行，请先启动 Swoop" };
+  if (hint?.media && !info.mediaHandoff) return { ok: false, error: "当前 Swoop 尚不支持媒体接收，请更新后重试" };
   // 隐身下载沿用原有边界：主动提交 URL，但不向桌面应用传递隐身 Cookie。
-  const body = await buildTask(url, referrer, !incognito, tabId, referrerPolicy);
+  const scope: CookieScope | false = !incognito && { tabId, topLevelUrl: pageUrl };
+  const body = await buildTask(url, referrer, scope, referrerPolicy, hint?.media ? { structured: info.mediaCookies } : undefined);
   Object.assign(body, hint);
   // Cookie / 探测期间用户也可能关闭接管，发送前再检查一次。
   const current = await loadSettings();
   const changed = manualDownloadBlock(url, current);
   if (changed) return { ok: false, error: changed };
-  if (hint?.media && !(await supportsMedia(current.port))) return { ok: false, error: "当前 Swoop 尚不支持媒体接收，请更新后重试" };
-  return sendTask(current.port, body);
+  // 发往刚确认过能力的那个端口
+  return sendTask(settings.port, body);
 }
 
 const pageSubmissions = new Map<string, Promise<HandoffResult>>();
@@ -242,8 +288,10 @@ async function doSubmitPageLink(batchId: string, url: string): Promise<HandoffRe
       return { ok: false, error: "原网页已变化，请重新提取链接" };
     }
   } catch { return { ok: false, error: "原网页已关闭，请重新打开后提取链接" }; }
-  const result = await submitManual(url, batch.pageUrl, batch.incognito, batch.tabId, link.referrerPolicy,
-    { mime: link.mime, size: link.size, media: link.media });
+  const result = await submitManual({
+    url, referrer: batch.pageUrl, incognito: batch.incognito, tabId: batch.tabId, pageUrl: batch.pageUrl,
+    referrerPolicy: link.referrerPolicy, hint: { mime: link.mime, size: link.size, media: link.media },
+  });
   await savePageResult(batch, url, result);
   await record(url, result, false);
   return result;
@@ -259,7 +307,9 @@ async function onMenuClicked(info: chrome.contextMenus.OnClickData, tab?: chrome
   }
   if (info.menuItemId !== MENU_ID) return;
   const url = info.linkUrl ?? info.srcUrl ?? "";
-  const result = await submitManual(url, info.frameUrl ?? info.pageUrl, tab?.incognito ?? false, tab?.id);
+  const result = await submitManual({
+    url, referrer: info.frameUrl ?? info.pageUrl, incognito: tab?.incognito ?? false, tabId: tab?.id, pageUrl: tab?.url ?? info.pageUrl,
+  });
   await record(url, result, false);
 }
 

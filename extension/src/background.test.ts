@@ -1,12 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HandoffResult } from "./api";
+import { readFileSync } from "node:fs";
 import { DEFAULT_SETTINGS } from "./settings";
+
+const protocol = JSON.parse(readFileSync(new URL("../test-fixtures/bridge-protocol.json", import.meta.url), "utf8"));
 
 let message: (msg: unknown, sender: { url: string }, reply: (value: unknown) => void) => boolean;
 let installed: (details?: { reason: string; previousVersion?: string }) => void;
 let startup: () => void;
 let storageChanged: (changes: Record<string, { newValue: unknown }>, area: string) => void;
 let capture: (response: unknown) => void;
+let redirected: (details: { url: string; redirectUrl: string }) => void;
 let closeTab: (tabId: number) => void;
 let menuClicked: (info: Partial<chrome.contextMenus.OnClickData>, sourceTab?: typeof tab) => void;
 let session: Record<string, unknown>;
@@ -38,13 +42,16 @@ const chromeMock = {
   tabs: { get: vi.fn(async () => tab), create: vi.fn(async () => ({})),
     onRemoved: { addListener: vi.fn((handler) => { closeTab = handler; }) }, onUpdated: { addListener: vi.fn() },
   },
-  webRequest: { onHeadersReceived: { addListener: vi.fn((handler) => { capture = handler; }) } },
+  webRequest: {
+    onHeadersReceived: { addListener: vi.fn((handler) => { capture = handler; }) },
+    onBeforeRedirect: { addListener: vi.fn((handler) => { redirected = handler; }) },
+  },
   scripting: { executeScript: vi.fn(async () => [{ result: {
     pageUrl, title: "文件列表", links: [{ url: taskUrl, title: "下载" }], truncated: false,
   } }]) },
   cookies: {
     getAllCookieStores: vi.fn(async () => [{ id: "container-2", tabIds: [1] }]),
-    getAll: vi.fn(async () => [{ name: "session", value: "test", path: "/" }]),
+    getAll: vi.fn(async () => [{ name: "session", value: "test", path: "/", domain: "cdn.example.com", secure: true, expirationDate: 1893456000.5 }]),
   },
   contextMenus: { removeAll: vi.fn(async () => {}), create: vi.fn(), onClicked: { addListener: vi.fn((handler) => { menuClicked = handler; }) } },
   downloads: {
@@ -75,7 +82,7 @@ beforeEach(async () => {
   vi.stubGlobal("browser", undefined);
   vi.stubGlobal("navigator", { userAgent: "Browser/1" });
   vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/ping")
-    ? Response.json({ app: "swoop", media_handoff: true }) : Response.json({ id: 1, file_name: "file.zip", size: 42 })));
+    ? Response.json(protocol.ping) : Response.json(protocol.responses.accepted.body)));
   await import("./background");
 });
 
@@ -149,9 +156,9 @@ describe("后台入口与桥接", () => {
     expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url: taskUrl, storeId: "container-2" });
     const posts = () => vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST");
     expect(posts()).toHaveLength(1);
-    expect(JSON.parse(posts()[0]![1]!.body as string)).toEqual({
-      url: taskUrl, referrer: "https://example.com/", headers: [["User-Agent", "Browser/1"], ["Cookie", "session=test"]],
-    });
+    expect(JSON.parse(posts()[0]![1]!.body as string)).toEqual(protocol.requests.page_link);
+    // 分区 Cookie 按原网页的顶层站点查询
+    expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url: taskUrl, storeId: "container-2", partitionKey: { topLevelSite: "https://example.com" } });
     await request(payload);
     const { loadPageBatch } = await import("./page-tasks");
     const { LinkBatch } = await import("./batch");
@@ -185,6 +192,7 @@ describe("后台入口与桥接", () => {
     }
     const posts = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST");
     expect(posts.map(([, init]) => JSON.parse(init!.body as string))).toEqual(urls.map((url) => ({ url, headers: [] })));
+    expect(JSON.parse(posts[0]![1]!.body as string)).toEqual(protocol.requests.ftp);
     expect(chromeMock.cookies.getAllCookieStores).not.toHaveBeenCalled();
     expect(chromeMock.cookies.getAll).not.toHaveBeenCalled();
   });
@@ -228,8 +236,33 @@ describe("后台入口与桥接", () => {
     expect(reply.batch.kind).toBe("media");
     await request({ type: "submit-page-link", batchId: reply.batch.id, url });
     const post = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === "POST");
-    expect(JSON.parse(post![1]!.body as string)).toMatchObject({ url, media: "hls", mime: "application/vnd.apple.mpegurl" });
-    expect(JSON.parse(post![1]!.body as string).size).toBeUndefined();
+    // 媒体的 Cookie 走结构化字段，不拼进 Cookie 头
+    expect(JSON.parse(post![1]!.body as string)).toEqual(protocol.requests.media);
+  });
+  it("旧桌面没有结构化 Cookie 能力时媒体仍按 Cookie 头提交", async () => {
+    vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
+      ? Response.json({ app: "swoop", media_handoff: true }) : Response.json(protocol.responses.handed_to_dialog.body));
+    const url = "https://cdn.example.com/master.m3u8";
+    capture({ tabId: 1, method: "GET", url, statusCode: 200, responseHeaders: [{ name: "Content-Type", value: "application/vnd.apple.mpegurl" }] });
+    const reply = await request<{ batch: { id: string } }>({ type: "open-media", tabId: 1 });
+    await request({ type: "submit-page-link", batchId: reply.batch.id, url });
+    const body = JSON.parse(posts()[0]![1]!.body as string);
+    expect(body.media_cookies).toBeUndefined();
+    expect(body.headers).toEqual([["User-Agent", "Browser/1"], ["Cookie", "session=test"]]);
+  });
+  it("本页链接在链接与 meta 都未声明时遵守文档响应头的 Referrer-Policy", async () => {
+    capture({ tabId: 1, type: "main_frame", method: "GET", url: "https://example.com/page?token=secret", statusCode: 200,
+      responseHeaders: [{ name: "Referrer-Policy", value: "unsafe-url, no-referrer, bogus" }] });
+    await vi.waitFor(() => expect(session["page-policy:1"]).toBeDefined());
+    const reply = await request<{ batch: { id: string } }>({ type: "collect-page", tabId: 1 });
+    await request({ type: "submit-page-link", batchId: reply.batch.id, url: taskUrl });
+    expect(JSON.parse(posts()[0]![1]!.body as string).referrer).toBeUndefined();
+    // 下载响应不是文档，不覆盖页面策略；关标签清理
+    capture({ tabId: 1, type: "main_frame", method: "GET", url: "https://example.com/a.zip", statusCode: 200,
+      responseHeaders: [{ name: "Content-Disposition", value: "attachment; filename=a.zip" }] });
+    expect(session["page-policy:1"]).toMatchObject({ policy: "no-referrer" });
+    closeTab(1);
+    await vi.waitFor(() => expect(session["page-policy:1"]).toBeUndefined());
   });
   it("媒体关闭与标签关闭清空候选，不自动调用 /tasks", async () => {
     const response = { tabId: 1, method: "GET", url: "https://example.com/a.mp4", statusCode: 200 };
@@ -281,10 +314,31 @@ describe("浏览器下载接管", () => {
     await vi.waitFor(() => expect(chromeMock.downloads.erase).toHaveBeenCalledWith({ id: 7 }));
     expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7);
     expect(chromeMock.downloads.pause).not.toHaveBeenCalled();
-    expect(JSON.parse(posts()[0]![1]!.body as string)).toMatchObject({ url: taskUrl, mime: "application/zip", size: 42 });
+    expect(JSON.parse(posts()[0]![1]!.body as string)).toEqual(protocol.requests.auto);
     await vi.waitFor(() => expect(session.lastResult).toMatchObject({ ok: true, url: taskUrl }));
     expect(suggest).not.toHaveBeenCalled();
     expect(chromeMock.downloads.onCreated.addListener).not.toHaveBeenCalled();
+    // 自动接管没有标签：默认存储，分区按发起下载的页面推断
+    expect(chromeMock.cookies.getAllCookieStores).not.toHaveBeenCalled();
+    expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url: taskUrl });
+    expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url: taskUrl, partitionKey: { topLevelSite: "https://example.com" } });
+  });
+  it("询问模式在 Swoop 里取消时浏览器继续下载；旧桌面不等用户", async () => {
+    vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
+      ? Response.json(protocol.ping) : Response.json(protocol.responses.declined.body, { status: protocol.responses.declined.status }));
+    const declined = vi.fn();
+    determining(download, declined);
+    await vi.waitFor(() => expect(declined).toHaveBeenCalledTimes(1));
+    expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
+    expect(session.lastResult).toMatchObject({ ok: false, error: protocol.responses.declined.body.error });
+    vi.mocked(fetch).mockClear();
+    vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
+      ? Response.json({ app: "swoop" }) : Response.json(protocol.responses.handed_to_dialog.body));
+    const legacy = vi.fn();
+    determining(download, legacy);
+    await vi.waitFor(() => expect(chromeMock.downloads.erase).toHaveBeenCalledWith({ id: 7 }));
+    expect(JSON.parse(posts()[0]![1]!.body as string).await_user).toBeUndefined();
+    expect(legacy).not.toHaveBeenCalled();
   });
   it("Swoop 拒绝、未运行或不该接管时立即放行浏览器下载", async () => {
     vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
@@ -313,5 +367,20 @@ describe("浏览器下载接管", () => {
     await vi.waitFor(() => expect(chromeMock.downloads.resume).toHaveBeenCalledWith(7));
     expect(chromeMock.downloads.pause).toHaveBeenCalledWith(7);
     expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
+  });
+  it("Firefox 容器下载使用下载项的 Cookie 存储，并从重定向记录还原跳转目标", async () => {
+    chromeMock.downloads.onDeterminingFilename = undefined;
+    vi.resetModules();
+    vi.clearAllMocks();
+    await import("./background");
+    const url = "https://download.example.com/file.zip";
+    redirected({ url, redirectUrl: "https://edelivery.example.net/akam/file.zip?sig=1" });
+    created({ ...download, url, finalUrl: undefined, cookieStoreId: "firefox-container-1" } as unknown as chrome.downloads.DownloadItem);
+    await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7));
+    expect(JSON.parse(posts()[0]![1]!.body as string)).toEqual(protocol.requests.auto_redirect);
+    expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url, storeId: "firefox-container-1" });
+    expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url: "https://edelivery.example.net/akam/file.zip?sig=1", storeId: "firefox-container-1" });
+    const queries = chromeMock.cookies.getAll.mock.calls.map((call) => (call as unknown[])[0] as { storeId?: string });
+    expect(queries.every((query) => query.storeId === "firefox-container-1")).toBe(true);
   });
 });

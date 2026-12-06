@@ -1,5 +1,6 @@
 import { browser } from "./browser";
 import { collectDocumentLinks } from "./collect";
+import { pagePolicy } from "./page-policy";
 import { normalizePageLinks, type PageLink } from "./rules";
 import { loadSettings } from "./settings";
 import type { HandoffResult } from "./api";
@@ -47,7 +48,10 @@ export async function openPageLinks(tabId: number): Promise<PageReply> {
     });
     const capture = captures[0]?.result;
     if (!capture) return { ok: false, error: "未能读取网页链接，请刷新网页后重试" };
-    const normalized = normalizePageLinks(capture.links, capture.pageUrl, settings.maxPageLinks);
+    // 优先级：链接属性 > meta > 文档响应头
+    const headerPolicy = await pagePolicy(tabId, capture.pageUrl);
+    const raw = headerPolicy ? capture.links.map((link) => link.referrerPolicy ? link : { ...link, referrerPolicy: headerPolicy }) : capture.links;
+    const normalized = normalizePageLinks(raw, capture.pageUrl, settings.maxPageLinks);
     const batch: PageBatch = {
       id: crypto.randomUUID(), tabId, pageUrl: capture.pageUrl, title: capture.title,
       incognito: tab.incognito ?? false, links: normalized.links,

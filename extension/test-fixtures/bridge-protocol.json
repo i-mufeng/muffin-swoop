@@ -1,0 +1,50 @@
+{
+  "ping": {
+    "app": "swoop",
+    "media_handoff": true,
+    "media_cookies": true,
+    "ask_wait_secs": 120
+  },
+  "requests": {
+    "auto": {
+      "url": "https://cdn.example.com/file.zip",
+      "referrer": "https://example.com/",
+      "headers": [["User-Agent", "Browser/1"], ["Cookie", "session=test"]],
+      "mime": "application/zip",
+      "size": 42,
+      "await_user": true
+    },
+    "auto_redirect": {
+      "url": "https://download.example.com/file.zip",
+      "referrer": "https://example.com/",
+      "headers": [["User-Agent", "Browser/1"], ["Cookie", "session=test"]],
+      "redirect_cookies": [["https://edelivery.example.net", "session=test"]],
+      "mime": "application/zip",
+      "size": 42,
+      "await_user": true
+    },
+    "page_link": {
+      "url": "https://cdn.example.com/file.zip",
+      "referrer": "https://example.com/",
+      "headers": [["User-Agent", "Browser/1"], ["Cookie", "session=test"]]
+    },
+    "ftp": {
+      "url": "ftp://files.example.com/archive.zip",
+      "headers": []
+    },
+    "media": {
+      "url": "https://cdn.example.com/master.m3u8",
+      "referrer": "https://example.com/",
+      "headers": [["User-Agent", "Browser/1"]],
+      "media_cookies": [{ "name": "session", "value": "test", "path": "/", "secure": true, "expires": 1893456000 }],
+      "mime": "application/vnd.apple.mpegurl",
+      "media": "hls"
+    }
+  },
+  "responses": {
+    "accepted": { "status": 200, "body": { "id": 1, "file_name": "file.zip", "size": 42 } },
+    "handed_to_dialog": { "status": 200, "body": { "id": null, "file_name": "file.zip", "size": null } },
+    "declined": { "status": 409, "body": { "error": "已在 Swoop 中取消，交回浏览器下载" } },
+    "rejected": { "status": 422, "body": { "error": "探测失败：HTTP 403" } }
+  }
+}
