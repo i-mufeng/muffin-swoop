@@ -102,8 +102,11 @@ async fn real_proxy_challenges_and_socks_keep_credentials_out_of_origin() {
         let target = format!("{}/data", server.endpoint("origin"));
         assert!(collect(&server.transport(method, "wrong"), &target, &CancellationToken::new()).await.is_err());
         assert_eq!(
-            collect(&server.transport(method, "Password"), &target, &CancellationToken::new()).await.unwrap(),
-            (0..262163).map(|n| (n % 251) as u8).collect::<Vec<_>>()
+            collect(&server.transport(method, "Password"), &target, &CancellationToken::new())
+                .await
+                .unwrap_or_else(|error| panic!("{method}: {error}")),
+            (0..262163).map(|n| (n % 251) as u8).collect::<Vec<_>>(),
+            "{method}"
         );
     }
     let history = server.history().await;

@@ -608,7 +608,8 @@ async fn unavailable_empty_and_missing_subtitles_never_complete() {
     let result = downloader
         .download(request, CancellationToken::new(), |event| completed |= matches!(event, MediaEvent::Completed { .. }))
         .await;
-    assert!(matches!(result, Err(MediaError::FfmpegFailed(_)) | Err(MediaError::FfmpegDiagnostic)), "{result:?}");
+    // The gateway sees the 404 itself; FFmpeg's reaction no longer decides.
+    assert!(matches!(result, Err(MediaError::GatewayFailed)), "{result:?}");
     assert!(!completed && !destination.exists());
     fs::write(fixture.dir.path().join("zho-sub.m3u8"), playlist).unwrap();
     for file in ["zho-0.vtt", "zho-1.vtt", "zho.vtt"] {
@@ -794,7 +795,7 @@ async fn explicit_overwrite_preserves_original_on_cancel_error_and_user_changes(
     let mut broken = fixture.request("broken.m3u8", "overwrite.mp4");
     broken.overwrite = true;
     let result = downloader.download(broken, CancellationToken::new(), |_| {}).await;
-    assert!(matches!(result, Err(MediaError::FfmpegDiagnostic) | Err(MediaError::FfmpegFailed(_))), "{result:?}");
+    assert!(matches!(result, Err(MediaError::GatewayFailed)), "{result:?}");
     assert_eq!(fs::read(&destination).unwrap(), b"original file");
 
     fixture.server.delay.store(400, Ordering::SeqCst);
@@ -820,10 +821,52 @@ async fn explicit_overwrite_preserves_original_on_cancel_error_and_user_changes(
 async fn downloads_real_hls_master_aes128_and_dash_with_progress() {
     let fixture = Fixture::new();
     let downloader = fixture.downloader();
+    let dir = fixture.dir.path();
+    // The same media decorated the way public packagers do: passive and
+    // low-latency HLS tags with EXT-X-DEFINE variables, and Unified Streaming
+    // style Representation ids.
+    let decorated = fs::read_to_string(dir.join("clear.m3u8"))
+        .unwrap()
+        .replace("\r\n", "\n")
+        .replacen(
+            "#EXTM3U\n",
+            concat!(
+                "#EXTM3U\n#EXT-X-DEFINE:NAME=\"stem\",VALUE=\"clear\"\n#EXT-X-ALLOW-CACHE:YES\n",
+                "#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=1.0\n#EXT-X-PART-INF:PART-TARGET=0.5\n",
+                "#EXT-X-DATERANGE:ID=\"ad\",START-DATE=\"2026-01-01T00:00:00Z\",DURATION=1\n",
+            ),
+            1,
+        )
+        .replace(
+            "\nclear-",
+            "\n#EXT-X-BITRATE:1200\n#EXT-X-PART:DURATION=0.5,URI=\"part-never-fetched.ts\"\n{$stem}-",
+        )
+        .replace("#EXT-X-ENDLIST", "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"hint-never-fetched.ts\"\n#EXT-X-ENDLIST");
+    assert!(decorated.contains("\n{$stem}-000.ts\n") && decorated.contains("PRELOAD-HINT"));
+    fs::write(dir.join("decorated.m3u8"), decorated).unwrap();
+    let mut unified = fs::read_to_string(dir.join("stream.mpd")).unwrap();
+    for (id, name) in [("0", "video=400000"), ("1", "audio_eng=128000")] {
+        unified =
+            unified.replace(&format!("<Representation id=\"{id}\""), &format!("<Representation id=\"{name}\""));
+        for entry in fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            for separator in [".", "-"] {
+                let stream = format!("stream{id}{separator}");
+                if (file.starts_with("init-") || file.starts_with("chunk-")) && file.contains(&stream) {
+                    fs::copy(entry.path(), dir.join(file.replace(&stream, &format!("stream{name}{separator}"))))
+                        .unwrap();
+                }
+            }
+        }
+    }
+    assert!(unified.contains("id=\"video=400000\"") && unified.contains("$RepresentationID$"));
+    fs::write(dir.join("unified.mpd"), unified).unwrap();
     for (manifest, output, kind, aes) in [
         ("master.m3u8", "中文 HLS.mp4", MediaKind::Hls, false),
         ("encrypted.m3u8", "AES.mp4", MediaKind::Hls, true),
         ("stream.mpd", "DASH.mkv", MediaKind::Dash, false),
+        ("decorated.m3u8", "decorated HLS.mp4", MediaKind::Hls, false),
+        ("unified.mpd", "unified DASH.mkv", MediaKind::Dash, false),
     ] {
         let request = fixture.request(manifest, output);
         let mut progress_count = 0;
@@ -841,10 +884,14 @@ async fn downloads_real_hls_master_aes128_and_dash_with_progress() {
         assert!(result.bytes > 0 && completed && progress_count > 0);
         probe(&result.destination);
     }
-    for (_, headers) in fixture.server.requests.lock().unwrap().iter() {
+    let requests = fixture.server.requests.lock().unwrap();
+    for (path, headers) in requests.iter() {
         assert!(headers.iter().any(|header| header.eq_ignore_ascii_case("referer: https://example.org/")));
         assert!(!headers.iter().any(|header| header.contains("secret")));
+        assert!(!path.contains("never-fetched"), "{path}");
     }
+    assert!(requests.iter().any(|(path, _)| path.contains("streamvideo=400000-")));
+    drop(requests);
     fixture.assert_clean();
 }
 
@@ -935,13 +982,15 @@ async fn no_clobber_and_changed_remote_manifest_cannot_read_local_file() {
     let request = fixture.request(attack, "blocked-local.mp4");
     let destination = request.destination.clone();
     let error = downloader.download(request, CancellationToken::new(), |_| {}).await.unwrap_err();
-    assert!(matches!(error, MediaError::FfmpegFailed(_)), "{error}");
+    // The gateway validates the playlist it serves; FFmpeg never sees the local URL.
+    assert!(matches!(error, MediaError::InvalidUrl), "{error}");
     assert!(!format!("{error:?}").contains("do-not-log"));
     assert!(!destination.exists());
     fixture.assert_clean();
 
     // FFmpeg may skip missing HLS segments and still return exit status 0.
-    // The library must never publish such an incomplete download as completed.
+    // The gateway records the upstream 404, so such an incomplete download is
+    // never published as completed.
     fs::remove_file(fixture.dir.path().join("clear-001.ts")).unwrap();
     let request = fixture.request("clear.m3u8", "missing-segment.mp4");
     let destination = request.destination.clone();
@@ -952,7 +1001,7 @@ async fn no_clobber_and_changed_remote_manifest_cannot_read_local_file() {
         })
         .await
         .unwrap_err();
-    assert!(matches!(error, MediaError::FfmpegDiagnostic | MediaError::FfmpegFailed(_)));
+    assert!(matches!(error, MediaError::GatewayFailed), "{error}");
     assert!(!completed && !destination.exists());
     fixture.assert_clean();
 }
@@ -1215,8 +1264,13 @@ async fn authenticated_live_hls_refreshes_manifests_and_records_bounded_output()
     fs::write(fixture.dir.path().join("live.m3u8"), initial).unwrap();
     let path = fixture.dir.path().join("live.m3u8");
     let live = full.replace("#EXT-X-ENDLIST\n", "");
+    // Publish the rest only after FFmpeg has opened the one-second snapshot
+    // (inspection, gateway start, FFmpeg), however long process start-up takes.
+    let seen = fixture.server.requests.clone();
     let updater = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1300)).await;
+        while seen.lock().unwrap().iter().filter(|(path, _)| path == "/live.m3u8").count() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         fs::write(path, live).unwrap();
     });
     *fixture.server.authorization.lock().unwrap() = Some("Bearer live-session".into());
@@ -1376,8 +1430,14 @@ async fn mmsh_legacy_stream_records_to_mkv_and_preserves_existing_file_on_failur
             if request.is_empty() {
                 continue;
             }
-            assert!(request.contains("NSPlayer"));
-            assert!(request.contains("Pragma:"));
+            // The relay forwards FFmpeg's negotiation fields and the source's
+            // own request headers; header names are case-insensitive.
+            let request = request.to_ascii_lowercase();
+            assert!(request.contains("nsplayer"));
+            assert!(request.contains("\r\npragma:"));
+            if request.starts_with("get /stream ") {
+                assert!(request.contains("\r\nreferer: https://example.org/\r\n"), "{request}");
+            }
             worker_requests.fetch_add(1, Ordering::Relaxed);
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/x-mms-framed\r\nPragma: features=\"broadcast\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1388,8 +1448,10 @@ async fn mmsh_legacy_stream_records_to_mkv_and_preserves_existing_file_on_failur
     });
     let downloader = fixture.downloader();
     let destination = fixture.dir.path().join("legacy.mkv");
+    let mut source = MediaSource::new(format!("mms://{address}/stream"));
+    source.headers = vec![("Referer".into(), "https://example.org/watch?v=1".into())];
     let request = MediaRequest {
-        source: MediaSource::new(format!("mms://{address}/stream")),
+        source,
         destination: destination.clone(),
         duration_limit: Some(Duration::from_secs(2)),
         selection: Default::default(),

@@ -57,7 +57,10 @@ impl Limiter {
                 return Ok(());
             }
             let now = Instant::now();
-            let capacity = (rate / 10).clamp(1, 16 * 1024) as f64;
+            // The bucket holds 100 ms of throughput. It must absorb everything
+            // that accrues during one timer tick (about 15.6 ms on Windows);
+            // a fixed 16 KiB bucket capped every limit near 1 MiB/s there.
+            let capacity = (rate / 10).max(1) as f64;
             state.tokens = (state.tokens + now.duration_since(state.updated).as_secs_f64() * rate as f64).min(capacity);
             state.updated = now;
             let take = remaining.min(capacity as usize);
@@ -75,5 +78,28 @@ impl Limiter {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn high_limits_are_reached_despite_coarse_timers() {
+        let limiter = Limiter::new(8 * 1024 * 1024);
+        let cancel = CancellationToken::new();
+        let started = std::time::Instant::now();
+        // 6 MiB at 8 MiB/s takes 0.75 s. One 16 KiB grant per 15.6 ms timer
+        // tick would need about six seconds.
+        let mut granted = 0;
+        while granted < 6 * 1024 * 1024 {
+            let bytes = limiter.quantum();
+            limiter.acquire(bytes, &cancel).await.unwrap();
+            granted += bytes;
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(650), "limit exceeded: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1500), "limit not reached: {elapsed:?}");
     }
 }

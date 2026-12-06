@@ -396,7 +396,10 @@ fn rewrite_node(
     if node.local() == "Representation" {
         let id = node.attr("id").unwrap_or("").to_owned();
         let bandwidth = node.attr("bandwidth").map(str::to_owned);
-        if !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) || id.len() > 128 {
+        // The id is substituted into segment URLs and names the stream for
+        // FFmpeg's `-map`. `=` (Unified Streaming: `video=400000`) is plain
+        // data in a URL path and in a stream specifier; separators are not.
+        if !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'=')) || id.len() > 128 {
             return Err(MediaError::UnsupportedGatewayMedia);
         }
         if bandwidth.as_ref().is_some_and(|value| {

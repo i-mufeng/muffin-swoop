@@ -190,7 +190,6 @@ impl NetworkTransport {
     pub fn set_task_speed_limit(&self, limit_bps: u64) {
         self.task_limit.set_rate(limit_bps);
     }
-    #[allow(dead_code)] // mmsh_gateway.rs 尚未挂载
     pub fn has_limits(&self) -> bool {
         self.global_limit.rate() != 0 || self.task_limit.rate() != 0
     }
@@ -210,7 +209,6 @@ impl NetworkTransport {
 
     /// MMSH needs repeatable Pragma fields for its describe/play negotiation.
     /// Only the capability-authenticated loopback gateway may call this entry.
-    #[allow(dead_code)] // mmsh_gateway.rs 尚未挂载
     pub(crate) async fn get_mmsh(
         &self,
         url: Url,
