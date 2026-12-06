@@ -13,9 +13,11 @@ use crate::{Error, Result};
 
 mod http;
 pub(crate) mod proxy;
+mod system_proxy;
 pub(crate) mod transport;
 pub use http::{HttpResponse, ProxyHttpClient};
 pub use proxy::{ProxyAuthRule, ProxyAuthScheme, ProxyCredentials};
+pub use system_proxy::system_proxy_endpoints;
 mod vault;
 pub use vault::{CredentialVault, SystemCredentialVault};
 
@@ -152,6 +154,18 @@ pub struct AuthCapabilities {
     pub system_vault: bool,
     pub transport_version: String,
 }
+impl AuthCapabilities {
+    /// What the packaged transport for this platform is built with but this one lacks. Empty
+    /// on a correct build; a missing entry disables the matching choices in the settings.
+    pub fn missing(&self) -> Vec<&'static str> {
+        let expected = [
+            ("NTLM", self.ntlm, cfg!(any(windows, target_os = "macos"))),
+            ("SPNEGO", self.negotiate, cfg!(any(windows, target_os = "macos"))),
+            ("SSPI", self.sspi, cfg!(windows)),
+        ];
+        expected.into_iter().filter(|(_, present, required)| *required && !present).map(|(name, ..)| name).collect()
+    }
+}
 pub fn auth_capabilities() -> AuthCapabilities {
     let version = curl::Version::get();
     AuthCapabilities {
@@ -235,10 +249,10 @@ impl AuthRuntime {
                     .get(&key)
                     .cloned()
                     .ok_or_else(|| Error::Authentication("系统凭据生命周期缺失".into()))?;
-                tokio::task::spawn_blocking(move || lease.vault.get(&lease.key))
-                    .await
-                    .map_err(|_| Error::Authentication("读取系统凭据失败".into()))??
-                    .map(|secret| Some(Arc::new(secret)))
+                lease
+                    .secret()
+                    .await?
+                    .map(Some)
                     .ok_or_else(|| Error::Authentication("系统凭据已失效或被移除，请重新保存密码".into()))
             }
         }
@@ -263,13 +277,44 @@ pub(crate) struct VaultLease {
     key: String,
     vault: Arc<dyn CredentialVault>,
     retired: std::sync::atomic::AtomicBool,
+    /// The last secret read and when. A download opens many connections and follows redirects;
+    /// they share one read of the OS store instead of each asking it again.
+    recent: tokio::sync::Mutex<Option<(tokio::time::Instant, Arc<AuthSecret>)>>,
 }
+/// How long one read of the OS store is reused. The entry behind a lease never changes: a new
+/// password is written under a new key.
+const VAULT_READ_REUSE: std::time::Duration = std::time::Duration::from_secs(30);
 impl VaultLease {
     pub fn new(key: String, vault: Arc<dyn CredentialVault>) -> Self {
-        Self { key, vault, retired: std::sync::atomic::AtomicBool::new(false) }
+        Self {
+            key,
+            vault,
+            retired: std::sync::atomic::AtomicBool::new(false),
+            recent: tokio::sync::Mutex::new(None),
+        }
     }
     pub fn retire(&self) {
         self.retired.store(true, std::sync::atomic::Ordering::Release);
+    }
+    /// Reads the secret off the async threads. Concurrent callers wait for one read; a missing
+    /// entry or a failure is never remembered.
+    pub async fn secret(self: &Arc<Self>) -> Result<Option<Arc<AuthSecret>>> {
+        let mut recent = self.recent.lock().await;
+        if let Some((read, secret)) = recent.as_ref()
+            && read.elapsed() < VAULT_READ_REUSE
+        {
+            return Ok(Some(secret.clone()));
+        }
+        *recent = None;
+        let lease = self.clone();
+        let secret = tokio::task::spawn_blocking(move || lease.vault.get(&lease.key))
+            .await
+            .map_err(|_| Error::Authentication("读取系统凭据失败".into()))??
+            .map(Arc::new);
+        if let Some(secret) = &secret {
+            *recent = Some((tokio::time::Instant::now(), secret.clone()));
+        }
+        Ok(secret)
     }
 }
 impl Drop for VaultLease {
@@ -321,6 +366,20 @@ mod tests {
             .is_err()
         );
         assert!(!format!("{:?}", AuthSecret::new("secret-marker".into()).unwrap()).contains("secret-marker"));
+    }
+    /// The Windows package vendors libcurl; losing a Cargo feature would silently disable
+    /// NTLM, Negotiate or the current-user login in the settings.
+    #[test]
+    fn packaged_transport_has_every_capability_its_platform_ships() {
+        let capabilities = auth_capabilities();
+        assert_eq!(capabilities.missing(), Vec::<&str>::new(), "{capabilities:?}");
+        #[cfg(windows)]
+        assert!(capabilities.ntlm && capabilities.negotiate && capabilities.sspi && capabilities.system_vault);
+        let none =
+            AuthCapabilities { ntlm: false, negotiate: false, sspi: false, system_vault: false, ..capabilities };
+        let expected: &[&str] =
+            if cfg!(windows) { &["NTLM", "SPNEGO", "SSPI"] } else if cfg!(target_os = "macos") { &["NTLM", "SPNEGO"] } else { &[] };
+        assert_eq!(none.missing(), expected);
     }
     #[test]
     fn loaded_config_rejects_unknown_secret_fields_and_duplicates() {

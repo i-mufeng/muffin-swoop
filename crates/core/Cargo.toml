@@ -12,6 +12,8 @@ swoop-ftp = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 reqwest = { workspace = true }
+# 与 reqwest 共用同一个系统代理解析器，供 libcurl 认证通道使用
+hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy-system"] }
 url = { workspace = true }
 percent-encoding = { workspace = true }
 encoding_rs = "0.8"

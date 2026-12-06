@@ -88,6 +88,21 @@ impl ProxyAuthRule {
     }
 }
 
+/// The rule whose credentials the route to `url` needs, if any. Credentials are only read
+/// for, and sent to, the endpoint they were saved for.
+pub(crate) fn applicable<'a>(policy: &'a crate::NetworkPolicy, url: &Url) -> Option<&'a ProxyAuthRule> {
+    let rule = policy.proxy_auth.as_ref()?;
+    let routed = match &policy.proxy {
+        Some(proxy) => !proxy.bypasses(url),
+        None => {
+            policy.use_system_proxy
+                && super::system_proxy::resolve(url)
+                    .is_some_and(|proxy| proxy.endpoint.as_deref() == Some(rule.endpoint.as_str()))
+        }
+    };
+    routed.then_some(rule)
+}
+
 pub(crate) fn canonical_endpoint(value: &str) -> Result<String> {
     let url = Url::parse(value.trim()).map_err(|_| Error::Authentication("代理认证地址无效".into()))?;
     if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
@@ -129,10 +144,9 @@ impl AuthRuntime {
                     .proxy_lease
                     .clone()
                     .ok_or_else(|| Error::Authentication("代理系统凭据引用缺失，请重新保存密码".into()))?;
-                tokio::task::spawn_blocking(move || lease.vault.get(&lease.key))
-                    .await
-                    .map_err(|_| Error::Authentication("读取代理系统凭据失败".into()))??
-                    .map(Arc::new)
+                lease
+                    .secret()
+                    .await?
                     .ok_or_else(|| Error::Authentication("代理系统凭据已失效，请重新保存密码".into()))?
             }
         };

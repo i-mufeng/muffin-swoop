@@ -50,7 +50,10 @@ impl ProxyHttpClient {
         }
         let bypass = self.policy.proxy.as_ref().is_some_and(|proxy| proxy.bypasses(url));
         let inner = if let Some(credentials) = &self.credentials {
-            let secret = if bypass { None } else { credentials.runtime.proxy_credentials(&credentials.rule).await? };
+            let secret = match super::proxy::applicable(&self.policy, url) {
+                Some(rule) => credentials.runtime.proxy_credentials(rule).await?,
+                None => None,
+            };
             let mut policy = self.policy.clone();
             policy.request_timeout_secs = None;
             if bypass {

@@ -138,9 +138,16 @@ impl NetworkPolicy {
         }
         if let Some(rule) = &self.proxy_auth {
             rule.validate()?;
-            let proxy = self.proxy.as_ref().ok_or_else(|| Error::Authentication("代理认证需要手动代理地址".into()))?;
-            if crate::auth::proxy::canonical_endpoint(&proxy.url)? != rule.endpoint {
-                return Err(Error::Authentication("代理地址已改变，请重新配置对应代理凭据".into()));
+            // Without a manual proxy the rule belongs to the system proxy; each request compares
+            // the endpoint it resolves with the one the credentials were saved for.
+            match &self.proxy {
+                Some(proxy) if crate::auth::proxy::canonical_endpoint(&proxy.url)? != rule.endpoint => {
+                    return Err(Error::Authentication("代理地址已改变，请重新配置对应代理凭据".into()));
+                }
+                None if !self.use_system_proxy => {
+                    return Err(Error::Authentication("代理认证需要手动代理地址或系统代理".into()));
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -345,7 +352,7 @@ impl NetworkRuntime {
         let mut auth_allowed = true;
         for hop in 0..=10 {
             let bypass = self.policy.proxy.as_ref().is_some_and(|proxy| proxy.bypasses(&current));
-            let proxy_rule = self.policy.proxy_auth.as_ref().filter(|_| !bypass);
+            let proxy_rule = crate::auth::proxy::applicable(&self.policy, &current);
             let proxy_secret = match proxy_rule {
                 Some(rule) => self.auth.proxy_credentials(rule).await?,
                 None => None,

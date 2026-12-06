@@ -295,23 +295,22 @@ fn configure(
         easy.proxy(proxy.url.trim()).map_err(curl_error)?;
         easy.noproxy(&proxy.bypass.join(",")).map_err(curl_error)?;
         if let Some(rule) = &policy.proxy_auth {
-            let scheme = match rule.scheme {
-                ProxyAuthScheme::Basic | ProxyAuthScheme::Socks5 => HttpAuthScheme::Basic,
-                ProxyAuthScheme::Digest => HttpAuthScheme::Digest,
-                ProxyAuthScheme::Ntlm => HttpAuthScheme::Ntlm,
-                ProxyAuthScheme::Negotiate => HttpAuthScheme::Negotiate,
-            };
-            easy.proxy_auth(&http_auth(scheme)).map_err(curl_error)?;
-            if rule.storage == CredentialStorage::CurrentUser {
-                easy.proxy_username("").map_err(curl_error)?;
-                easy.proxy_password("").map_err(curl_error)?;
-            } else {
-                let secret = proxy_secret.ok_or_else(|| Error::Authentication("等待代理认证密码".into()))?;
-                easy.proxy_username(&rule.username).map_err(curl_error)?;
-                easy.proxy_password(secret.expose()).map_err(curl_error)?;
-            }
+            proxy_login(easy, rule, proxy_secret)?;
         }
-    } else if !policy.use_system_proxy {
+    } else if let Some(system) = policy.use_system_proxy.then(|| super::system_proxy::resolve(url)).flatten() {
+        // libcurl itself only knows the proxy environment variables. The address is resolved
+        // here so both transports route a destination the same way.
+        easy.proxy(&system.address).map_err(curl_error)?;
+        easy.noproxy("").map_err(curl_error)?;
+        let saved = policy.proxy_auth.as_ref().filter(|rule| system.endpoint.as_deref() == Some(rule.endpoint.as_str()));
+        if let Some(rule) = saved {
+            proxy_login(easy, rule, proxy_secret)?;
+        } else if let Some((username, password)) = &system.embedded {
+            easy.proxy_auth(&http_auth(HttpAuthScheme::Basic)).map_err(curl_error)?;
+            easy.proxy_username(username).map_err(curl_error)?;
+            easy.proxy_password(password).map_err(curl_error)?;
+        }
+    } else {
         easy.proxy("").map_err(curl_error)?;
     }
     let mut list = List::new();
@@ -320,6 +319,24 @@ fn configure(
         list.append(&format!("{}: {}", key.as_str(), value)).map_err(curl_error)?;
     }
     easy.http_headers(list).map_err(curl_error)?;
+    Ok(())
+}
+fn proxy_login(easy: &mut Easy2<Receiver>, rule: &super::ProxyAuthRule, secret: Option<&AuthSecret>) -> Result<()> {
+    let scheme = match rule.scheme {
+        ProxyAuthScheme::Basic | ProxyAuthScheme::Socks5 => HttpAuthScheme::Basic,
+        ProxyAuthScheme::Digest => HttpAuthScheme::Digest,
+        ProxyAuthScheme::Ntlm => HttpAuthScheme::Ntlm,
+        ProxyAuthScheme::Negotiate => HttpAuthScheme::Negotiate,
+    };
+    easy.proxy_auth(&http_auth(scheme)).map_err(curl_error)?;
+    if rule.storage == CredentialStorage::CurrentUser {
+        easy.proxy_username("").map_err(curl_error)?;
+        easy.proxy_password("").map_err(curl_error)?;
+    } else {
+        let secret = secret.ok_or_else(|| Error::Authentication("等待代理认证密码".into()))?;
+        easy.proxy_username(&rule.username).map_err(curl_error)?;
+        easy.proxy_password(secret.expose()).map_err(curl_error)?;
+    }
     Ok(())
 }
 fn http_auth(scheme: HttpAuthScheme) -> Auth {
