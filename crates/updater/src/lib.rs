@@ -1,7 +1,10 @@
 //! Signed update feeds, bounded downloads and an explicit, recoverable installer.
 //! The signing public key is configured out of band, never accepted from the feed.
 mod install;
-pub use install::{InstallPlan, apply, prepare, run_helper, run_helper_ready};
+pub use install::{
+    Cleanup, InstallPlan, Outcome, apply, cleanup, preflight, prepare, run_helper, run_helper_ready,
+    run_helper_ready_within, take_outcome,
+};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -165,14 +168,27 @@ fn validate_url(value: &str) -> Result<url::Url> {
     }
     Ok(url)
 }
-async fn response(value: &str, cancel: &CancellationToken) -> Result<reqwest::Response> {
+/// The whole feed request must finish within this time; feeds are at most 256 KiB.
+const FEED_TIMEOUT: Duration = Duration::from_secs(300);
+/// A package download fails only after this long without receiving any data, so a large
+/// archive on a slow link is not cut off by a fixed total time.
+const DOWNLOAD_STALL: Duration = Duration::from_secs(60);
+
+enum Limit {
+    Total(Duration),
+    Stall(Duration),
+}
+async fn response(value: &str, cancel: &CancellationToken, limit: Limit) -> Result<reqwest::Response> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
-        .user_agent(concat!("Swoop-updater/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| e.to_string())?;
+        .user_agent(concat!("Swoop-updater/", env!("CARGO_PKG_VERSION")));
+    let client = match limit {
+        Limit::Total(time) => client.timeout(time),
+        Limit::Stall(time) => client.read_timeout(time),
+    }
+    .build()
+    .map_err(|e| e.to_string())?;
     let mut url = validate_url(value)?;
     for _ in 0..=5 {
         let result = tokio::select! { biased; _ = cancel.cancelled() => return Err("更新已取消".into()), result = client.get(url.clone()).send() => result.map_err(|_| "无法连接更新服务器")? };
@@ -234,7 +250,7 @@ async fn check_feed(
     current: &str,
     cancel: &CancellationToken,
 ) -> Result<Option<Candidate>> {
-    let mut response = response(feed_url, cancel).await?;
+    let mut response = response(feed_url, cancel, Limit::Total(FEED_TIMEOUT)).await?;
     let mut bytes = Vec::new();
     loop {
         let chunk = tokio::select! { biased; _ = cancel.cancelled() => return Err("更新已取消".into()), chunk = response.chunk() => chunk.map_err(|_| "更新清单读取失败")? };
@@ -248,6 +264,14 @@ async fn check_feed(
     verify(&feed, &config.public_key, current, &config.channel, &platform())
 }
 pub async fn download(candidate: &Candidate, directory: &Path, cancel: &CancellationToken) -> Result<PathBuf> {
+    download_within(candidate, directory, cancel, DOWNLOAD_STALL).await
+}
+async fn download_within(
+    candidate: &Candidate,
+    directory: &Path,
+    cancel: &CancellationToken,
+    stall: Duration,
+) -> Result<PathBuf> {
     // Re-derive all trusted fields; a deserialized Candidate is not itself trusted.
     let trusted = verify(
         &candidate.feed,
@@ -262,7 +286,7 @@ pub async fn download(candidate: &Candidate, directory: &Path, cancel: &Cancella
     let mut output =
         tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await.map_err(|e| e.to_string())?;
     let result = async {
-        let mut response = response(&trusted.artifact.url, cancel).await?;
+        let mut response = response(&trusted.artifact.url, cancel, Limit::Stall(stall)).await?;
         if response.content_length().is_some_and(|n| n != trusted.artifact.size) { return Err("安装包长度不匹配".into()); }
         let mut bytes = 0_u64;
         let mut hash = Sha256::new();
@@ -314,3 +338,84 @@ pub(crate) fn file_hash(path: &Path) -> Result<String> {
     }
     Ok(hex(&hash.finalize()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use tokio::io::AsyncReadExt;
+
+    fn candidate(url: &str, body: &[u8]) -> Candidate {
+        let key = SigningKey::from_bytes(&[23; 32]); // Public deterministic test fixture only.
+        let mut next = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        next.patch += 1;
+        let release = Release {
+            version: next.to_string(),
+            channel: Channel::Stable,
+            notes: String::new(),
+            platforms: BTreeMap::from([(
+                platform(),
+                Artifact { url: url.into(), size: body.len() as u64, sha256: hex(&Sha256::digest(body)) },
+            )]),
+        };
+        let payload = serde_json::to_string(&release).unwrap();
+        let feed = SignedFeed { signature: hex(&key.sign(payload.as_bytes()).to_bytes()), payload };
+        let public = hex(&key.verifying_key().to_bytes());
+        verify(&feed, &public, env!("CARGO_PKG_VERSION"), &Channel::Stable, &platform()).unwrap().unwrap()
+    }
+
+    /// Serves `body` one byte per `interval`, going silent after `silent_after` bytes.
+    async fn slow_server(body: &'static [u8], interval: Duration, silent_after: usize) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/package.zip", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            stream.write_all(head.as_bytes()).await.unwrap();
+            for byte in &body[..silent_after] {
+                tokio::time::sleep(interval).await;
+                if stream.write_all(&[*byte]).await.is_err() || stream.flush().await.is_err() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn slow_download_outlasts_the_stall_limit_while_data_keeps_arriving() {
+        let body = b"slow but steady package bytes";
+        let url = slow_server(body, Duration::from_millis(60), body.len()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let stall = Duration::from_millis(600);
+        let path =
+            download_within(&candidate(&url, body), directory.path(), &CancellationToken::new(), stall).await.unwrap();
+        // The transfer took longer than the limit; only silence may end a download.
+        assert!(started.elapsed() > stall, "{:?}", started.elapsed());
+        assert_eq!(std::fs::read(path).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn silent_connection_fails_after_the_stall_limit_and_leaves_no_file() {
+        let body = b"package that stops arriving";
+        let url = slow_server(body, Duration::from_millis(10), 5).await;
+        let directory = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let error = download_within(
+            &candidate(&url, body),
+            directory.path(),
+            &CancellationToken::new(),
+            Duration::from_millis(400),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "安装包传输中断");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+}
+
