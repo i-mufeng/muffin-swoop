@@ -7,6 +7,9 @@ use swoop_core::{Engine, Event, QueueId, QueueSnapshot, Store, TaskId, TaskSnaps
 use tokio::runtime::Handle;
 use tokio::sync::broadcast;
 
+mod events;
+use events::{EngineEvents, Incoming, Ledger};
+
 use crate::bridge::{Bridge, BridgeEvent, BridgeMode};
 use crate::clipboard::ClipboardWatcher;
 use crate::completion::FileAction;
@@ -25,8 +28,10 @@ pub struct SwoopApp {
     pub palette: Palette,
     pub language: swoop_i18n::Language,
     pub native_drag: crate::native_drag::NativeDrag,
-    /// 本帧的任务快照（每帧从引擎刷新）
+    /// 本帧的任务快照（每帧从引擎刷新；演示模式在末尾混入假任务）
     pub tasks: Vec<TaskSnapshot>,
+    /// `tasks` 里来自引擎的前若干条
+    engine_task_count: usize,
     pub filter: Filter,
     pub search: String,
     pub selected: Option<TaskId>,
@@ -89,7 +94,8 @@ pub struct SwoopApp {
     /// 用户从菜单选了退出：放行这一次关窗请求
     quitting: bool,
     clipboard: ClipboardWatcher,
-    events: broadcast::Receiver<Event>,
+    events: EngineEvents,
+    ledger: Ledger,
     background_memory: crate::background_memory::BackgroundMemory,
     #[cfg(windows)]
     pub(crate) welcome: crate::ui::welcome::Welcome,
@@ -142,6 +148,12 @@ impl SwoopApp {
             settings.default_dir.clone(),
             move || ctx.request_repaint(),
         );
+        // 先记下已有任务再开始转发：启动前已结束的历史任务不会被当成漏掉的事件
+        let ledger = Ledger::new(&engine.snapshot());
+        let events = {
+            let ctx = cc.egui_ctx.clone();
+            EngineEvents::spawn(&handle, events, move || ctx.request_repaint())
+        };
         let task_transfer = crate::task_transfer::TaskTransfer::load(&store);
         let categories = crate::categories::Categories::load(&store);
         bridge.set_categories(categories.clone());
@@ -173,6 +185,7 @@ impl SwoopApp {
             language,
             native_drag,
             tasks: Vec::new(),
+            engine_task_count: 0,
             filter: Filter::All,
             search: String::new(),
             // 演示模式默认选中第一条，方便截图看到详情面板
@@ -234,6 +247,7 @@ impl SwoopApp {
             quitting: false,
             clipboard: ClipboardWatcher::new(),
             events,
+            ledger,
             background_memory: Default::default(),
         };
         app.apply_bridge();
@@ -376,66 +390,76 @@ impl SwoopApp {
         }
     }
 
-    /// 引擎事件：下载完成/失败时弹吐司
+    /// 引擎事件：下载完成/失败时弹吐司、发通知、执行完成动作。转发任务漏收过事件时按快照补齐。
     fn poll_events(&mut self, ctx: &egui::Context) {
         let background = self.hidden || ctx.input(|i| !i.focused || i.viewport().minimized == Some(true));
-        loop {
-            match self.events.try_recv() {
-                Ok(event @ (Event::Completed(_) | Event::Failed(_, _))) => {
-                    let id = match &event {
-                        Event::Completed(id) | Event::Failed(id, _) => *id,
-                        _ => unreachable!(),
-                    };
-                    let task = self.engine.snapshot_one(id);
-                    let name = task.as_ref().map(|t| t.file_name.as_str());
-                    // 右下角卡片会原地变成完成/失败卡片，不再另发系统通知和吐司
-                    let carded = self.cards.visible(id);
-                    if !carded
-                        && let Some(message) = self.notifications.message(&event, name, background)
-                        && let Some(notifier) = &self.notifier
-                    {
-                        notifier.send(match (&event, &task) {
-                            (Event::Completed(_), Some(task)) => message.with_file(task.path.clone()),
-                            _ => message,
-                        });
-                    }
-                    match event {
-                        Event::Completed(_) => {
-                            if !carded && let Some(task) = &task {
-                                self.toasts.push_completed(
-                                    swoop_i18n::tr!("下载完成"),
-                                    task.file_name.clone(),
-                                    task.path.clone(),
-                                );
-                            }
-                            let install = self.completion.take_install(&self.store, id)
-                                && task.as_ref().is_some_and(|t| crate::completion::is_installer(&t.path));
-                            if !self.quitting
-                                && let Some(task) = task
-                                && let Err(error) = self.completion.submit(
-                                    task.path,
-                                    !self.task_windows.contains(task.id) && !self.cards.contains(task.id),
-                                    install,
-                                )
-                            {
-                                self.toasts.push_error(swoop_i18n::tr!("完成动作未执行"), error);
-                            }
-                        }
-                        Event::Failed(_, reason) if !carded => {
-                            self.toasts.push_error(swoop_i18n::trf!("下载失败：{}", name.unwrap_or_default()), reason);
-                        }
-                        Event::Failed(_, _) => {}
-                        _ => unreachable!(),
+        self.ledger.observe(&self.tasks[..self.engine_task_count]);
+        let mut resync = false;
+        for item in self.events.drain() {
+            match item {
+                Incoming::Resync => resync = true,
+                Incoming::Event(event) => {
+                    if self.ledger.accept(&event) {
+                        self.handle_event(ctx, event, background);
                     }
                 }
-                Ok(Event::FileConflict(_)) if !self.quitting => self.show_window(ctx),
-                Ok(Event::Removed(id)) => {
-                    self.completion.take_install(&self.store, id);
-                }
-                Ok(_) => {}
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                Err(_) => break,
             }
+        }
+        if resync {
+            for event in self.ledger.missed(&self.engine.snapshot()) {
+                self.handle_event(ctx, event, background);
+            }
+        }
+    }
+
+    fn handle_event(&mut self, ctx: &egui::Context, event: Event, background: bool) {
+        let id = match &event {
+            Event::Completed(id) | Event::Failed(id, _) => *id,
+            Event::FileConflict(_) if !self.quitting => {
+                self.show_window(ctx);
+                return;
+            }
+            Event::Removed(id) => {
+                self.completion.take_install(&self.store, *id);
+                return;
+            }
+            Event::FileConflict(_) | Event::Changed(_) => return,
+        };
+        let task = self.engine.snapshot_one(id);
+        let name = task.as_ref().map(|t| t.file_name.as_str());
+        // 右下角卡片会原地变成完成/失败卡片，不再另发系统通知和吐司
+        let carded = self.cards.visible(id);
+        if !carded
+            && let Some(message) = self.notifications.message(&event, name, background)
+            && let Some(notifier) = &self.notifier
+        {
+            notifier.send(match (&event, &task) {
+                (Event::Completed(_), Some(task)) => message.with_file(task.path.clone()),
+                _ => message,
+            });
+        }
+        match event {
+            Event::Completed(_) => {
+                if !carded && let Some(task) = &task {
+                    self.toasts.push_completed(swoop_i18n::tr!("下载完成"), task.file_name.clone(), task.path.clone());
+                }
+                let install = self.completion.take_install(&self.store, id)
+                    && task.as_ref().is_some_and(|t| crate::completion::is_installer(&t.path));
+                if !self.quitting
+                    && let Some(task) = task
+                    && let Err(error) = self.completion.submit(
+                        task.path,
+                        !self.task_windows.contains(task.id) && !self.cards.contains(task.id),
+                        install,
+                    )
+                {
+                    self.toasts.push_error(swoop_i18n::tr!("完成动作未执行"), error);
+                }
+            }
+            Event::Failed(_, reason) if !carded => {
+                self.toasts.push_error(swoop_i18n::trf!("下载失败：{}", name.unwrap_or_default()), reason);
+            }
+            _ => {}
         }
     }
 
@@ -774,6 +798,7 @@ impl eframe::App for SwoopApp {
         self.welcome.poll(ctx, self.hidden);
         self.media_tasks.update_file_policy(&self.engine);
         self.tasks = self.engine.snapshot();
+        self.engine_task_count = self.tasks.len();
         self.queues = self.engine.queues();
         if self.queue_filter.is_some_and(|id| !self.queues.iter().any(|q| q.id == id)) {
             self.queue_filter = None;
