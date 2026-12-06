@@ -10,6 +10,8 @@ pub(crate) struct Link {
     pub url: Url,
     pub page: bool,
     pub manifest: bool,
+    /// Sitemap file listed by a sitemap index.
+    pub sitemap: bool,
 }
 
 pub(crate) fn network_reference(value: &str, base: &Url) -> Option<Url> {
@@ -130,7 +132,7 @@ pub(crate) fn links(html: &str, page: &Url, options: &CaptureOptions) -> Result<
                 if let Some(url) =
                     el.get_attribute(attr).and_then(|value| attr_reference(&value, &base, svg_element(&el.tag_name())))
                 {
-                    links.push(Link { url, page: is_page, manifest: group == Group::Manifests });
+                    links.push(Link { url, page: is_page, manifest: group == Group::Manifests, sitemap: false });
                 }
                 Ok(())
             })),
@@ -148,7 +150,7 @@ pub(crate) fn links(html: &str, page: &Url, options: &CaptureOptions) -> Result<
                     let value = html_escape::decode_html_entities(&value);
                     for range in srcset::urls(&value) {
                         if let Some(url) = network_reference(&value[range], &base) {
-                            links.push(Link { url, page: false, manifest: false });
+                            links.push(Link { url, page: false, manifest: false, sitemap: false });
                         }
                     }
                 }

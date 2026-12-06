@@ -4,6 +4,7 @@ mod html;
 mod manifest;
 mod renderer;
 mod robots;
+mod sitemap;
 mod srcset;
 mod text_encoding;
 
@@ -53,6 +54,9 @@ pub struct CaptureOptions {
     pub lazy_images: bool,
     /// Removes script elements only; this is not an HTML sanitizer or sandbox.
     pub strip_scripts_from_mirror: bool,
+    /// Pages listed by the start origin's sitemaps (robots.txt `Sitemap:` lines,
+    /// else `/sitemap.xml`), fetched like any other entry.
+    pub sitemaps: bool,
 }
 impl Default for CaptureOptions {
     fn default() -> Self {
@@ -63,6 +67,7 @@ impl Default for CaptureOptions {
             manifests: true,
             lazy_images: true,
             strip_scripts_from_mirror: false,
+            sitemaps: false,
         }
     }
 }
@@ -219,6 +224,9 @@ pub struct PageRecord {
     /// Declared by link rel=manifest; not guessed from arbitrary JSON bodies.
     #[serde(default)]
     pub manifest: bool,
+    /// A sitemap file: crawl input only, not written to the mirror.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sitemap: bool,
     pub depth: u32,
     pub state: PageState,
     pub final_url: Option<String>,
@@ -545,8 +553,8 @@ impl Grabber {
             }
             let bytes = verified_object(&self.private(), &page)?;
             let kind = text_kind(&page).expect("filtered text resource");
-            let html = kind == TextKind::Html;
-            let (text, _) = text_encoding::decode(&bytes, page.encoding.as_deref(), html).map_err(Error::Project)?;
+            let (text, _) = resource_text(kind, &bytes, page.encoding.as_deref(), context.config.max_file_bytes)
+                .map_err(Error::Project)?;
             self.discover(
                 &text,
                 &canonical(page.final_url.as_deref().unwrap_or(&page.url)).map_err(Error::Project)?,
@@ -554,6 +562,9 @@ impl Grabber {
                 kind,
                 &context,
             )?;
+        }
+        if context.config.capture.sitemaps && !cancel.is_cancelled() {
+            self.seed_sitemaps(&context).await;
         }
         self.state.status = ProjectStatus::Running;
         self.save()?;
@@ -592,7 +603,13 @@ impl Grabber {
                 Ok(fetched) => self.accept(index, fetched, &context)?,
                 Err(FetchError::Cancelled) => {}
                 Err(FetchError::Denied(error)) => self.state.pages[index].state = PageState::Skipped(error),
-                Err(FetchError::Failed(error)) => self.state.pages[index].state = PageState::Failed(error),
+                // A sitemap the site does not offer (often the guessed /sitemap.xml) is not a failure.
+                Err(FetchError::Missing(error)) if self.state.pages[index].sitemap => {
+                    self.state.pages[index].state = PageState::Skipped(format!("站点未提供该站点地图（{error}）"));
+                }
+                Err(FetchError::Failed(error) | FetchError::Missing(error)) => {
+                    self.state.pages[index].state = PageState::Failed(error);
+                }
             }
             self.state.received_bytes = context.used.load(Ordering::Acquire);
             self.state.rendered_network_bytes = context.rendered_used.load(Ordering::Acquire);
@@ -629,8 +646,8 @@ impl Grabber {
         let depth = page.depth;
         if is_text_resource(page) {
             let kind = text_kind(page).expect("filtered text resource");
-            let html = kind == TextKind::Html;
-            let (text, encoding) = match text_encoding::decode(&fetched.body, fetched.charset.as_deref(), html) {
+            let max = context.config.max_file_bytes;
+            let (text, encoding) = match resource_text(kind, &fetched.body, fetched.charset.as_deref(), max) {
                 Ok(decoded) => decoded,
                 Err(error) => {
                     page.state = PageState::Failed(error);
@@ -652,7 +669,34 @@ impl Grabber {
             }
             TextKind::Css => css::links(text, page_url),
             TextKind::Manifest => manifest::links(text, page_url).map_err(Error::Project)?,
+            TextKind::Sitemap if context.config.capture.sitemaps => {
+                sitemap::links(text, page_url).map_err(Error::Project)?
+            }
+            TextKind::Sitemap => vec![],
         };
+        self.add_links(links, depth, context);
+        Ok(())
+    }
+
+    /// Queues sitemaps of the start origin: its robots.txt `Sitemap:` lines in
+    /// scope, else `/sitemap.xml`. Robots rules, budgets and limits apply to
+    /// them when they are fetched like any other entry.
+    async fn seed_sitemaps(&mut self, context: &Context) {
+        let declared = match robots_for(context, &context.start).await {
+            Ok(robots) => robots.sitemaps.clone(),
+            Err(_) => vec![],
+        };
+        let mut sitemaps = declared.into_iter().filter(|url| in_scope(&context.config, &context.start, url)).collect::<Vec<_>>();
+        if sitemaps.is_empty()
+            && let Ok(default) = context.start.join("/sitemap.xml")
+        {
+            sitemaps.push(default);
+        }
+        let links = sitemaps.into_iter().map(|url| html::Link { url, page: false, manifest: false, sitemap: true });
+        self.add_links(links.collect(), 0, context);
+    }
+
+    fn add_links(&mut self, links: Vec<html::Link>, depth: u32, context: &Context) {
         for link in links {
             let depth = depth.saturating_add(u32::from(link.page));
             let Ok(url) = canonical(link.url.as_str()) else {
@@ -660,7 +704,7 @@ impl Grabber {
             };
             if !allowed(context, &url)
                 || depth > context.config.max_depth
-                || !resource_allowed(&context.config, &url, link.page)
+                || !resource_allowed(&context.config, &url, link.page || link.sitemap)
             {
                 self.state.skipped_links += 1;
                 continue;
@@ -672,6 +716,7 @@ impl Grabber {
                 }
                 page.depth = page.depth.min(depth);
                 page.manifest |= link.manifest;
+                page.sitemap |= link.sitemap;
                 continue;
             }
             if self.state.pages.len() >= context.config.max_pages {
@@ -684,9 +729,9 @@ impl Grabber {
             self.frontier.insert((depth, index));
             let mut record = pending(url, depth);
             record.manifest = link.manifest;
+            record.sitemap = link.sitemap;
             self.state.pages.push(record);
         }
-        Ok(())
     }
 
     fn private(&self) -> PathBuf {
@@ -756,7 +801,12 @@ impl Grabber {
     }
 
     fn render_mirror(&mut self) -> Result<()> {
-        let completed = self.state.pages.iter().filter(|page| page.state == PageState::Downloaded).collect::<Vec<_>>();
+        let completed = self
+            .state
+            .pages
+            .iter()
+            .filter(|page| page.state == PageState::Downloaded && !page.sitemap)
+            .collect::<Vec<_>>();
         if completed.is_empty() {
             return Ok(());
         }
@@ -791,6 +841,7 @@ impl Grabber {
                     }
                     TextKind::Css => css::rewrite(&text, &url, &mapping),
                     TextKind::Manifest => manifest::rewrite(&text, &url, &mapping).map_err(Error::Project)?,
+                    TextKind::Sitemap => unreachable!("sitemaps are not mirrored"),
                 };
                 if kind == TextKind::Manifest { rewritten.into_bytes() } else { text_encoding::utf8_mirror(rewritten) }
             } else {
@@ -825,6 +876,7 @@ fn pending(url: Url, depth: u32) -> PageRecord {
         url: url.to_string(),
         source: PageSource::Network,
         manifest: false,
+        sitemap: false,
         depth,
         state: PageState::Pending,
         final_url: None,
@@ -859,8 +911,12 @@ enum TextKind {
     Css,
     Svg,
     Manifest,
+    Sitemap,
 }
 fn text_kind(page: &PageRecord) -> Option<TextKind> {
+    if page.sitemap {
+        return Some(TextKind::Sitemap);
+    }
     if page.manifest {
         return Some(TextKind::Manifest);
     }
@@ -881,6 +937,18 @@ fn text_kind(page: &PageRecord) -> Option<TextKind> {
 }
 fn is_text_resource(page: &PageRecord) -> bool {
     text_kind(page).is_some()
+}
+/// Text of a fetched or saved text resource and the encoding it was read with.
+fn resource_text(
+    kind: TextKind,
+    bytes: &[u8],
+    charset: Option<&str>,
+    max: u64,
+) -> std::result::Result<(String, String), String> {
+    match kind {
+        TextKind::Sitemap => sitemap::text(bytes, max).map(|text| (text, "UTF-8".into())),
+        kind => text_encoding::decode(bytes, charset, kind == TextKind::Html),
+    }
 }
 
 fn extension(url: &Url) -> Option<String> {
@@ -1057,6 +1125,8 @@ enum FetchError {
     Cancelled,
     Denied(String),
     Failed(String),
+    /// HTTP 404/410: an entry the site does not have.
+    Missing(String),
 }
 struct Fetched {
     source: PageSource,
@@ -1143,7 +1213,7 @@ async fn robots_for(context: &Context, url: &Url) -> std::result::Result<Arc<rob
         let result = match fetch_robots(context, &origin).await {
             Ok(robots) => Ok(Arc::new(robots)),
             Err(FetchError::Cancelled) => return Err(FetchError::Cancelled),
-            Err(FetchError::Failed(error) | FetchError::Denied(error)) => Err(error),
+            Err(FetchError::Failed(error) | FetchError::Denied(error) | FetchError::Missing(error)) => Err(error),
         };
         cache.insert(origin.clone(), result);
     }
@@ -1228,6 +1298,9 @@ async fn fetch(context: &Arc<Context>, raw: &str) -> std::result::Result<Fetched
             url = url.join(location).map_err(|error| FetchError::Failed(error.to_string()))?;
             url = canonical(url.as_str()).map_err(FetchError::Failed)?;
             continue;
+        }
+        if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
+            return Err(FetchError::Missing(format!("HTTP {}", response.status())));
         }
         if !response.status().is_success() {
             return Err(FetchError::Failed(format!("HTTP {}", response.status())));

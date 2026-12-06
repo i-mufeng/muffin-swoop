@@ -24,6 +24,8 @@ encoding_rs = "0.8"
 mime = "0.3"
 tempfile = "3"
 dunce = "1"
+quick-xml = "0.41"
+flate2 = "1"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net"] }

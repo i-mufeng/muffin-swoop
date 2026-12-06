@@ -73,13 +73,18 @@ impl Drop for Server {
         self.stop.cancel();
     }
 }
-async fn serve(mut routes: HashMap<String, Reply>) -> Server {
+async fn serve(routes: HashMap<String, Reply>) -> Server {
+    serve_with(|_| routes).await
+}
+/// Routes may name the server's own base URL.
+async fn serve_with(routes: impl FnOnce(&str) -> HashMap<String, Reply>) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut routes = routes(&base);
     routes.entry("/robots.txt".into()).or_insert(Reply {
         status: 404,
         ..Reply::data("text/plain", b"")
     });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let arrivals = Arc::new(Mutex::new(Vec::new()));
     let active = Arc::new(AtomicUsize::new(0));
@@ -848,6 +853,7 @@ async fn resource_switches_and_url_exclusions_apply_to_discovery_and_redirects()
         manifests: false,
         lazy_images: false,
         strip_scripts_from_mirror: true,
+        sitemaps: false,
     };
     cfg.excluded_url_patterns = vec!["/skip/*".into()];
     let mut project = Grabber::create(cfg).unwrap();
@@ -1178,6 +1184,102 @@ async fn extra_domains_cover_default_ports_only() {
     assert_eq!(result.pages.len(), 1, "{:?}", result.pages);
     assert_eq!(result.skipped_links, 1);
     assert!(paths(&outside).is_empty());
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[tokio::test]
+async fn sitemaps_discover_unlinked_pages_within_scope_and_rules() {
+    let outside = serve(HashMap::new()).await;
+    let mut routes = HashMap::from([
+        ("/".into(), Reply::html("<p>no links")),
+        ("/orphan".into(), Reply::html(r#"<a href="/deeper">deeper</a>"#)),
+        ("/second".into(), Reply::html("<p>second")),
+        ("/deeper".into(), Reply::html("<p>too deep")),
+        ("/secret".into(), Reply::html("<p>secret")),
+    ]);
+    routes.insert(
+        "/maps/index.xml".into(),
+        Reply::data(
+            "application/xml",
+            format!(
+                "<sitemapindex><sitemap><loc>/maps/pages.xml.gz</loc></sitemap><sitemap><loc>{}/outside.xml</loc></sitemap></sitemapindex>",
+                outside.base
+            )
+            .as_bytes(),
+        ),
+    );
+    routes.insert(
+        "/maps/pages.xml.gz".into(),
+        Reply::data(
+            "application/gzip",
+            &gzip(b"<urlset><url><loc>/orphan</loc></url><url><loc>/second</loc></url><url><loc>/secret</loc></url></urlset>"),
+        ),
+    );
+    let server = serve_with(|base| {
+        // robots.txt Sitemap lines are absolute; an out-of-scope one is ignored.
+        routes.insert(
+            "/robots.txt".into(),
+            Reply::data(
+                "text/plain",
+                format!("User-agent: *\nDisallow: /secret\nSitemap: {base}/maps/index.xml\nSitemap: https://elsewhere.invalid/map.xml\n").as_bytes(),
+            ),
+        );
+        routes
+    })
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(&server, root.path());
+    cfg.max_depth = 1;
+    cfg.capture.sitemaps = true;
+    let result = Grabber::create(cfg)
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.status, ProjectStatus::Complete);
+    assert_eq!(result.failed(), 0, "{:?}", result.pages);
+    for path in ["/orphan", "/second", "/maps/index.xml", "/maps/pages.xml.gz"] {
+        assert_eq!(page(&result, path).state, PageState::Downloaded, "{path}");
+    }
+    assert!(page(&result, "/maps/pages.xml.gz").sitemap);
+    assert_eq!(page(&result, "/orphan").depth, 1);
+    assert!(matches!(page(&result, "/secret").state, PageState::Skipped(_)));
+    assert!(!result.pages.iter().any(|page| page.url.ends_with("/deeper")));
+    assert!(paths(&outside).is_empty());
+    assert!(!paths(&server).contains(&"/secret".into()));
+    // Sitemaps are crawl input, not part of the offline copy.
+    let mirror = std::fs::read_dir(result.mirror_dir.unwrap()).unwrap().count();
+    assert_eq!(mirror, 3);
+
+    // Without declared sitemaps the guessed /sitemap.xml is tried; its absence is no failure.
+    let server = serve(HashMap::from([("/".into(), Reply::html("<p>home"))])).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(&server, root.path());
+    cfg.capture.sitemaps = true;
+    let result = Grabber::create(cfg)
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.status, ProjectStatus::Complete);
+    assert_eq!(result.failed(), 0);
+    assert!(matches!(page(&result, "/sitemap.xml").state, PageState::Skipped(_)));
+
+    // Off by default: no sitemap request at all.
+    let server = serve(HashMap::from([("/".into(), Reply::html("<p>home"))])).await;
+    let root = tempfile::tempdir().unwrap();
+    Grabber::create(config(&server, root.path()))
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!paths(&server).iter().any(|path| path.contains("sitemap")));
 }
 
 fn state_files(root: &std::path::Path) -> Vec<String> {
