@@ -218,7 +218,8 @@ impl CompletionActions {
                     continue;
                 }
                 let result = process_file(&work.path, &work.settings, &work.cancel);
-                let outcome = Outcome { path: work.path, result, show_dialog: work.settings.show_dialog, installed: false };
+                let outcome =
+                    Outcome { path: work.path, result, show_dialog: work.settings.show_dialog, installed: false };
                 if done.send(outcome).is_err() {
                     break;
                 }
@@ -378,12 +379,13 @@ fn regular_file(path: &Path) -> Result<PathBuf, String> {
 }
 fn scanner_command(scanner: &Scanner, path: &Path) -> Command {
     let mut command = Command::new(&scanner.program);
+    let path = plain_path(path);
     // OsString 保留非 UTF-8 文件名；每一行始终是一个参数，空格/引号不再拆分。
     for template in &scanner.arguments {
         let mut argument = OsString::new();
         for (index, part) in template.split("{file}").enumerate() {
             if index > 0 {
-                argument.push(path);
+                argument.push(&path);
             }
             argument.push(part);
         }
@@ -474,7 +476,6 @@ fn open_file(path: &Path, action: FileAction, cancel: &CancellationToken) -> Res
 #[cfg(target_os = "windows")]
 fn open_file(path: &Path, action: FileAction, _cancel: &CancellationToken) -> Result<(), String> {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn ShellExecuteW(
@@ -486,14 +487,65 @@ fn open_file(path: &Path, action: FileAction, _cancel: &CancellationToken) -> Re
             show: i32,
         ) -> *mut c_void;
     }
-    let path = if action == FileAction::Reveal { path.parent().unwrap_or(path) } else { path };
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    if action == FileAction::Reveal {
+        return select_in_explorer(path);
+    }
+    let wide = shell_wide(path);
     let operation: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
     // 参数为空；文件路径不会交给 cmd.exe / PowerShell 解释。
     let result = unsafe {
         ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1)
     } as isize;
     if result > 32 { Ok(()) } else { Err(swoop_i18n::trf!("系统无法打开文件（{result}）")) }
+}
+
+/// 打开所在目录并选中文件。explorer 的 `/select,` 参数遇到空格、逗号会解析错，改用 Shell API。
+#[cfg(target_os = "windows")]
+fn select_in_explorer(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ILCreateFromPathW(path: *const u16) -> *mut c_void;
+        fn ILFree(pidl: *mut c_void);
+        fn SHOpenFolderAndSelectItems(
+            folder: *const c_void,
+            count: u32,
+            items: *const *const c_void,
+            flags: u32,
+        ) -> i32;
+    }
+    let wide = shell_wide(path);
+    // 线程已按别的模式初始化过 COM 时同样可用，只是不归这里反初始化
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
+    let result = unsafe {
+        let item = ILCreateFromPathW(wide.as_ptr());
+        if item.is_null() {
+            Err(swoop_i18n::tr!("下载文件不存在或无法读取").to_string())
+        } else {
+            // 只传文件本身：资源管理器打开它的上级目录并选中它
+            let status = SHOpenFolderAndSelectItems(item, 0, std::ptr::null(), 0);
+            ILFree(item);
+            if status >= 0 {
+                Ok(())
+            } else {
+                let code = format!("{status:#010x}");
+                Err(swoop_i18n::trf!("系统无法打开所在目录（{code}）"))
+            }
+        }
+    };
+    if initialized {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+/// 在文件管理器中显示：文件在 Windows / macOS 上会被选中（Linux 只打开所在目录），目录直接打开。会阻塞到系统接手。
+pub(crate) fn reveal(path: &Path) -> Result<(), String> {
+    let action = if path.is_dir() { FileAction::Open } else { FileAction::Reveal };
+    open_file(path, action, &CancellationToken::new())
 }
 
 /// 运行安装包并等它结束，再把安装包移到回收站。取消（如退出 Swoop）只停止等待，不删除。
@@ -512,7 +564,11 @@ fn install_and_trash(path: &Path, cancel: &CancellationToken) -> Result<(), Stri
 const INSTALLER_WAIT: Duration = Duration::from_secs(24 * 3600);
 
 #[cfg(target_os = "macos")]
-fn wait_until(cancel: &CancellationToken, timeout: Duration, mut done: impl FnMut() -> Result<bool, String>) -> Result<(), String> {
+fn wait_until(
+    cancel: &CancellationToken,
+    timeout: Duration,
+    mut done: impl FnMut() -> Result<bool, String>,
+) -> Result<(), String> {
     let started = Instant::now();
     loop {
         if done()? {
@@ -573,20 +629,44 @@ fn move_to_trash(path: &Path) -> Result<(), String> {
         .map_err(|error| swoop_i18n::trf!("无法移到废纸篓：{}", error.localizedDescription()))
 }
 
-/// Shell API 不认 canonicalize 产生的 `\\?\` 前缀
+/// Shell API 和多数外部程序不认 canonicalize 产生的 `\\?\` 前缀，换回普通写法
+#[cfg(windows)]
+pub(crate) fn plain_path(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let utf16 = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+    let Some(rest) = wide.strip_prefix(utf16(r"\\?\").as_slice()) else {
+        return path.to_path_buf();
+    };
+    let plain = if let Some(share) = rest.strip_prefix(utf16(r"UNC\").as_slice()) {
+        [utf16(r"\\").as_slice(), share].concat()
+    } else if rest.get(1) == Some(&(b':' as u16)) && rest.get(2) == Some(&(b'\\' as u16)) {
+        rest.to_vec()
+    } else {
+        // `\\?\Volume{…}` 这类设备路径去掉前缀就不合法了
+        return path.to_path_buf();
+    };
+    PathBuf::from(OsString::from_wide(&plain))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn plain_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 #[cfg(windows)]
 fn shell_wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
-    let text = path.as_os_str().to_string_lossy();
-    let plain = text.strip_prefix(r"\\?\").filter(|rest| !rest.starts_with("UNC\\")).map(std::ffi::OsStr::new);
-    plain.unwrap_or(path.as_os_str()).encode_wide().chain(Some(0)).collect()
+    plain_path(path).as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
 #[cfg(windows)]
 fn run_installer(path: &Path, cancel: &CancellationToken) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
-    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
     let file = shell_wide(path);
     let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
     let mut info = SHELLEXECUTEINFOW {
@@ -704,6 +784,26 @@ mod tests {
         assert!(actions.take_install(&store, TaskId(7)));
         assert!(!actions.take_install(&store, TaskId(7)), "取出后不再生效");
         assert!(!CompletionActions::new(&store).take_install(&store, TaskId(7)));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn shell_paths_drop_the_verbatim_prefix() {
+        let plain = |path: &str| plain_path(Path::new(path)).into_os_string().into_string().unwrap();
+        assert_eq!(plain(r"\\?\C:\Users\a b\c,d.zip"), r"C:\Users\a b\c,d.zip");
+        assert_eq!(plain(r"\\?\UNC\nas\share\x.iso"), r"\\nas\share\x.iso");
+        assert_eq!(plain(r"C:\plain\x.iso"), r"C:\plain\x.iso");
+        assert_eq!(plain(r"\\?\Volume{1234}\x.iso"), r"\\?\Volume{1234}\x.iso");
+        // 扫描程序拿到的是普通写法
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a b.zip");
+        std::fs::write(&file, b"x").unwrap();
+        let canonical = regular_file(&file).unwrap();
+        assert!(canonical.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+        let scanner = Scanner { program: "scan.exe".into(), arguments: vec!["--in={file}".into()], timeout_secs: 1 };
+        let command = scanner_command(&scanner, &canonical);
+        let argument = command.get_args().next().unwrap().to_string_lossy().into_owned();
+        assert_eq!(argument, format!("--in={}", plain_path(&canonical).display()));
+        assert!(!argument.contains(r"\\?\"));
     }
     #[test]
     fn installer_extensions_follow_platform() {

@@ -7,6 +7,10 @@ use swoop_core::{Engine, Event, QueueId, QueueSnapshot, Store, TaskId, TaskSnaps
 use tokio::runtime::Handle;
 use tokio::sync::broadcast;
 
+mod events;
+mod view;
+use events::{EngineEvents, Incoming, Ledger};
+
 use crate::bridge::{Bridge, BridgeEvent, BridgeMode};
 use crate::clipboard::ClipboardWatcher;
 use crate::completion::FileAction;
@@ -25,14 +29,20 @@ pub struct SwoopApp {
     pub palette: Palette,
     pub language: swoop_i18n::Language,
     pub native_drag: crate::native_drag::NativeDrag,
-    /// 本帧的任务快照（每帧从引擎刷新）
+    /// 本帧的任务快照（每帧从引擎刷新；演示模式在末尾混入假任务）
     pub tasks: Vec<TaskSnapshot>,
+    /// `tasks` 里来自引擎的前若干条
+    engine_task_count: usize,
+    /// 由快照派生、每帧共用的可见列表与侧栏计数
+    pub(crate) view: view::ViewCache,
     pub filter: Filter,
     pub search: String,
     pub selected: Option<TaskId>,
     /// 详情面板最后展示的任务；收起动画期间 selected 已为 None，靠它继续画
     pub detail_last: Option<TaskId>,
     pub add_dialog: AddDialog,
+    /// 路径输入框旁「浏览」打开的系统选择对话框
+    pub browse: crate::ui::browse::Browse,
     pub show_settings: bool,
     pub default_dir: PathBuf,
     pub limit_enabled: bool,
@@ -89,7 +99,8 @@ pub struct SwoopApp {
     /// 用户从菜单选了退出：放行这一次关窗请求
     quitting: bool,
     clipboard: ClipboardWatcher,
-    events: broadcast::Receiver<Event>,
+    events: EngineEvents,
+    ledger: Ledger,
     background_memory: crate::background_memory::BackgroundMemory,
     #[cfg(windows)]
     pub(crate) welcome: crate::ui::welcome::Welcome,
@@ -131,7 +142,10 @@ impl SwoopApp {
         let mut toasts = Toasts::default();
         if crate::demo::enabled() {
             toasts.push_info(swoop_i18n::tr!("下载完成"), "rustup-init");
-            toasts.push_links(vec!["https://releases.ubuntu.com/24.04/ubuntu-24.04.3-desktop-amd64.iso".into()]);
+            toasts.push_links(
+                vec!["https://releases.ubuntu.com/24.04/ubuntu-24.04.3-desktop-amd64.iso".into()],
+                settings.batch_limit,
+            );
         }
         crate::tray::register_window(cc);
         let ctx = cc.egui_ctx.clone();
@@ -142,6 +156,12 @@ impl SwoopApp {
             settings.default_dir.clone(),
             move || ctx.request_repaint(),
         );
+        // 先记下已有任务再开始转发：启动前已结束的历史任务不会被当成漏掉的事件
+        let ledger = Ledger::new(&engine.snapshot());
+        let events = {
+            let ctx = cc.egui_ctx.clone();
+            EngineEvents::spawn(&handle, events, move || ctx.request_repaint())
+        };
         let task_transfer = crate::task_transfer::TaskTransfer::load(&store);
         let categories = crate::categories::Categories::load(&store);
         bridge.set_categories(categories.clone());
@@ -173,12 +193,15 @@ impl SwoopApp {
             language,
             native_drag,
             tasks: Vec::new(),
+            engine_task_count: 0,
+            view: Default::default(),
             filter: Filter::All,
             search: String::new(),
             // 演示模式默认选中第一条，方便截图看到详情面板
             selected: crate::demo::enabled().then_some(crate::demo::SELECTED),
             detail_last: None,
             add_dialog,
+            browse: Default::default(),
             show_settings: false,
             default_dir: settings.default_dir,
             limit_enabled: settings.speed_limit_on,
@@ -234,6 +257,7 @@ impl SwoopApp {
             quitting: false,
             clipboard: ClipboardWatcher::new(),
             events,
+            ledger,
             background_memory: Default::default(),
         };
         app.apply_bridge();
@@ -328,43 +352,34 @@ impl SwoopApp {
         }
     }
 
-    /// 当前过滤器 + 搜索词下可见的任务
-    pub fn visible_tasks(&self) -> Vec<TaskSnapshot> {
-        let q = self.search.trim().to_lowercase();
-        let members = self.queue_filter.map(|id| {
-            self.queues
-                .iter()
-                .find(|queue| queue.id == id)
-                .map(|queue| queue.task_ids.iter().copied().collect::<std::collections::HashSet<_>>())
-                .unwrap_or_default()
-        });
-        self.tasks
-            .iter()
-            .filter(|t| members.as_ref().is_none_or(|members| members.contains(&t.id)))
-            .filter(|t| self.filter.matches(&t.status))
-            .filter(|t| {
-                self.category_filter.as_ref().is_none_or(|name| {
-                    self.categories.classify(&t.url, Some(&t.file_name)).is_some_and(|rule| &rule.name == name)
-                })
-            })
-            .filter(|t| q.is_empty() || t.file_name.to_lowercase().contains(&q) || t.url.to_lowercase().contains(&q))
-            .cloned()
-            .collect()
+    /// 写入系统剪贴板；自己写入的内容不触发剪贴板监听
+    pub(crate) fn copy_text(&mut self, text: &str) -> Result<(), String> {
+        self.clipboard.write(text)
+    }
+
+    /// 本帧来自引擎的任务快照（不含演示模式的假任务）
+    pub(crate) fn engine_tasks(&self) -> &[TaskSnapshot] {
+        &self.tasks[..self.engine_task_count]
+    }
+
+    /// 按当前过滤器、队列、分类、搜索词和排序更新可见任务（`self.view.visible()`）；条件没变时不重算
+    pub(crate) fn refresh_visible(&mut self) {
+        self.view.refresh_visible(
+            &self.tasks,
+            &self.categories,
+            &self.queues,
+            self.filter,
+            &self.search,
+            self.queue_filter,
+            self.category_filter.as_deref(),
+            self.task_transfer.sort,
+        );
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             self.add_dialog.queue = self.queue_filter.unwrap_or(swoop_core::MAIN_QUEUE_ID);
             self.add_dialog.open_with(None);
-        }
-        // Esc 收起详情面板；弹窗打开或输入框聚焦时 Esc 归它们
-        if self.selected.is_some()
-            && !self.add_dialog.open
-            && !self.show_settings
-            && !ctx.egui_wants_keyboard_input()
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        {
-            self.selected = None;
         }
         // 没有输入框聚焦时，⌘V 粘贴链接直接打开新建对话框
         if !ctx.egui_wants_keyboard_input() && !self.add_dialog.open {
@@ -385,66 +400,76 @@ impl SwoopApp {
         }
     }
 
-    /// 引擎事件：下载完成/失败时弹吐司
+    /// 引擎事件：下载完成/失败时弹吐司、发通知、执行完成动作。转发任务漏收过事件时按快照补齐。
     fn poll_events(&mut self, ctx: &egui::Context) {
         let background = self.hidden || ctx.input(|i| !i.focused || i.viewport().minimized == Some(true));
-        loop {
-            match self.events.try_recv() {
-                Ok(event @ (Event::Completed(_) | Event::Failed(_, _))) => {
-                    let id = match &event {
-                        Event::Completed(id) | Event::Failed(id, _) => *id,
-                        _ => unreachable!(),
-                    };
-                    let task = self.engine.snapshot_one(id);
-                    let name = task.as_ref().map(|t| t.file_name.as_str());
-                    // 右下角卡片会原地变成完成/失败卡片，不再另发系统通知和吐司
-                    let carded = self.cards.visible(id);
-                    if !carded
-                        && let Some(message) = self.notifications.message(&event, name, background)
-                        && let Some(notifier) = &self.notifier
-                    {
-                        notifier.send(match (&event, &task) {
-                            (Event::Completed(_), Some(task)) => message.with_file(task.path.clone()),
-                            _ => message,
-                        });
-                    }
-                    match event {
-                        Event::Completed(_) => {
-                            if !carded && let Some(task) = &task {
-                                self.toasts.push_completed(
-                                    swoop_i18n::tr!("下载完成"),
-                                    task.file_name.clone(),
-                                    task.path.clone(),
-                                );
-                            }
-                            let install = self.completion.take_install(&self.store, id)
-                                && task.as_ref().is_some_and(|t| crate::completion::is_installer(&t.path));
-                            if !self.quitting
-                                && let Some(task) = task
-                                && let Err(error) = self.completion.submit(
-                                    task.path,
-                                    !self.task_windows.contains(task.id) && !self.cards.contains(task.id),
-                                    install,
-                                )
-                            {
-                                self.toasts.push_error(swoop_i18n::tr!("完成动作未执行"), error);
-                            }
-                        }
-                        Event::Failed(_, reason) if !carded => {
-                            self.toasts.push_error(swoop_i18n::trf!("下载失败：{}", name.unwrap_or_default()), reason);
-                        }
-                        Event::Failed(_, _) => {}
-                        _ => unreachable!(),
+        self.ledger.observe(&self.tasks[..self.engine_task_count]);
+        let mut resync = false;
+        for item in self.events.drain() {
+            match item {
+                Incoming::Resync => resync = true,
+                Incoming::Event(event) => {
+                    if self.ledger.accept(&event) {
+                        self.handle_event(ctx, event, background);
                     }
                 }
-                Ok(Event::FileConflict(_)) if !self.quitting => self.show_window(ctx),
-                Ok(Event::Removed(id)) => {
-                    self.completion.take_install(&self.store, id);
-                }
-                Ok(_) => {}
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                Err(_) => break,
             }
+        }
+        if resync {
+            for event in self.ledger.missed(&self.engine.snapshot()) {
+                self.handle_event(ctx, event, background);
+            }
+        }
+    }
+
+    fn handle_event(&mut self, ctx: &egui::Context, event: Event, background: bool) {
+        let id = match &event {
+            Event::Completed(id) | Event::Failed(id, _) => *id,
+            Event::FileConflict(_) if !self.quitting => {
+                self.show_window(ctx);
+                return;
+            }
+            Event::Removed(id) => {
+                self.completion.take_install(&self.store, *id);
+                return;
+            }
+            Event::FileConflict(_) | Event::Changed(_) => return,
+        };
+        let task = self.engine.snapshot_one(id);
+        let name = task.as_ref().map(|t| t.file_name.as_str());
+        // 右下角卡片会原地变成完成/失败卡片，不再另发系统通知和吐司
+        let carded = self.cards.visible(id);
+        if !carded
+            && let Some(message) = self.notifications.message(&event, name, background)
+            && let Some(notifier) = &self.notifier
+        {
+            notifier.send(match (&event, &task) {
+                (Event::Completed(_), Some(task)) => message.with_file(task.path.clone()),
+                _ => message,
+            });
+        }
+        match event {
+            Event::Completed(_) => {
+                if !carded && let Some(task) = &task {
+                    self.toasts.push_completed(swoop_i18n::tr!("下载完成"), task.file_name.clone(), task.path.clone());
+                }
+                let install = self.completion.take_install(&self.store, id)
+                    && task.as_ref().is_some_and(|t| crate::completion::is_installer(&t.path));
+                if !self.quitting
+                    && let Some(task) = task
+                    && let Err(error) = self.completion.submit(
+                        task.path,
+                        !self.task_windows.contains(task.id) && !self.cards.contains(task.id),
+                        install,
+                    )
+                {
+                    self.toasts.push_error(swoop_i18n::tr!("完成动作未执行"), error);
+                }
+            }
+            Event::Failed(_, reason) if !carded => {
+                self.toasts.push_error(swoop_i18n::trf!("下载失败：{}", name.unwrap_or_default()), reason);
+            }
+            _ => {}
         }
     }
 
@@ -613,8 +638,7 @@ impl SwoopApp {
 
     pub(crate) fn update_install_idle(&self) -> bool {
         !self
-            .engine
-            .snapshot()
+            .engine_tasks()
             .iter()
             .any(|task| task.status.is_active() || task.status == swoop_core::TaskStatus::FileConflict)
             && !self.media_tasks.active()
@@ -646,11 +670,12 @@ impl SwoopApp {
         if !self.clipboard_watch || self.hidden {
             return;
         }
-        let urls = self.clipboard.poll();
+        // 多取一个，用来判断超没超批量上限
+        let urls = self.clipboard.poll(self.batch_limit.saturating_add(1));
         if urls.is_empty() || self.add_dialog.open {
             return;
         }
-        self.toasts.push_links(urls);
+        self.toasts.push_links(urls, self.batch_limit);
     }
 }
 
@@ -784,6 +809,7 @@ impl eframe::App for SwoopApp {
         self.welcome.poll(ctx, self.hidden);
         self.media_tasks.update_file_policy(&self.engine);
         self.tasks = self.engine.snapshot();
+        self.engine_task_count = self.tasks.len();
         self.queues = self.engine.queues();
         if self.queue_filter.is_some_and(|id| !self.queues.iter().any(|q| q.id == id)) {
             self.queue_filter = None;
@@ -791,6 +817,7 @@ impl eframe::App for SwoopApp {
         if crate::demo::enabled() {
             self.tasks.extend(crate::demo::tasks(&self.default_dir));
         }
+        self.view.snapshot_changed();
         self.poll_tray(ctx);
         self.poll_task_transfers(ctx);
         self.poll_import(ctx);
@@ -922,6 +949,8 @@ impl eframe::App for SwoopApp {
             return;
         }
         self.handle_shortcuts(&ctx);
+        // 输入框、下拉菜单在本帧开始时占着 Esc 的话，Esc 归它们（输入框处理 Esc 时会交出焦点，帧末已看不出来）
+        let esc_owned = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(&ctx);
 
         // 面板顺序决定布局：侧栏占满左侧，状态栏横跨右侧，详情面板在状态栏之上贴右，顶栏只占列表宽度
         self.sidebar(ui);
@@ -947,6 +976,14 @@ impl eframe::App for SwoopApp {
         self.popups_ui(&ctx);
         #[cfg(windows)]
         self.welcome_ui(&ctx);
+        // 所有弹窗都画过、各自取走了 Esc 之后，剩下的 Esc 才用来收起详情面板
+        if self.selected.is_some()
+            && !esc_owned
+            && ctx.memory(|m| m.top_modal_layer()).is_none()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.selected = None;
+        }
     }
 }
 

@@ -44,6 +44,8 @@ serde_json = { workspace = true }
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
 url = { workspace = true }
 percent-encoding = { workspace = true }
+# 链接文件的 UTF-16 / ANSI 解码；core、grabber 已依赖，不增加新 crate
+encoding_rs = "0.8"
 dirs = { workspace = true }
 arboard = { version = "3.6", default-features = false }
 tracing = { workspace = true }
@@ -77,7 +79,7 @@ drag = { version = "2.1.1", default-features = false }
 # 关窗驻留时切换 Dock 图标（激活策略）；版本与 tray-icon / winit 已用的一致
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSGeometry", "NSString", "NSFileManager", "NSURL", "NSError"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSGeometry", "NSLocale", "NSString", "NSFileManager", "NSURL", "NSError"] }
 # NSScreen / NSEvent：右下角下载卡片按鼠标所在屏幕的可用区域摆放（见 src/screen.rs）
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSResponder", "NSRunningApplication", "NSScreen"] }
 # 带按钮的完成通知；版本与 notify-rust 内部所用一致

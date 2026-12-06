@@ -42,9 +42,8 @@ impl SwoopApp {
         // Reconcile snapshots as well as events: restart or a lagged event must not hide a conflict.
         let current = self.file_conflict.as_ref().map(|prompt| prompt.target);
         let files = self
-            .engine
-            .snapshot()
-            .into_iter()
+            .engine_tasks()
+            .iter()
             .filter(|task| task.status == TaskStatus::FileConflict)
             .map(|task| ConflictTarget::File(task.id));
         let media = self
@@ -129,7 +128,7 @@ impl SwoopApp {
                 ui.add_space(6.0);
             });
             dialog::footer(ui, &p, |ui| {
-                if super::primary_button(ui, &p, swoop_i18n::tr!("重命名")).clicked() {
+                if super::primary_button(ui, &p, swoop_i18n::tr!("重命名")).clicked() || dialog::enter_pressed(ui) {
                     choice = Some(FileConflictPolicy::Rename);
                 }
                 if super::ghost_button(ui, &p, swoop_i18n::tr!("取消")).clicked() {

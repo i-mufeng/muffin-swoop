@@ -21,7 +21,8 @@ impl SwoopApp {
                     egui::vec2(ui.available_width(), 38.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        let count = self.visible_tasks().len();
+                        self.refresh_visible();
+                        let count = self.view.visible().len();
                         let title = self
                             .queue_filter
                             .and_then(|id| self.queues.iter().find(|q| q.id == id))

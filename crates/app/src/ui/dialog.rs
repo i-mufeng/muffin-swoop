@@ -10,14 +10,13 @@
 //! });
 //! ```
 
-use egui::epaint::Shadow;
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin, Rect, Response, RichText, Sense,
     Stroke, Ui, UiBuilder, pos2, vec2,
 };
 
 use super::icon_button;
-use crate::theme::{Mode, Palette, R_CTRL};
+use crate::theme::{Palette, R_CTRL};
 
 /// 底部按钮区高度（上边距 14 + 按钮 34 + 下边距 16）
 const FOOTER_H: f32 = 64.0;
@@ -27,15 +26,11 @@ const PAD_X: i8 = 24;
 
 /// 弹窗外框：零内边距，内容各段自带边距
 pub fn frame(p: &Palette) -> Frame {
-    let shadow_alpha = match p.mode {
-        Mode::Dark => 140,
-        Mode::Light => 46,
-    };
     Frame::new()
         .fill(p.surface)
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(CornerRadius::same(14))
-        .shadow(Shadow { offset: [0, 16], blur: 44, spread: 0, color: Color32::from_black_alpha(shadow_alpha) })
+        .shadow(p.dialog_shadow)
 }
 
 pub fn modal(id: impl std::hash::Hash + std::fmt::Debug, p: &Palette) -> egui::Modal {
@@ -136,6 +131,20 @@ pub fn body_fixed<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
             add(ui)
         })
         .inner
+}
+
+/// 弹窗里按 Enter 等于点主按钮，在 footer 里与主按钮一起判断：`primary_button(..).clicked() || enter_pressed(ui)`。
+/// 单行输入框按 Enter 会先交出焦点，所以能直接提交；焦点在多行输入框、按钮上或有下拉菜单展开时不触发。
+/// 多个弹窗叠放时只有最上层响应。
+pub fn enter_pressed(ui: &Ui) -> bool {
+    let ctx = ui.ctx();
+    if ctx.memory(|m| m.top_modal_layer()).is_some_and(|top| top != ui.layer_id())
+        || ctx.egui_wants_keyboard_input()
+        || egui::Popup::is_any_open(ctx)
+    {
+        return false;
+    }
+    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
 }
 
 /// 底部按钮区：上方一条分隔线，按钮右对齐。`add` 在右到左布局里执行，先加的在最右（主按钮先加）。
@@ -361,4 +370,57 @@ pub fn error(ui: &mut Ui, p: &Palette, text: &str) {
             });
         });
     ui.add_space(8.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Event, Key, Modifiers, RawInput};
+
+    fn enter() -> Event {
+        Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    /// 画一个输入框和 footer 的 Enter 判断；`focus` 时本帧让输入框取得焦点
+    fn frame(ctx: &egui::Context, events: Vec<Event>, multiline: bool, focus: bool) -> bool {
+        let mut pressed = false;
+        let mut text = String::from("value");
+        let mut output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+            let response =
+                if multiline { ui.text_edit_multiline(&mut text) } else { ui.text_edit_singleline(&mut text) };
+            if focus {
+                response.request_focus();
+            }
+            pressed = super::enter_pressed(ui);
+        });
+        output.textures_delta.clear();
+        pressed
+    }
+
+    #[test]
+    fn enter_submits_from_single_line_fields_but_not_from_multiline_text() {
+        let ctx = egui::Context::default();
+        assert!(!frame(&ctx, vec![], false, false));
+        assert!(frame(&ctx, vec![enter()], false, false), "没有焦点时 Enter 即提交");
+        frame(&ctx, vec![], false, true);
+        assert!(frame(&ctx, vec![enter()], false, false), "单行输入框按 Enter 交出焦点后提交");
+
+        let ctx = egui::Context::default();
+        frame(&ctx, vec![], true, true);
+        assert!(!frame(&ctx, vec![enter()], true, false), "多行输入框里的 Enter 是换行");
+    }
+
+    #[test]
+    fn only_the_topmost_modal_takes_enter() {
+        let ctx = egui::Context::default();
+        let mut hits = (false, false);
+        for events in [vec![], vec![], vec![enter()]] {
+            let mut output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                let ctx = ui.ctx().clone();
+                hits.0 = egui::Modal::new(egui::Id::new("lower")).show(&ctx, |ui| super::enter_pressed(ui)).inner;
+                hits.1 = egui::Modal::new(egui::Id::new("upper")).show(&ctx, |ui| super::enter_pressed(ui)).inner;
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(hits, (false, true));
+    }
 }

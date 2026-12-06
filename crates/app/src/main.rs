@@ -17,6 +17,7 @@ mod grabber_tasks;
 mod instance;
 mod link_import;
 mod list_layout;
+mod locale;
 mod media_tasks;
 mod native_drag;
 mod network_settings;
@@ -126,6 +127,14 @@ fn main() -> eframe::Result {
         }
     };
     let settings = AppSettings::load(&store, default_download_dir());
+    if fresh_install {
+        // 新装：界面语言跟随系统并记下，之后由用户在设置里改，不再随系统变化
+        let language = locale::system_language();
+        if let Err(e) = store.set_setting("language", language.as_str()) {
+            tracing::warn!("保存界面语言失败: {e}");
+        }
+        swoop_i18n::set_language(language);
+    }
     // 环境变量只影响本次运行，不写回设置；要在新装播种默认分类之前应用
     if let Some(lang) = std::env::var("SWOOP_LANG").ok().and_then(|value| swoop_i18n::Language::parse(&value)) {
         swoop_i18n::set_language(lang);

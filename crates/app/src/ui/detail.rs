@@ -77,6 +77,17 @@ impl SwoopApp {
     }
 }
 
+/// 「显示所在位置」按各平台文件管理器的名称称呼
+fn reveal_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        swoop_i18n::tr!("在访达中显示")
+    } else if cfg!(windows) {
+        swoop_i18n::tr!("在资源管理器中显示")
+    } else {
+        swoop_i18n::tr!("在文件管理器中显示")
+    }
+}
+
 fn detail_contents(ui: &mut Ui, p: &Palette, t: &TaskSnapshot, history: &[f64]) -> Option<DetailAction> {
     use egui_phosphor::regular as i;
     let mut action = None;
@@ -90,8 +101,7 @@ fn detail_contents(ui: &mut Ui, p: &Palette, t: &TaskSnapshot, history: &[f64]) 
             if icon_button(ui, p, i::X, swoop_i18n::tr!("关闭（Esc）")).clicked() {
                 action = Some(DetailAction::Close);
             }
-            if !t.file_name.is_empty() && icon_button(ui, p, i::FOLDER_OPEN, swoop_i18n::tr!("在访达中显示")).clicked()
-            {
+            if !t.file_name.is_empty() && icon_button(ui, p, i::FOLDER_OPEN, reveal_label()).clicked() {
                 action = Some(DetailAction::Reveal(t.id));
             }
             if icon_button(ui, p, i::LINK, swoop_i18n::tr!("复制链接")).clicked() {
@@ -142,7 +152,7 @@ fn detail_contents(ui: &mut Ui, p: &Palette, t: &TaskSnapshot, history: &[f64]) 
     };
     info_row(ui, p, swoop_i18n::tr!("断点续传"), resumable, None);
     let dir = t.path.parent().map(format::tilde).unwrap_or_default();
-    if info_row(ui, p, swoop_i18n::tr!("保存到"), text(dir), Some(swoop_i18n::tr!("在访达中显示"))).clicked() {
+    if info_row(ui, p, swoop_i18n::tr!("保存到"), text(dir), Some(reveal_label())).clicked() {
         action = Some(DetailAction::Reveal(t.id));
     }
     if info_row(
@@ -468,11 +478,7 @@ fn segment_row(ui: &mut Ui, p: &Palette, idx: usize, seg: &SegmentSnapshot, colo
         painter.rect_filled(Rect::from_min_size(bar.min, vec2(fill_w, bar.height())), r, c);
     }
     if active && seg.state == SegmentState::Active && known && frac < 1.0 {
-        painter.circle_filled(
-            pos2(bar.left() + fill_w, bar.center().y),
-            3.0,
-            color.lerp_to_gamma(Color32::WHITE, 0.45),
-        );
+        painter.circle_filled(pos2(bar.left() + fill_w, bar.center().y), 3.0, color.lerp_to_gamma(p.glow, 0.45));
     }
 
     if resp.hovered() {

@@ -24,6 +24,22 @@ pub struct TrayStatus {
     pub resumable: usize,
 }
 
+/// 菜单第一行的状态
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn status_text(s: TrayStatus) -> String {
+    if s.active > 0 {
+        swoop_i18n::trf!("↓ {}  ·  {} 个任务进行中", crate::ui::format::speed(s.speed), s.active)
+    } else {
+        swoop_i18n::tr!("没有进行中的任务").to_string()
+    }
+}
+
+/// 图标的悬停提示：有任务在下载时带上总速度（Windows 托盘图标旁显示不了文字，只能靠它）
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn tooltip_text(s: TrayStatus) -> String {
+    if s.active > 0 { format!("Swoop\n{}", status_text(s)) } else { "Swoop".into() }
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub use imp::Tray;
 
@@ -67,7 +83,8 @@ mod imp {
             }
 
             // macOS 用模板图（只看透明度，系统按菜单栏深浅着色）；Windows 托盘底色不定，用品牌色
-            let color = if cfg!(target_os = "macos") { [0, 0, 0] } else { [0x6d, 0x8c, 0xff] };
+            let brand = crate::theme::BRAND;
+            let color = if cfg!(target_os = "macos") { [0, 0, 0] } else { [brand.r(), brand.g(), brand.b()] };
             let pixels = crate::brand::tray_icon(color);
             let icon = match Icon::from_rgba(pixels.rgba, pixels.width, pixels.height) {
                 Ok(i) => i,
@@ -77,7 +94,7 @@ mod imp {
                 }
             };
             let builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("Swoop");
-            // Windows 习惯右键弹菜单、双击打开主窗口；左键单击也弹菜单的话双击会先闪出菜单
+            // Windows 习惯右键弹菜单、左键单击调出主窗口
             #[cfg(target_os = "windows")]
             let builder = builder.with_menu_on_left_click(false);
             #[cfg(target_os = "macos")]
@@ -110,9 +127,15 @@ mod imp {
                 let _ = menu_tx.send(cmd);
                 menu_ctx.request_repaint();
             }));
-            // macOS 点图标直接弹菜单；Windows 双击图标打开主窗口。其余图标事件丢弃，免得堆在默认通道里
+            // macOS 点图标直接弹菜单；Windows 左键单击（松开时）调出主窗口。其余图标事件丢弃，免得堆在默认通道里
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-                if let TrayIconEvent::DoubleClick { button: tray_icon::MouseButton::Left, .. } = e {
+                if cfg!(target_os = "windows")
+                    && let TrayIconEvent::Click {
+                        button: tray_icon::MouseButton::Left,
+                        button_state: tray_icon::MouseButtonState::Up,
+                        ..
+                    } = e
+                {
                     super::raise_window();
                     let _ = tx.send(TrayCommand::Show);
                     ctx.request_repaint();
@@ -133,13 +156,8 @@ mod imp {
             }
             self.last_update = Some(Instant::now());
 
-            let status = if s.active > 0 {
-                swoop_i18n::trf!("↓ {}  ·  {} 个任务进行中", format::speed(s.speed), s.active)
-            } else {
-                swoop_i18n::tr!("没有进行中的任务").to_string()
-            };
             let title = (show_speed && s.active > 0).then(|| format::speed(s.speed));
-            let next = (status, title);
+            let next = (super::status_text(s), title);
             if self.shown.as_ref() == Some(&next) {
                 return;
             }
@@ -148,6 +166,9 @@ mod imp {
             self.resume_all.set_enabled(s.resumable > 0);
             // 图标旁的文字只有 macOS 菜单栏支持，Windows 上是空操作
             self.icon.set_title(next.1.as_deref());
+            if let Err(e) = self.icon.set_tooltip(Some(super::tooltip_text(s))) {
+                tracing::warn!("更新托盘提示失败: {e}");
+            }
             self.shown = Some(next);
         }
     }
@@ -187,6 +208,7 @@ pub fn register_window(handle: &impl raw_window_handle::HasWindowHandle) {
 
 /// Windows 上窗口 `Visible(false)` 后，靠 eframe 帧循环再把它显示出来并不可靠（托盘菜单点了没反应），
 /// 这里直接调 Win32 显示并前置；窗口可见后正常帧会跑 `logic`，再由 `show_window` 同步 `hidden` 等状态。
+/// 可在任意线程调用（系统通知的点击回调在 WinRT 线程上），跨线程时 `ShowWindow` 会同步交给窗口线程执行。
 /// 其他平台什么也不做，照常走 `logic`。
 pub fn raise_window() {
     #[cfg(target_os = "windows")]
@@ -198,7 +220,7 @@ pub fn raise_window() {
             return;
         }
         let hwnd = HWND(raw as *mut _);
-        // SAFETY: 句柄来自 eframe 主窗口，进程存活期间一直有效；托盘回调在主线程上执行
+        // SAFETY: 句柄来自 eframe 主窗口，进程存活期间一直有效
         unsafe {
             let cmd = if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW };
             let _ = ShowWindow(hwnd, cmd);
@@ -227,6 +249,19 @@ pub fn set_dock_visible(visible: bool) {
 
 #[cfg(test)]
 mod tests {
+    use super::{TrayStatus, tooltip_text};
+
+    #[test]
+    fn tooltip_shows_total_speed_while_downloading() {
+        assert_eq!(tooltip_text(TrayStatus::default()), "Swoop");
+        let busy = TrayStatus { speed: 3.0 * 1024.0 * 1024.0, active: 2, resumable: 0 };
+        let tip = tooltip_text(busy);
+        assert!(tip.starts_with("Swoop\n↓ "), "{tip}");
+        assert!(tip.contains(&crate::ui::format::speed(busy.speed)) && tip.contains("2 个任务进行中"), "{tip}");
+        // Windows 托盘提示最长 127 个 UTF-16 字符
+        assert!(tip.encode_utf16().count() < 128);
+    }
+
     fn alpha(img: &[u8], px: u32, x: u32, y: u32) -> u8 {
         img[((y * px + x) * 4 + 3) as usize]
     }

@@ -15,11 +15,23 @@ pub fn host_id() -> ViewportId {
     ViewportId::from_hash_of(HOST)
 }
 
-/// 以主窗口所在屏幕居中；`cascade` 让多个同类窗口错开
-pub fn centered(ctx: &egui::Context, size: egui::Vec2, cascade: usize) -> Option<Pos2> {
+/// 在主窗口所在显示器的可用区域居中；主窗口隐藏到托盘或最小化时用鼠标所在的显示器。`cascade` 让多个同类窗口错开
+pub fn centered(ctx: &egui::Context, size: egui::Vec2, cascade: usize, main_hidden: bool) -> Option<Pos2> {
+    let step = (cascade % 8) as f32 * 28.0;
+    let offset = vec2(step, step);
+    let zoom = ctx.zoom_factor();
+    let anchor = ctx.input_for(ViewportId::ROOT, |i| {
+        let main = i.viewport();
+        let rect = main.outer_rect.filter(|_| !main_hidden && main.minimized != Some(true))?;
+        Some((rect.center(), main.native_pixels_per_point? * zoom))
+    });
+    // `with_position` 的坐标还要再乘缩放系数
+    if let Some(origin) = crate::screen::centered_origin(anchor, size * zoom, offset * zoom) {
+        return Some((origin.to_vec2() / zoom).to_pos2());
+    }
+    // 系统不给显示器信息（Linux 等）：按主窗口所在屏幕的尺寸、原点 (0, 0) 估算
     let monitor = ctx.input_for(ViewportId::ROOT, |i| i.viewport().monitor_size)?;
-    let offset = (cascade % 8) as f32 * 28.0;
-    Some(((monitor - size) / 2.0).to_pos2() + vec2(offset, offset))
+    Some(((monitor - size) / 2.0).to_pos2() + offset)
 }
 
 pub fn builder(title: &str, size: egui::Vec2, pos: Option<Pos2>) -> ViewportBuilder {

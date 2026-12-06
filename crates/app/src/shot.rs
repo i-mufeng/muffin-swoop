@@ -41,6 +41,7 @@ pub const VIEWS: &[&str] = &[
     "task-window",
     "cards",
     "completed",
+    "toast-error",
     "extension-guide",
 ];
 
@@ -154,6 +155,15 @@ fn open_view(app: &mut SwoopApp, ctx: &egui::Context, view: &str) -> bool {
             }
         }
         "completed" => app.completion.dialogs.push_back(app.default_dir.join("ubuntu-24.04.3-desktop-amd64.iso")),
+        // 批量添加部分失败：多行详情展开后的错误吐司
+        "toast-error" => {
+            app.toasts.items.clear();
+            let details: Vec<String> = (1..=8)
+                .map(|i| format!("https://mirror.example.com/releases/build-{i}.zip: HTTP 404 Not Found"))
+                .collect();
+            app.toasts.push_error(swoop_i18n::tr!("部分链接未能添加"), details.join("\n"));
+            app.toasts.items.last_mut().unwrap().expanded = true;
+        }
         #[cfg(windows)]
         "extension-guide" => {
             app.extension_guide = Some(crate::browsers::GuideInfo {

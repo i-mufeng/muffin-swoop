@@ -174,15 +174,30 @@ impl AddDialog {
     }
 }
 
-/// 把开头的 `~` 展开为用户目录
+/// 把开头的 `~`（`~`、`~/x`，Windows 上还有 `~\x`）展开为用户目录；`~name` 不展开
 pub fn expand_tilde(s: &str) -> PathBuf {
     let s = s.trim();
+    let separator = |c: char| c == '/' || (cfg!(windows) && c == '\\');
     if let Some(rest) = s.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with(separator))
         && let Some(home) = dirs::home_dir()
     {
-        return home.join(rest.trim_start_matches('/'));
+        // 去掉开头的分隔符再拼：`\Downloads` 这样有根的路径会把用户目录整个换掉
+        return home.join(rest.trim_start_matches(separator));
     }
     PathBuf::from(s)
+}
+
+/// 用户填写的保存目录：去掉首尾空白、展开 `~`，只接受绝对路径（相对路径会落到进程的工作目录）
+pub fn download_dir(s: &str) -> Result<PathBuf, &'static str> {
+    let dir = expand_tilde(s);
+    if dir.as_os_str().is_empty() {
+        Err(swoop_i18n::tr!("请填写保存目录"))
+    } else if !dir.is_absolute() {
+        Err(swoop_i18n::tr!("保存目录需要填写完整路径"))
+    } else {
+        Ok(dir)
+    }
 }
 
 impl SwoopApp {
@@ -267,7 +282,7 @@ impl SwoopApp {
         let mut cancel = false;
 
         if self.add_dialog.pos.is_none() {
-            self.add_dialog.pos = super::popup::centered(ctx, SIZE, 0);
+            self.add_dialog.pos = super::popup::centered(ctx, SIZE, 0, self.hidden);
         }
         let builder = super::popup::builder(swoop_i18n::tr!("新建下载"), SIZE, self.add_dialog.pos);
         if std::mem::take(&mut self.add_dialog.raise) {
@@ -361,7 +376,15 @@ impl SwoopApp {
                 ui.add_space(10.0);
                 super::dialog::group(ui, &p, None, |ui| {
                     super::dialog::field_row(ui, &p, swoop_i18n::tr!("保存到"), 64.0, |ui| {
-                        ui.add(super::field(&mut self.add_dialog.dir).desired_width(ui.available_width()));
+                        use super::browse::{self, Field};
+                        if let Some(dir) = self.browse.take(Field::AddDir) {
+                            self.add_dialog.dir = dir.display().to_string();
+                        }
+                        let width = ui.available_width() - browse::button_width(ui);
+                        ui.add(super::field(&mut self.add_dialog.dir).desired_width(width));
+                        if browse::button(ui, &p, &self.browse, true).clicked() {
+                            self.browse.folder(ui.ctx(), Field::AddDir, &expand_tilde(&self.add_dialog.dir));
+                        }
                     });
                     super::dialog::field_row(ui, &p, swoop_i18n::tr!("下载队列"), 64.0, |ui| {
                         let queues = self.engine.queues();
@@ -446,7 +469,12 @@ impl SwoopApp {
                         ui.add(egui::Spinner::new().size(12.0).color(p.text_muted));
                         ui.label(RichText::new(swoop_i18n::tr!("正在获取文件信息…")).size(12.0).color(p.text_muted));
                     } else {
-                        ui.label(RichText::new(swoop_i18n::tr!("⌘↩ 开始  ·  Esc 取消")).size(12.0).color(p.text_muted));
+                        let hint = if cfg!(target_os = "macos") {
+                            swoop_i18n::tr!("⌘↩ 开始  ·  Esc 取消")
+                        } else {
+                            swoop_i18n::tr!("Ctrl+Enter 开始  ·  Esc 取消")
+                        };
+                        ui.label(RichText::new(hint).size(12.0).color(p.text_muted));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
@@ -477,7 +505,13 @@ impl SwoopApp {
     }
 
     fn submit_add(&mut self, ctx: &egui::Context) {
-        let dir = expand_tilde(&self.add_dialog.dir);
+        let dir = match download_dir(&self.add_dialog.dir) {
+            Ok(dir) => dir,
+            Err(error) => {
+                self.add_dialog.error = Some(error.into());
+                return;
+            }
+        };
         let urls = match crate::batch::parse(&self.add_dialog.text, self.batch_limit) {
             Ok(urls) => urls,
             Err(error) => {
@@ -642,6 +676,35 @@ mod tests {
         assert!(credentials.is_none());
         assert_eq!(options.proxy, FtpProxyPolicy::Direct);
         assert_eq!(options.tls, FtpTlsMode::Explicit);
+    }
+
+    #[test]
+    fn tilde_expands_only_the_home_prefix() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(expand_tilde("  ~/Downloads/x "), home.join("Downloads").join("x"));
+        assert_eq!(expand_tilde("~//Downloads"), home.join("Downloads"));
+        assert_eq!(expand_tilde("~other/x"), PathBuf::from("~other/x"));
+        #[cfg(windows)]
+        {
+            assert_eq!(expand_tilde(r"~\Downloads"), home.join("Downloads"));
+            assert!(expand_tilde(r"~\Downloads").starts_with(&home), "不能变成盘符根下的 \\Downloads");
+        }
+    }
+
+    #[test]
+    fn download_dir_rejects_empty_and_relative_paths() {
+        assert!(download_dir("").is_err());
+        assert!(download_dir("   ").is_err());
+        assert!(download_dir("Downloads").is_err());
+        assert!(download_dir("~other").is_err());
+        #[cfg(windows)]
+        {
+            assert!(download_dir(r"D:x").is_err(), "盘符相对路径");
+            assert!(download_dir(r"\Downloads").is_err(), "没有盘符");
+            assert_eq!(download_dir(r" D:\Downloads ").unwrap(), PathBuf::from(r"D:\Downloads"));
+        }
+        assert_eq!(download_dir("~/Downloads").unwrap(), dirs::home_dir().unwrap().join("Downloads"));
     }
 
     #[test]

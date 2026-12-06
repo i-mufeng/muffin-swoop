@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use egui::{Align, Frame, Layout, Margin, RichText, Stroke, vec2};
@@ -211,10 +210,41 @@ impl SwoopApp {
 
         dialog::group(ui, &p, Some(swoop_i18n::tr!("文件")), |ui| {
             dialog::row(ui, &p, swoop_i18n::tr!("默认保存目录"), None, |ui| {
-                let mut dir = self.default_dir.display().to_string();
-                if ui.add(field(&mut dir).desired_width(ui.available_width())).changed() {
-                    self.default_dir = PathBuf::from(&dir);
-                    self.add_dialog.dir = dir;
+                use super::browse::{self, Field};
+                let mut picked = self.browse.take(Field::DefaultDir);
+                // 输入中途（清空、只填了一半）的文本不是合法目录：留在输入框里，合法了才保存，失焦后显示已保存的值
+                let draft_id = ui.id().with("default_dir_draft");
+                let mut text = ui
+                    .data_mut(|d| d.get_temp::<String>(draft_id))
+                    .unwrap_or_else(|| self.default_dir.display().to_string());
+                let invalid = super::add_dialog::download_dir(&text).err();
+                // 行内控件从右往左排：先放按钮，让它在输入框右侧，和新建下载对话框一致
+                if browse::button(ui, &p, &self.browse, true).clicked() {
+                    self.browse.folder(ui.ctx(), Field::DefaultDir, &self.default_dir);
+                }
+                let mut edit = field(&mut text).desired_width(ui.available_width());
+                if invalid.is_some() {
+                    edit = edit.text_color(p.danger);
+                }
+                let mut response = ui.add(edit);
+                if let Some(error) = invalid {
+                    response = response.on_hover_text(error);
+                }
+                if response.changed()
+                    && let Ok(dir) = super::add_dialog::download_dir(&text)
+                {
+                    picked = Some(dir);
+                }
+                if response.has_focus() {
+                    ui.data_mut(|d| d.insert_temp(draft_id, text));
+                } else {
+                    ui.data_mut(|d| d.remove::<String>(draft_id));
+                }
+                if let Some(dir) = picked
+                    && dir != self.default_dir
+                {
+                    self.add_dialog.dir = dir.display().to_string();
+                    self.default_dir = dir;
                     changes.dirty = true;
                 }
             });
@@ -603,7 +633,11 @@ impl SwoopApp {
                     ui,
                     &p,
                     swoop_i18n::tr!("关闭窗口后"),
-                    Some(swoop_i18n::tr!("保留在菜单栏，继续下载")),
+                    Some(if cfg!(target_os = "macos") {
+                        swoop_i18n::tr!("保留在菜单栏，继续下载")
+                    } else {
+                        swoop_i18n::tr!("保留在系统托盘，继续下载")
+                    }),
                     |ui| changes.dirty |= toggle(ui, &p, &mut self.close_to_tray).changed(),
                 );
                 if cfg!(target_os = "macos") {

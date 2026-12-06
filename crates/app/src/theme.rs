@@ -60,6 +60,13 @@ pub struct Palette {
     pub text_muted: Color32,
     pub accent: Color32,
     pub accent_soft: Color32,
+    /// 强调色底上的文字和图形：主按钮文字、开关圆钮、选中复选框的勾
+    pub on_accent: Color32,
+    /// 进度头、扫光等提亮时混入的高光
+    pub glow: Color32,
+    /// 弹窗、吐司的投影
+    pub dialog_shadow: Shadow,
+    pub toast_shadow: Shadow,
     pub success: Color32,
     pub success_soft: Color32,
     pub danger: Color32,
@@ -78,7 +85,17 @@ pub struct Palette {
     pub tint_green: Color32,
 }
 
+/// 品牌色：深色主题的强调色，也是 Windows 托盘图标的颜色
+pub const BRAND: Color32 = Color32::from_rgb(0x6d, 0x8c, 0xff);
+
+const TOAST_SHADOW: Shadow = Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(90) };
+
 impl Palette {
+    /// 当前样式对应的调色板，给只拿得到 `Visuals` 的控件用（`Palette::apply` 按主题写入 `dark_mode`）
+    pub fn of(visuals: &egui::Visuals) -> Self {
+        if visuals.dark_mode { Self::dark() } else { Self::light() }
+    }
+
     pub fn dark() -> Self {
         Self {
             mode: Mode::Dark,
@@ -94,8 +111,12 @@ impl Palette {
             border: Color32::from_rgb(0x25, 0x2b, 0x38),
             text: Color32::from_rgb(0xee, 0xf0, 0xf5),
             text_muted: Color32::from_rgb(0x8f, 0x98, 0xab),
-            accent: Color32::from_rgb(0x6d, 0x8c, 0xff),
+            accent: BRAND,
             accent_soft: Color32::from_rgba_unmultiplied(0x6d, 0x8c, 0xff, 0x2e),
+            on_accent: Color32::WHITE,
+            glow: Color32::WHITE,
+            dialog_shadow: Shadow { offset: [0, 16], blur: 44, spread: 0, color: Color32::from_black_alpha(140) },
+            toast_shadow: TOAST_SHADOW,
             success: Color32::from_rgb(0x3d, 0xd6, 0x8c),
             success_soft: Color32::from_rgba_unmultiplied(0x3d, 0xd6, 0x8c, 0x26),
             danger: Color32::from_rgb(0xff, 0x6b, 0x6b),
@@ -129,6 +150,10 @@ impl Palette {
             text_muted: Color32::from_rgb(0x63, 0x6b, 0x7e),
             accent: Color32::from_rgb(0x4a, 0x6c, 0xf2),
             accent_soft: Color32::from_rgba_unmultiplied(0x4a, 0x6c, 0xf2, 0x22),
+            on_accent: Color32::WHITE,
+            glow: Color32::WHITE,
+            dialog_shadow: Shadow { offset: [0, 16], blur: 44, spread: 0, color: Color32::from_black_alpha(46) },
+            toast_shadow: TOAST_SHADOW,
             success: Color32::from_rgb(0x1c, 0x9c, 0x68),
             success_soft: Color32::from_rgba_unmultiplied(0x1c, 0x9c, 0x68, 0x1f),
             danger: Color32::from_rgb(0xd6, 0x45, 0x45),

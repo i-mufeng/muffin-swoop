@@ -74,7 +74,7 @@ impl SwoopApp {
                 .snapshot
                 .as_ref()
                 .is_none_or(|s| s.status == swoop_grabber::ProjectStatus::Complete && s.failed() == 0)
-            && self.engine.snapshot().iter().all(|t| t.status == swoop_core::TaskStatus::Completed)
+            && self.engine_tasks().iter().all(|t| t.status == swoop_core::TaskStatus::Completed)
             && self.media_tasks.jobs.iter().all(|j| j.status == crate::media_tasks::MediaStatus::Completed);
         let action = self.completion.countdown.tick(now, ready, &self.completion.settings);
         if !was_counting && self.completion.countdown.remaining(now).is_some() {
@@ -149,17 +149,26 @@ impl SwoopApp {
                     if let Some(scanner) = &mut editor.settings.scanner {
                         dialog::group(ui, &p, Some(swoop_i18n::tr!("扫描程序")), |ui| {
                             dialog::row_stack(ui, &p, swoop_i18n::tr!("扫描程序"), None, |ui| {
-                                let mut program = scanner.program.to_string_lossy().into_owned();
-                                if ui
-                                    .add(
-                                        super::field(&mut program)
-                                            .desired_width(ui.available_width())
-                                            .hint_text(swoop_i18n::tr!("程序的完整路径")),
-                                    )
-                                    .changed()
-                                {
-                                    scanner.program = program.into();
+                                use super::browse::{self, Field};
+                                if let Some(program) = self.browse.take(Field::Scanner) {
+                                    scanner.program = program;
                                 }
+                                ui.horizontal(|ui| {
+                                    let mut program = scanner.program.to_string_lossy().into_owned();
+                                    if ui
+                                        .add(
+                                            super::field(&mut program)
+                                                .desired_width(ui.available_width() - browse::button_width(ui))
+                                                .hint_text(swoop_i18n::tr!("程序的完整路径")),
+                                        )
+                                        .changed()
+                                    {
+                                        scanner.program = program.into();
+                                    }
+                                    if browse::button(ui, &p, &self.browse, false).clicked() {
+                                        self.browse.file(ui.ctx(), Field::Scanner, &scanner.program);
+                                    }
+                                });
                             });
                             dialog::row_stack(
                                 ui,
@@ -218,7 +227,8 @@ impl SwoopApp {
                     }
                 });
                 dialog::footer(ui, &p, |ui| {
-                    save = super::primary_button(ui, &p, swoop_i18n::tr!("保存")).clicked();
+                    save =
+                        super::primary_button(ui, &p, swoop_i18n::tr!("保存")).clicked() || dialog::enter_pressed(ui);
                     close |= super::ghost_button(ui, &p, swoop_i18n::tr!("取消")).clicked();
                 });
             });
@@ -247,7 +257,9 @@ impl SwoopApp {
                     self.completion.countdown.cancel();
                 }
                 dialog::footer(ui, &p, |ui| {
-                    if super::primary_button(ui, &p, swoop_i18n::tr!("取消本次动作")).clicked() {
+                    if super::primary_button(ui, &p, swoop_i18n::tr!("取消本次动作")).clicked()
+                        || dialog::enter_pressed(ui)
+                    {
                         self.completion.countdown.cancel();
                     }
                 });
@@ -263,10 +275,18 @@ impl SwoopApp {
         let Some(path) = self.completion.dialogs.front().cloned() else { return };
         let p = self.palette;
         let size = egui::vec2(440.0, 170.0);
-        let builder = super::popup::builder(swoop_i18n::tr!("下载完成"), size, super::popup::centered(ctx, size, 0));
+        let id = egui::ViewportId::from_hash_of("swoop-completed");
+        // 位置只在窗口新建时算一次：之后每帧都算的话，鼠标换了显示器窗口就会跟着跳
+        let pos_key = id.0.with("pos");
+        let pos = ctx.data(|d| d.get_temp::<egui::Pos2>(pos_key)).or_else(|| {
+            let pos = super::popup::centered(ctx, size, 0, self.hidden)?;
+            ctx.data_mut(|d| d.insert_temp(pos_key, pos));
+            Some(pos)
+        });
+        let builder = super::popup::builder(swoop_i18n::tr!("下载完成"), size, pos);
         let mut action = None;
         let mut close_clicked = false;
-        let mut close = super::popup::show(ctx, egui::ViewportId::from_hash_of("swoop-completed"), builder, &p, |ui| {
+        let mut close = super::popup::show(ctx, id, builder, &p, |ui| {
             ui.horizontal(|ui| {
                 let (tile, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
                 ui.painter().rect_filled(tile, egui::CornerRadius::same(12), p.success_soft);
@@ -300,7 +320,7 @@ impl SwoopApp {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    if super::primary_button(ui, &p, swoop_i18n::tr!("打开")).clicked() {
+                    if super::primary_button(ui, &p, swoop_i18n::tr!("打开")).clicked() || dialog::enter_pressed(ui) {
                         action = Some(FileAction::Open);
                     }
                     if super::ghost_button(ui, &p, swoop_i18n::tr!("打开文件夹")).clicked() {
@@ -321,6 +341,9 @@ impl SwoopApp {
         }
         if close {
             self.completion.dialogs.pop_front();
+            if self.completion.dialogs.is_empty() {
+                ctx.data_mut(|d| d.remove::<egui::Pos2>(pos_key));
+            }
         }
     }
 }
