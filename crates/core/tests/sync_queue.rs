@@ -311,6 +311,59 @@ async fn cancel_and_user_edit_during_download_preserve_existing_target() {
     assert_eq!(server.probes.load(Ordering::SeqCst), before, "edited file rejected before network");
 }
 
+/// 界面对未完成的任务一律“移除并删除已下载部分”；同步期间这只能清掉暂存文件，不能删已发布的成品。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_task_with_delete_during_or_after_sync_keeps_the_published_file() {
+    for state in ["running", "queued", "paused", "failed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start();
+        let engine = engine(None, clock());
+        let id = downloaded(&engine, &server, dir.path()).await;
+        let path = engine.snapshot_one(id).unwrap().path;
+        let mut changed = Response::version(2);
+        changed.delay = Duration::from_millis(20);
+        server.set(changed);
+        engine.sync_queue(MAIN_QUEUE_ID).unwrap();
+        transferring(&engine, id).await;
+        let mut expected = vec![1; 65536];
+        match state {
+            "queued" => engine.stop_queue(MAIN_QUEUE_ID).unwrap(),
+            "paused" => engine.pause(id).unwrap(),
+            "failed" => {
+                expected = vec![8; 65536];
+                std::fs::write(&path, &expected).unwrap();
+            }
+            _ => {}
+        }
+        if state != "running" {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                while engine.queues()[0].active_count != 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let status = engine.snapshot_one(id).unwrap().status;
+            match state {
+                "queued" => assert_eq!(status, TaskStatus::Queued),
+                "paused" => assert_eq!(status, TaskStatus::Paused),
+                _ => assert!(matches!(status, TaskStatus::Failed(_)), "{status:?}"),
+            }
+        }
+        engine.remove(id, true).unwrap();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while engine.queues()[0].active_count != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(engine.snapshot_one(id).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), expected, "{state}");
+        assert_no_temps(dir.path());
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn symlink_destination_is_never_followed_or_replaced() {

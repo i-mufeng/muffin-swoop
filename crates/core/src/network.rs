@@ -175,7 +175,10 @@ impl NetworkRuntime {
             .connect_timeout(Duration::from_secs(policy.connect_timeout_secs))
             .read_timeout(Duration::from_secs(policy.read_timeout_secs))
             .redirect(reqwest::redirect::Policy::none())
-            .referer(false);
+            .referer(false)
+            // 多连接分段靠的是多条独立的 TCP 连接。协商到 HTTP/2 时，同一站点的全部请求会被
+            // 复用进一条连接，分段只剩名义上的并发；与 IDM、aria2 一样固定使用 HTTP/1.1。
+            .http1_only();
         if let Some(seconds) = policy.request_timeout_secs {
             builder = builder.timeout(Duration::from_secs(seconds));
         }

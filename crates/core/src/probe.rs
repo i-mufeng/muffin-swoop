@@ -53,14 +53,21 @@ pub fn build_headers(pairs: &[(String, String)]) -> Result<HeaderMap> {
 pub async fn probe(client: &Client, url: &Url, headers: &HeaderMap) -> Result<ProbeInfo> {
     let mut request_headers = headers.clone();
     request_headers.insert(header::RANGE, header::HeaderValue::from_static("bytes=0-0"));
-    let resp = crate::network::get_following_redirects(client, url, &request_headers).await?;
+    let mut resp = crate::network::get_following_redirects(client, url, &request_headers).await?;
+    if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        resp = crate::network::get_following_redirects(client, url, headers).await?;
+    }
     probe_info(resp.status(), resp.headers(), resp.url().clone())
 }
 
 pub(crate) async fn probe_network(network: &crate::network::NetworkRuntime, url: &Url, headers: &HeaderMap) -> Result<ProbeInfo> {
     let mut request_headers = headers.clone();
     request_headers.insert(header::RANGE, header::HeaderValue::from_static("bytes=0-0"));
-    let resp = network.get(url, &request_headers).await?;
+    let mut resp = network.get(url, &request_headers).await?;
+    if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        // 空文件没有第 0 个字节，`bytes=0-0` 无法满足；不带 Range 再问一次才知道文件本身是否可取。
+        resp = network.get(url, headers).await?;
+    }
     probe_info(resp.status(), resp.headers(), resp.url().clone())
 }
 
@@ -69,13 +76,12 @@ fn probe_info(status: StatusCode, headers: &HeaderMap, final_url: Url) -> Result
         return Err(Error::Http(status.as_u16()));
     }
 
-
-
     let (size, resumable) = if status == StatusCode::PARTIAL_CONTENT {
         (content_range_total(headers), true)
     } else {
-        // 200：服务器忽略了 Range，整体返回
-        (content_length(headers), accept_ranges(headers))
+        // 200：服务器忽略了 Range，整体返回。此时即使带着 `Accept-Ranges: bytes`
+        // （不少动态脚本固定输出这一行），后续区段请求也会被同样忽略，只能单连接整体下载。
+        (content_length(headers), false)
     };
 
     let file_name = file_name_from(headers, &final_url);
@@ -111,18 +117,24 @@ fn content_length(h: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
-fn accept_ranges(h: &HeaderMap) -> bool {
-    h.get(header::ACCEPT_RANGES)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("bytes"))
-        .unwrap_or(false)
-}
-
 /// `Content-Range: bytes 0-0/12345` → 12345；`*` → None
 pub fn content_range_total(h: &HeaderMap) -> Option<u64> {
     let v = h.get(header::CONTENT_RANGE)?.to_str().ok()?;
     let total = v.rsplit('/').next()?.trim();
     total.parse().ok()
+}
+
+/// `Content-Range: bytes 100-199/12345` → (100, 199)；`bytes */12345` 等没有具体范围的写法 → None
+pub(crate) fn content_range_bounds(h: &HeaderMap) -> Option<(u64, u64)> {
+    let v = h.get(header::CONTENT_RANGE)?.to_str().ok()?.trim();
+    let (unit, rest) = v.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, _total) = rest.trim().split_once('/')?;
+    let (first, last) = range.trim().split_once('-')?;
+    let (first, last) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
+    (first <= last).then_some((first, last))
 }
 
 /// 文件名优先级：Content-Disposition filename* > filename > URL（见 [`file_name_from_url`]）> "download"。
@@ -510,5 +522,25 @@ mod tests {
         assert_eq!(content_range_total(&h), Some(12345));
         h.insert(header::CONTENT_RANGE, "bytes 0-0/*".parse().unwrap());
         assert_eq!(content_range_total(&h), None);
+        assert_eq!(content_range_bounds(&h), Some((0, 0)));
+        h.insert(header::CONTENT_RANGE, "bytes 100-199/12345".parse().unwrap());
+        assert_eq!(content_range_bounds(&h), Some((100, 199)));
+        for invalid in ["bytes */12345", "items 0-1/2", "bytes 5-4/10", "bytes 1-/10"] {
+            h.insert(header::CONTENT_RANGE, invalid.parse().unwrap());
+            assert_eq!(content_range_bounds(&h), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn a_200_reply_to_the_range_probe_is_never_resumable() {
+        let url = Url::parse("https://example.com/dl.php?id=1").unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+        h.insert(header::CONTENT_LENGTH, "4096".parse().unwrap());
+        let info = probe_info(StatusCode::OK, &h, url.clone()).unwrap();
+        assert_eq!((info.size, info.resumable), (Some(4096), false));
+        h.insert(header::CONTENT_RANGE, "bytes 0-0/4096".parse().unwrap());
+        let info = probe_info(StatusCode::PARTIAL_CONTENT, &h, url).unwrap();
+        assert_eq!((info.size, info.resumable), (Some(4096), true));
     }
 }
