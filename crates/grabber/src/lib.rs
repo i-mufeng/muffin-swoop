@@ -107,6 +107,43 @@ impl Default for RenderOptions {
     }
 }
 
+/// A Chromium-based browser installed in a usual location of this system
+/// (Edge, Chrome or Chromium), for `RenderOptions::executable`.
+pub fn detect_browser() -> Option<PathBuf> {
+    browser_candidates().into_iter().find(|path| path.is_absolute() && path.is_file())
+}
+fn browser_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let roots = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        [r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe", r"Chromium\Application\chrome.exe"]
+            .into_iter()
+            .flat_map(|relative| roots.iter().map(move |root| root.join(relative)))
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut roots = vec![PathBuf::from("/Applications")];
+        roots.extend(std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Applications")));
+        [("Google Chrome.app", "Google Chrome"), ("Microsoft Edge.app", "Microsoft Edge"), ("Chromium.app", "Chromium")]
+            .into_iter()
+            .flat_map(|(app, binary)| roots.iter().map(move |root| root.join(app).join("Contents/MacOS").join(binary)))
+            .collect()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let dirs = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect::<Vec<_>>()).unwrap_or_default();
+        ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"]
+            .into_iter()
+            .flat_map(|name| dirs.iter().map(move |dir| dir.join(name)))
+            .collect()
+    }
+}
+
 /// Upstream proxy for crawl requests and the renderer's HTTPS tunnels. It is
 /// an application network setting, so it is not stored in the project.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

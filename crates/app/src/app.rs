@@ -667,6 +667,7 @@ fn execute_desktop_control(
     use serde_json::json;
     command.validate()?;
     media.update_file_policy(engine);
+    grabber.update_network(&engine.network_policy());
     match command {
         Command::MediaStatus { id } => media.control_status(id),
         Command::MediaAdd { url, output, duration, max_height, audio_language, speed_limit_bps } => {
