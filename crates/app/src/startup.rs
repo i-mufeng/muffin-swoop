@@ -172,7 +172,12 @@ fn state(exe: &Path, configured: Option<PathBuf>, disabled: bool) -> StartupStat
         None => StartupState { packaged, detail: swoop_i18n::tr!("未开启").into(), ..Default::default() },
         Some(path) => {
             let exists = path.is_file();
-            let matches_current = path == exe;
+            // Windows 路径不区分大小写。
+            let matches_current = if cfg!(windows) {
+                path.as_os_str().eq_ignore_ascii_case(exe.as_os_str())
+            } else {
+                path == exe
+            };
             let detail = if disabled {
                 swoop_i18n::tr!("系统已禁用，请在系统启动项中启用后刷新")
             } else if !exists {

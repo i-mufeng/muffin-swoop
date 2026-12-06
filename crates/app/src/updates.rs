@@ -28,6 +28,8 @@ pub struct Updates {
     cancel: CancellationToken,
     last_attempt: u64,
     installing: bool,
+    /// 启动后清理上次更新残留的后台线程；新的下载开始前等它结束，避免删到新文件。
+    maintenance: Option<std::thread::JoinHandle<()>>,
 }
 impl Updates {
     pub fn load(store: Arc<Store>, handle: tokio::runtime::Handle) -> Self {
@@ -67,6 +69,61 @@ impl Updates {
             cancel: CancellationToken::new(),
             last_attempt,
             installing: false,
+            maintenance: None,
+        }
+    }
+    /// 启动时调用（已持有实例锁）：报告更新助手上次的结果，并在后台清理已结束更新的
+    /// 暂存目录、更新包和旧版备份，同步「已安装的应用」中的版本号。商店版不做站外更新。
+    pub fn after_start(&mut self, toasts: &mut crate::ui::toast::Toasts) {
+        if self.store_managed {
+            return;
+        }
+        let updates = crate::instance::data_dir().join("updates");
+        if let Some(outcome) = swoop_updater::take_outcome(&updates) {
+            self.report(outcome, toasts);
+        }
+        let spawned = std::thread::Builder::new().name("swoop-update-cleanup".into()).spawn(move || {
+            let Ok(exe) = std::env::current_exe() else { return };
+            #[cfg(windows)]
+            if let Some(directory) = exe.parent()
+                && let Err(error) = installed_version::sync(installed_version::KEY, directory, env!("CARGO_PKG_VERSION"))
+            {
+                tracing::warn!("installed version not updated: {error}");
+            }
+            let mut report = swoop_updater::cleanup(&updates, &exe, env!("CARGO_PKG_VERSION"));
+            if !report.errors.is_empty() {
+                // 刚退出的更新助手可能还占着自己的副本；稍后再试一次，仍失败就留到下次启动。
+                std::thread::sleep(Duration::from_secs(3));
+                report = swoop_updater::cleanup(&updates, &exe, env!("CARGO_PKG_VERSION"));
+            }
+            for path in &report.removed {
+                tracing::info!("removed update leftover {}", path.display());
+            }
+            for error in &report.errors {
+                tracing::warn!("update leftover kept: {error}");
+            }
+        });
+        self.maintenance = spawned.ok();
+    }
+    fn report(&mut self, outcome: swoop_updater::Outcome, toasts: &mut crate::ui::toast::Toasts) {
+        if outcome.installed {
+            toasts.push_info(swoop_i18n::trf!("已更新到 {}", outcome.version), "");
+            return;
+        }
+        let title = if !outcome.original_restored {
+            swoop_i18n::tr!("更新未完成，需要手动恢复").to_owned()
+        } else if outcome.version.is_empty() {
+            swoop_i18n::tr!("更新未安装").to_owned()
+        } else {
+            swoop_i18n::trf!("未能更新到 {}", outcome.version)
+        };
+        let error = outcome.error.unwrap_or_default();
+        self.error = Some(format!("{title}：{error}"));
+        toasts.push_error(title, error);
+    }
+    fn finish_maintenance(&mut self) {
+        if let Some(handle) = self.maintenance.take() {
+            let _ = handle.join();
         }
     }
     pub fn store_managed(&self) -> bool {
@@ -159,6 +216,14 @@ impl Updates {
             return;
         }
         let Some(candidate) = self.candidate.clone() else { return };
+        self.finish_maintenance();
+        // 当前账户改不了安装目录（例如装在 Program Files）时，下载也装不上，直接说明。
+        if let Err(error) = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| swoop_updater::preflight(&exe))
+        {
+            self.error = Some(error);
+            self.message.clear();
+            return;
+        }
         self.error = None;
         self.message = swoop_i18n::tr!("正在下载并验证更新…").into();
         self.cancel = CancellationToken::new();
@@ -178,6 +243,7 @@ impl Updates {
             return;
         }
         let (Some(candidate), Some(archive)) = (self.candidate.clone(), self.archive.clone()) else { return };
+        self.finish_maintenance();
         self.error = None;
         self.installing = true;
         self.message = swoop_i18n::tr!("正在准备更新…").into();
@@ -370,9 +436,151 @@ fn launch_ready(
     }
 }
 
+/// 自更新只换文件；安装包登记在「已安装的应用」里的版本号由新版本启动后补写。
+/// 只处理当前用户安装（HKCU），且登记的安装位置必须就是正在运行的这一份。
+#[cfg(windows)]
+mod installed_version {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::*;
+
+    pub const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Swoop";
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(Some(0)).collect()
+    }
+    fn read(key: &str, name: &str) -> Result<Option<String>, String> {
+        let (key, name) = (wide(key), wide(name));
+        let mut size = 0;
+        let query = |data: *mut u16, size: &mut u32| unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), data.cast(), size)
+        };
+        match query(std::ptr::null_mut(), &mut size) {
+            ERROR_FILE_NOT_FOUND => return Ok(None),
+            ERROR_SUCCESS if size <= 64 * 1024 => {}
+            code => return Err(format!("RegGetValueW {code}")),
+        }
+        let mut data = vec![0_u16; (size as usize).div_ceil(2)];
+        match query(data.as_mut_ptr(), &mut size) {
+            ERROR_SUCCESS => {}
+            code => return Err(format!("RegGetValueW {code}")),
+        }
+        data.truncate(size as usize / 2);
+        while data.last() == Some(&0) {
+            data.pop();
+        }
+        String::from_utf16(&data).map(Some).map_err(|e| e.to_string())
+    }
+    /// 安装包写入的是带引号的目录；比较时忽略引号、末尾分隔符、`\\?\` 前缀和大小写。
+    fn same_directory(registered: &str, directory: &Path) -> bool {
+        let normalize = |text: &str| {
+            let text = text.trim().trim_matches('"');
+            let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+            text.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase()
+        };
+        normalize(registered) == normalize(&directory.to_string_lossy())
+    }
+    /// 返回是否改写了版本号。
+    pub fn sync(key: &str, directory: &Path, version: &str) -> Result<bool, String> {
+        let Some(location) = read(key, "InstallLocation")? else { return Ok(false) };
+        if !same_directory(&location, directory) || read(key, "DisplayVersion")?.as_deref() == Some(version) {
+            return Ok(false);
+        }
+        let (key, name) = (wide(key), wide("DisplayVersion"));
+        let value: Vec<u16> = std::ffi::OsStr::new(version).encode_wide().chain(Some(0)).collect();
+        let result = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                REG_SZ,
+                value.as_ptr().cast(),
+                (value.len() * 2) as u32,
+            )
+        };
+        if result != ERROR_SUCCESS {
+            return Err(format!("RegSetKeyValueW {result}"));
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        struct Fixture(String);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(&self.0).as_ptr()) };
+            }
+        }
+        fn put(key: &str, name: &str, value: &str) {
+            let data = wide(value);
+            let result = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    wide(key).as_ptr(),
+                    wide(name).as_ptr(),
+                    REG_SZ,
+                    data.as_ptr().cast(),
+                    (data.len() * 2) as u32,
+                )
+            };
+            assert_eq!(result, ERROR_SUCCESS);
+        }
+
+        #[test]
+        fn display_version_follows_only_the_registered_installation() {
+            // 独立临时键，不碰真实的卸载登记。
+            let fixture = Fixture(format!(r"Software\Swoop\UpdateTests\{}", uuid::Uuid::new_v4()));
+            let key = fixture.0.as_str();
+            let installed = Path::new(r"C:\Users\Someone\AppData\Local\Swoop");
+            assert!(!sync(key, installed, "1.2.3").unwrap(), "missing key");
+
+            put(key, "InstallLocation", r#""C:\Users\Someone\AppData\Local\Swoop""#);
+            put(key, "DisplayVersion", "1.2.2");
+            assert!(!sync(key, Path::new(r"D:\Portable\Swoop"), "1.2.3").unwrap());
+            assert_eq!(read(key, "DisplayVersion").unwrap().as_deref(), Some("1.2.2"));
+
+            assert!(sync(key, Path::new(r"\\?\c:\users\someone\appdata\local\swoop\"), "1.2.3").unwrap());
+            assert_eq!(read(key, "DisplayVersion").unwrap().as_deref(), Some("1.2.3"));
+            assert!(!sync(key, installed, "1.2.3").unwrap(), "already current");
+            assert_eq!(read(key, "InstallLocation").unwrap().as_deref(), Some(r#""C:\Users\Someone\AppData\Local\Swoop""#));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::toast::ToastKind;
+
+    #[test]
+    fn helper_outcome_becomes_a_toast_and_failures_stay_visible_in_settings() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut updates = Updates::load_for_channel(Arc::new(Store::in_memory().unwrap()), rt.handle().clone(), false);
+        let mut toasts = crate::ui::toast::Toasts::default();
+        let outcome = |installed, version: &str, error: Option<&str>, original_restored| swoop_updater::Outcome {
+            installed,
+            version: version.into(),
+            error: error.map(str::to_owned),
+            original_restored,
+        };
+        updates.report(outcome(true, "9.9.9", None, true), &mut toasts);
+        assert!(toasts.items[0].title.contains("9.9.9") && matches!(toasts.items[0].kind, ToastKind::Info));
+        assert!(updates.error.is_none());
+
+        updates.report(outcome(false, "9.9.9", Some("当前账户无法写入安装目录"), true), &mut toasts);
+        let toast = &toasts.items[1];
+        assert!(matches!(toast.kind, ToastKind::Error) && toast.title.contains("9.9.9"));
+        assert_eq!(toast.body, "当前账户无法写入安装目录");
+        assert!(updates.error.as_ref().unwrap().contains("当前账户无法写入安装目录"));
+
+        updates.report(outcome(false, "", Some("恢复记录：journal.json"), false), &mut toasts);
+        assert_ne!(toasts.items[2].title, toasts.items[1].title);
+        assert!(updates.error.as_ref().unwrap().contains("journal.json"));
+    }
 
     #[test]
     fn store_channel_disables_legacy_automatic_checks_and_installation() {

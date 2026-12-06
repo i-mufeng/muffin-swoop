@@ -146,7 +146,10 @@ impl SwoopApp {
         let categories = crate::categories::Categories::load(&store);
         bridge.set_categories(categories.clone());
         let media_tasks = crate::media_tasks::MediaTasks::load(handle.clone(), store.clone(), engine.target_registry());
-        let updates = crate::updates::Updates::load(store.clone(), handle.clone());
+        let mut updates = crate::updates::Updates::load(store.clone(), handle.clone());
+        if !crate::demo::enabled() {
+            updates.after_start(&mut toasts);
+        }
         let native_drag = crate::native_drag::NativeDrag::load(&store);
         let grabber = crate::grabber_tasks::GrabberTasks::load(store.clone(), handle);
         let completion = crate::completion::CompletionActions::new(&store);
