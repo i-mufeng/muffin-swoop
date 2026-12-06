@@ -436,6 +436,7 @@ fn finished_downloads_carry_the_internet_zone_mark_unless_it_is_turned_off() {
         dir: dir.path().into(),
         file_name: Some(name.into()),
         headers: vec![("Referer".into(), "https://me:pw@example.com/page#top".into())],
+        ..Default::default()
     };
     let expected =
         format!("[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/page\r\nHostUrl={}\r\n", server.url);
@@ -575,6 +576,7 @@ fn record(url: &str, status: TaskStatus, ftp_options: Option<FtpTaskOptions>) ->
         sync_state: Default::default(),
         ftp_options,
         part_file: false,
+        route_base: None,
     }
 }
 

@@ -423,7 +423,8 @@ impl ControlRequest {
 }
 pub type DesktopControl = Arc<dyn Fn(ControlRequest) -> bool + Send + Sync>;
 pub type Activate = Arc<dyn Fn() -> bool + Send + Sync>;
-pub type DefaultDirectory = Arc<dyn Fn(&str, Option<&str>) -> PathBuf + Send + Sync>;
+/// 未指定目录时的保存位置（链接、指定的文件名）→（目录，交给引擎的 `route_base`）。
+pub type DefaultDirectory = Arc<dyn Fn(&str, Option<&str>) -> (PathBuf, Option<PathBuf>) + Send + Sync>;
 
 pub struct ControlServer {
     cancel: CancellationToken,
@@ -612,7 +613,11 @@ async fn execute(shared: &ControlState, command: Command) -> Result<Value, Contr
             }
         }
         Command::Add { url, directory, name, queue } => {
-            let directory = directory.unwrap_or_else(|| (shared.directory)(&url, name.as_deref()));
+            // 显式 --dir 就是最终目录；省略时按分类规则放置，没有指定文件名的任务探测后再归类一次。
+            let (directory, route_base) = match directory {
+                Some(directory) => (directory, None),
+                None => (shared.directory)(&url, name.as_deref()),
+            };
             if !directory.is_absolute() {
                 return Err(swoop_i18n::tr!("下载目录必须为绝对路径").into());
             }
@@ -621,7 +626,7 @@ async fn execute(shared: &ControlState, command: Command) -> Result<Value, Contr
             }
             let id = engine
                 .enqueue(
-                    AddOptions { url, dir: directory, file_name: name, headers: vec![] },
+                    AddOptions { url, dir: directory, file_name: name, headers: vec![], route_base },
                     QueueId(queue.unwrap_or(1)),
                 )
                 .map_err(|e| e.to_string())?;
@@ -766,7 +771,9 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let guard = InstanceGuard::acquire(directory.path()).unwrap().unwrap();
-        let engine = Arc::new(Engine::new(runtime.handle().clone(), swoop_core::Config::default()));
+        let store = Arc::new(swoop_core::Store::in_memory().unwrap());
+        let engine =
+            Arc::new(Engine::with_store(runtime.handle().clone(), swoop_core::Config::default(), store.clone()));
         let shown = Arc::new(AtomicUsize::new(0));
         let counter = shown.clone();
         let downloads = directory.path().to_path_buf();
@@ -778,7 +785,7 @@ mod tests {
                 counter.fetch_add(1, Ordering::SeqCst);
                 true
             }),
-            Arc::new(move |_, _| downloads.clone()),
+            Arc::new(move |_, _| (downloads.clone(), Some(downloads.clone()))),
             Arc::new(|request| {
                 request.respond(|_| Err("desktop unavailable".into()));
                 true
@@ -834,6 +841,16 @@ mod tests {
             assert!(!status.to_string().contains("never-output"));
             assert_eq!(send(directory.path(), &Command::Pause { id: u64::MAX }, false).await.unwrap()["ok"], false);
             engine.pause(TaskId(id)).unwrap();
+            assert!(store.load_tasks().unwrap()[0].route_base.is_none(), "指定了文件名的任务不按响应归类");
+            // 省略目录和文件名：基础目录交给引擎，探测后按响应归类；显式目录就是最终目录。
+            let picked = directory.path().join("picked");
+            for (explicit, route_base) in [(None, Some(directory.path().to_path_buf())), (Some(picked), None)] {
+                let url = "https://example.invalid/dl.php?id=1".into();
+                let command = Command::Add { url, directory: explicit, name: None, queue: None };
+                let added = send(directory.path(), &command, false).await.unwrap();
+                engine.pause(TaskId(added["data"]["id"].as_u64().unwrap())).unwrap();
+                assert_eq!(store.load_tasks().unwrap().last().unwrap().route_base, route_base);
+            }
             assert_eq!(send(directory.path(), &Command::QueueStart { id: 1 }, false).await.unwrap()["ok"], true);
         });
         #[cfg(unix)]
@@ -903,7 +920,7 @@ mod tests {
             engine,
             runtime.handle(),
             Arc::new(|| true),
-            Arc::new(move |_, _| output.clone()),
+            Arc::new(move |_, _| (output.clone(), None)),
             Arc::new(move |request| {
                 queued.lock().unwrap().push(request);
                 true
@@ -953,7 +970,7 @@ mod tests {
             engine.clone(),
             runtime.handle(),
             Arc::new(|| true),
-            Arc::new(move |_, _| output.clone()),
+            Arc::new(move |_, _| (output.clone(), None)),
             Arc::new(|request| {
                 request.respond(|_| Err("unused".into()));
                 true

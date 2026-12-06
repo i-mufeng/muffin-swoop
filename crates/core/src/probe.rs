@@ -355,16 +355,27 @@ fn extension_for_mime(mime: &str) -> Option<&'static str> {
         "image/svg+xml" => "svg",
         "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
         "image/tiff" => "tif",
+        "image/heic" => "heic",
         "video/mp4" => "mp4",
         "video/webm" => "webm",
         "video/x-matroska" => "mkv",
         "video/quicktime" => "mov",
+        "video/x-msvideo" => "avi",
         "audio/mpeg" => "mp3",
         "audio/mp4" | "audio/x-m4a" => "m4a",
         "audio/ogg" => "ogg",
         "audio/flac" => "flac",
         "audio/wav" | "audio/x-wav" => "wav",
+        "audio/aac" => "aac",
         "application/pdf" => "pdf",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "application/epub+zip" => "epub",
+        "application/x-bzip2" => "bz2",
         "application/zip" | "application/x-zip-compressed" => "zip",
         "application/x-rar-compressed" | "application/vnd.rar" => "rar",
         "application/x-7z-compressed" => "7z",
@@ -443,6 +454,19 @@ mod tests {
         assert_eq!(file_name_from(&h, &url), "report.docx");
         h.insert(header::CONTENT_TYPE, "application/zip".parse().unwrap());
         assert_eq!(file_name_from(&h, &url), "report.docx", "已有正常扩展名就保留");
+
+        let url = Url::parse("https://example.com/export?id=7").unwrap();
+        for (mime, name) in [
+            ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "export.xlsx"),
+            ("application/msword", "export.doc"),
+            ("application/epub+zip", "export.epub"),
+            ("video/x-msvideo", "export.avi"),
+            ("audio/aac", "export.aac"),
+            ("image/heic", "export.heic"),
+        ] {
+            h.insert(header::CONTENT_TYPE, mime.parse().unwrap());
+            assert_eq!(file_name_from(&h, &url), name);
+        }
     }
 
     #[test]

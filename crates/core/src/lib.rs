@@ -29,7 +29,9 @@ pub use auth::{
     SiteAuthRule, SystemCredentialVault, auth_capabilities,
 };
 pub use conflict::FileConflictPolicy;
-pub use engine::{AddOptions, Config, Engine, Event, MAX_CONNECTIONS, Quiescence, SPEED_HISTORY_LEN};
+pub use engine::{
+    AddOptions, Config, DestinationRouter, Engine, Event, MAX_CONNECTIONS, Quiescence, RouteInput, SPEED_HISTORY_LEN,
+};
 pub use error::{Error, Result};
 pub use ftp::{FtpProxyPolicy, FtpTaskOptions};
 pub use network::{NetworkPolicy, ProxyConfig};

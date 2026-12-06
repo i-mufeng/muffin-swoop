@@ -153,6 +153,26 @@ pub(super) fn check_unfinished_owner(
     Ok(())
 }
 
+/// 带 `route_base` 的任务在第一次确定目标前按探测结果选一次保存目录。选定后清掉 `route_base`，
+/// 随任务记录落盘：之后的重试、续传和同名决定都留在这个目录，已写的临时文件不会被留在别处。
+fn route_destination(inner: &Inner, shared: &TaskShared, info: &ProbeInfo, file_name: &str) {
+    let Some(base) = shared.route_base.lock().unwrap().take() else {
+        return;
+    };
+    let router = inner.destination_router.lock().unwrap().clone();
+    let routed = router.and_then(|route| {
+        route(&super::RouteInput {
+            url: &shared.url,
+            file_name,
+            content_type: info.content_type.as_deref(),
+            base: &base,
+        })
+    });
+    if let Some(dir) = routed {
+        *shared.dir.lock().unwrap() = dir;
+    }
+}
+
 async fn prepare_destination(
     inner: &Inner,
     shared: &TaskShared,
@@ -162,7 +182,6 @@ async fn prepare_destination(
     if !shared.segments.lock().unwrap().segments.is_empty() {
         return Ok(Destination::Ready(None, inner.target_registry.reserve(&shared.path())?));
     }
-    std::fs::create_dir_all(&shared.dir)?;
     let name = {
         let mut name = shared.file_name.lock().unwrap();
         if name.contains(['/', '\\']) {
@@ -171,10 +190,14 @@ async fn prepare_destination(
         *name = sanitize_file_name(if name.is_empty() { &info.file_name } else { &name });
         name.clone()
     };
+    // 目录先按响应选定，同名处理和目标占用都针对最终目录。
+    route_destination(inner, shared, info, &name);
+    let dir = shared.dir();
+    std::fs::create_dir_all(&dir)?;
     let decision = shared.conflict_resolution.lock().unwrap().take();
     let policy = decision.unwrap_or_else(|| *inner.file_conflict_policy.lock().unwrap());
     if policy == FileConflictPolicy::Rename {
-        let (name, file, lease) = reserve_file(&shared.dir, &name, &inner.target_registry)?;
+        let (name, file, lease) = reserve_file(&dir, &name, &inner.target_registry)?;
         *shared.file_name.lock().unwrap() = name;
         shared.part_file.store(true, Ordering::Relaxed);
         return Ok(Destination::Ready(Some(file), lease));
@@ -205,7 +228,7 @@ async fn prepare_destination(
                 }
                 // 只是另一个未完成任务的临时文件，不算同名文件：顺延编号。
                 Err(error) if part_name_taken(&error, &part) => {
-                    let (name, file, lease) = reserve_file(&shared.dir, &name, &inner.target_registry)?;
+                    let (name, file, lease) = reserve_file(&dir, &name, &inner.target_registry)?;
                     *shared.file_name.lock().unwrap() = name;
                     shared.part_file.store(true, Ordering::Relaxed);
                     return Ok(Destination::Ready(Some(file), lease));
@@ -289,10 +312,11 @@ fn publish_part(inner: &Inner, shared: &TaskShared) -> Result<()> {
         return Err(Error::Cancelled);
     }
     let part = shared.write_path();
+    let dir = shared.dir();
     let name = shared.file_name.lock().unwrap().clone();
     for n in 0..MAX_NUMBERED {
         let candidate = numbered_name(&name, n);
-        let target = shared.dir.join(&candidate);
+        let target = dir.join(&candidate);
         let _lease = if n == 0 {
             None
         } else {

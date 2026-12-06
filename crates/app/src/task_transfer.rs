@@ -469,7 +469,7 @@ mod tests {
                 url: "http://127.0.0.1:9/file.zip".into(),
                 dir: dir.path().into(),
                 file_name: Some("file.zip".into()),
-                headers: vec![],
+                ..Default::default()
             })
             .unwrap();
         engine.pause(id).unwrap();
@@ -491,8 +491,7 @@ mod tests {
             .add(swoop_core::AddOptions {
                 url: "http://127.0.0.1:9/file.zip".into(),
                 dir: dir.path().into(),
-                file_name: None,
-                headers: vec![],
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(apply_bulk(&engine, BulkAction::Pause, &[id]).succeeded, [id]);

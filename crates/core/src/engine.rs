@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -76,7 +76,24 @@ pub struct AddOptions {
     /// 探测和每个区段请求都附加的头（如浏览器带来的 Cookie / Referer / User-Agent）；
     /// 其中的 User-Agent 覆盖 [`Config::user_agent`]，Range 等引擎自管的头会被忽略
     pub headers: Vec<(String, String)>,
+    /// 有值表示 `dir` 只是暂定目录：首次探测拿到真实文件名和 Content-Type 后，
+    /// 由 [`Engine::set_destination_router`] 设置的路由在这个基础目录下选定最终目录，只选一次。
+    /// 指定了 `file_name` 的任务不重新选目录。
+    pub route_base: Option<PathBuf>,
 }
+
+/// 首次探测完成后交给保存目录路由的信息。
+pub struct RouteInput<'a> {
+    /// 任务地址（重定向之前）
+    pub url: &'a Url,
+    /// 探测得到的文件名：Content-Disposition 优先，缺扩展名时已按 Content-Type 补上
+    pub file_name: &'a str,
+    pub content_type: Option<&'a str>,
+    pub base: &'a Path,
+}
+
+/// 返回最终保存目录；返回 `None` 时保留添加任务时的暂定目录。
+pub type DestinationRouter = Arc<dyn Fn(&RouteInput<'_>) -> Option<PathBuf> + Send + Sync>;
 
 /// 任务事件。订阅方读取不及时时最旧的事件会被丢弃（`Lagged`），所以这里只发状态和属性的变化；
 /// 下载进度、速度不产生事件，由 [`Engine::snapshot`] 按需读取。
@@ -123,6 +140,7 @@ struct Inner {
     mark_of_the_web: AtomicBool,
     ftp_defaults: Mutex<FtpTaskOptions>,
     target_registry: crate::TargetRegistry,
+    destination_router: Mutex<Option<DestinationRouter>>,
     tasks: Mutex<BTreeMap<TaskId, Entry>>,
     quiescent: AtomicBool,
     next_id: AtomicU64,
@@ -170,7 +188,10 @@ struct TaskShared {
     ftp_credentials: Mutex<Option<FtpCredentials>>,
     conflict_resolution: Mutex<Option<FileConflictPolicy>>,
     conflict_target: Mutex<Option<crate::platform::FileStamp>>,
-    dir: PathBuf,
+    /// 首次探测前可能被保存目录路由改写一次，之后不再变化。
+    dir: Mutex<PathBuf>,
+    /// 还没按响应选过目录的任务记着基础目录；选定后清空。
+    route_base: Mutex<Option<PathBuf>>,
     file_name: Mutex<String>,
     /// 未完成数据写在 `<文件名>.swoop`；完成改名后清除。旧任务为 false，直接写目标文件。
     part_file: AtomicBool,
@@ -267,8 +288,11 @@ impl TaskShared {
     fn set_speed(&self, v: f64) {
         self.speed.store(v.to_bits(), Ordering::Relaxed);
     }
+    fn dir(&self) -> PathBuf {
+        self.dir.lock().unwrap().clone()
+    }
     fn path(&self) -> PathBuf {
-        self.dir.join(&*self.file_name.lock().unwrap())
+        self.dir.lock().unwrap().join(&*self.file_name.lock().unwrap())
     }
     /// 下载数据实际写入的文件
     fn write_path(&self) -> PathBuf {
@@ -357,6 +381,7 @@ impl Engine {
             mark_of_the_web: AtomicBool::new(mark_of_the_web),
             ftp_defaults: Mutex::new(ftp_defaults),
             target_registry: crate::TargetRegistry::default(),
+            destination_router: Mutex::new(None),
             tasks: Mutex::new(BTreeMap::new()),
             quiescent: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
@@ -493,7 +518,8 @@ impl Engine {
                 } else {
                     None
                 }),
-                dir: rec.dir,
+                dir: Mutex::new(rec.dir),
+                route_base: Mutex::new(rec.route_base),
                 file_name: Mutex::new(rec.file_name),
                 part_file: AtomicBool::new(rec.part_file),
                 discard: AtomicBool::new(false),
@@ -533,6 +559,12 @@ impl Engine {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.inner.events.subscribe()
+    }
+
+    /// 设置按响应选保存目录的路由，只作用于带 [`AddOptions::route_base`] 且尚未开始下载的任务。
+    /// 没有路由时这些任务留在添加时的暂定目录。
+    pub fn set_destination_router(&self, router: Option<DestinationRouter>) {
+        *self.inner.destination_router.lock().unwrap() = router;
     }
 
     /// 启动时的配置；当前默认连接数请用 [`Self::connections`] 读取。
@@ -707,6 +739,8 @@ impl Engine {
             return Err(Error::InvalidTaskUpdate("文件名必须是单个非空名称，不能包含路径".into()));
         }
         let file_name = opts.file_name.map(|name| sanitize_file_name(&name)).unwrap_or_default();
+        // 名字是调用方定的，目录也就按它定好了，不再按响应改。
+        let route_base = opts.route_base.filter(|_| !user_named);
         let mut tasks = self.inner.tasks.lock().unwrap();
         self.require_admission()?;
         let mut queues = self.inner.queues.lock().unwrap();
@@ -735,6 +769,7 @@ impl Engine {
                     sync_state: Default::default(),
                     ftp_options: ftp_options.clone(),
                     part_file: false,
+                    route_base: route_base.clone(),
                 },
                 queue,
             )?,
@@ -756,7 +791,8 @@ impl Engine {
             ftp_credentials: Mutex::new(ftp_credentials),
             conflict_resolution: Mutex::new(None),
             conflict_target: Mutex::new(None),
-            dir: opts.dir,
+            dir: Mutex::new(opts.dir),
+            route_base: Mutex::new(route_base),
             user_named,
             file_name: Mutex::new(file_name),
             part_file: AtomicBool::new(false),
@@ -986,7 +1022,8 @@ impl Engine {
             ftp_credentials: Mutex::new(credentials),
             conflict_resolution: Mutex::new(None),
             conflict_target: Mutex::new(None),
-            dir: rec.dir,
+            dir: Mutex::new(rec.dir),
+            route_base: Mutex::new(rec.route_base),
             file_name: Mutex::new(rec.file_name),
             part_file: AtomicBool::new(rec.part_file),
             discard: AtomicBool::new(false),
@@ -1052,7 +1089,7 @@ fn snapshot_of(s: &TaskShared) -> TaskSnapshot {
     // 注意：不要在结构体字面量里直接 lock()，临时守卫会活到整个表达式结束，
     // 再调用 path() 去锁同一把锁就会自锁死。先取出来再组装。
     let file_name = s.file_name.lock().unwrap().clone();
-    let path = s.dir.join(&file_name);
+    let path = s.dir.lock().unwrap().join(&file_name);
     let completed_at = *s.completed_at.lock().unwrap();
     let map = s.segments.lock().unwrap();
     TaskSnapshot {
@@ -1084,7 +1121,8 @@ fn record_of(s: &TaskShared) -> TaskRecord {
     TaskRecord {
         id: s.id,
         url: s.url.to_string(),
-        dir: s.dir.clone(),
+        dir: s.dir(),
+        route_base: s.route_base.lock().unwrap().clone(),
         file_name,
         user_named: s.user_named,
         total: s.total(),
@@ -1276,14 +1314,15 @@ async fn run_task(
     let file = match target {
         Some(file) => file,
         None => {
-            std::fs::create_dir_all(&shared.dir)?;
+            let dir = shared.dir();
+            std::fs::create_dir_all(&dir)?;
             let map = shared.segments.lock().unwrap();
             let name = shared.file_name.lock().unwrap();
             if name.contains(['/', '\\']) {
                 return Err(Error::InvalidTaskUpdate("文件名不能包含路径".into()));
             }
             {
-                let path = shared.dir.join(&*name);
+                let path = dir.join(&*name);
                 let file = if shared.part_file.load(Ordering::Relaxed) {
                     match open_resume_file(&part_path(&path)) {
                         // 改名完成、记录落盘前退出：数据已经在目标文件上。

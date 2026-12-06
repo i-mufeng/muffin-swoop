@@ -1,6 +1,7 @@
 //! 可配置分类。规则按顺序匹配；已存在的下载文件不随规则变动而移动。
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use swoop_core::Store;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +164,21 @@ impl Categories {
         }
         self.classify(url, file_name).map(|rule| base.join(rule.directory.trim())).unwrap_or_else(|| base.into())
     }
+    /// 新任务的保存目录和交给引擎的 `route_base`。启用分类且文件名还没定时，目录只是按链接暂定的：
+    /// 引擎探测到真实文件名后在 `base` 下重新归类一次（见 [`router`]）。
+    pub fn placement(&self, base: &Path, url: &str, file_name: Option<&str>) -> (PathBuf, Option<PathBuf>) {
+        let route_base = (self.enabled && file_name.is_none()).then(|| base.to_path_buf());
+        (self.target(base, url, file_name), route_base)
+    }
+}
+
+/// 引擎探测完成后按响应归类。文件名取自 Content-Disposition，缺扩展名时引擎已按 Content-Type 补上。
+/// 每次读取已保存的规则，规则改动对还没开始的任务同样生效；分类关闭时不改目录。
+pub fn router(store: Arc<Store>) -> swoop_core::DestinationRouter {
+    Arc::new(move |input| {
+        let categories = Categories::load(&store);
+        categories.enabled.then(|| categories.target(input.base, input.url.as_str(), Some(input.file_name)))
+    })
 }
 
 #[cfg(test)]
@@ -198,6 +214,30 @@ mod tests {
         );
         rules.enabled = false;
         assert_eq!(rules.target(Path::new("downloads"), "https://a.test/a.zip", None), PathBuf::from("downloads"));
+    }
+    #[test]
+    fn unnamed_links_are_placed_provisionally_and_routed_by_the_probed_name() {
+        let base = Path::new("downloads");
+        let url = url::Url::parse("https://a.test/dl.php?id=1").unwrap();
+        let store = Arc::new(Store::in_memory().unwrap());
+        let route = |file_name: &str| {
+            router(store.clone())(&swoop_core::RouteInput { url: &url, file_name, content_type: None, base })
+        };
+        let mut rules = Categories::default();
+        assert_eq!(rules.placement(base, url.as_str(), None), (base.to_path_buf(), None), "分类关闭时不交给引擎归类");
+        assert_eq!(route("dl.pdf"), None);
+
+        rules.enabled = true;
+        rules.save(&store).unwrap();
+        assert_eq!(rules.placement(base, url.as_str(), None), (base.to_path_buf(), Some(base.to_path_buf())));
+        assert_eq!(route("dl.pdf"), Some(base.join("Documents")));
+        assert_eq!(route("dl.php"), Some(base.to_path_buf()), "没有规则匹配就回到基础目录");
+        // 名字已定的任务直接按名字归类
+        assert_eq!(rules.placement(base, url.as_str(), Some("clip.mp4")), (base.join("Video"), None));
+
+        rules.rules.retain(|rule| rule.directory != "Documents");
+        rules.save(&store).unwrap();
+        assert_eq!(route("dl.pdf"), Some(base.to_path_buf()), "保存后的规则对未开始的任务生效");
     }
     #[test]
     fn rules_survive_reopen_and_bad_rules_fail_before_save() {
