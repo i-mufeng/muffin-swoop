@@ -30,7 +30,6 @@ struct Server {
 }
 impl Server {
     fn start() -> Self {
-        let python = std::env::var("SWOOP_FTP_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
         let mut child = Command::new(fixture_python())
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/auth_server.py"))
             .stdout(Stdio::piped())

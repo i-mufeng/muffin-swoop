@@ -85,9 +85,12 @@ class Proxy(HTTP):
                 msg = base64.b64decode(value[5:]) if value.startswith('NTLM ') else b''
                 kind = struct.unpack_from('<I', msg, 8)[0] if msg[:8] == b'NTLMSSP\0' else 0
                 if kind == 1:
-                    info = struct.pack('<HH', 2, 8) + 'TEST'.encode('utf-16le') + b'\0' * 4
-                    packet = b'NTLMSSP\0' + struct.pack('<IHHII', 2, 0, 0, 48, 0x00888201)
-                    packet += CHALLENGE + b'\0' * 8 + struct.pack('<HHI', len(info), len(info), 48) + info
+                    info = struct.pack('<HH', 2, 8) + 'TEST'.encode('utf-16le') + struct.pack('<HH', 1, 6) + 'SRV'.encode('utf-16le') + struct.pack('<HHQ', 7, 8, 132000000000000000) + b'\0' * 4
+                    # Complete Type 2 (target name, version, target info): Windows SSPI rejects truncated ones.
+                    name = 'TEST'.encode('utf-16le')
+                    packet = b'NTLMSSP\0' + struct.pack('<IHHII', 2, len(name), len(name), 56, 0xE2898215)
+                    packet += CHALLENGE + b'\0' * 8 + struct.pack('<HHI', len(info), len(info), 56 + len(name))
+                    packet += bytes([10, 0, 0x61, 0x58, 0, 0, 0, 15]) + name + info
                     self.respond(407, Proxy_Authenticate='NTLM ' + base64.b64encode(packet).decode())
                     return False
                 if kind == 3:

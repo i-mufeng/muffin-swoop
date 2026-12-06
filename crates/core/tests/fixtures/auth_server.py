@@ -65,9 +65,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 message = base64.b64decode(auth[5:]) if auth.startswith('NTLM ') else b''
                 kind = struct.unpack_from('<I', message, 8)[0] if message[:8] == b'NTLMSSP\0' else 0
                 if kind == 1:
-                    info = struct.pack('<HH', 2, 8) + 'TEST'.encode('utf-16le') + b'\0' * 4
-                    packet = b'NTLMSSP\0' + struct.pack('<IHHII', 2, 0, 0, 48, 0x00888201)
-                    packet += CHALLENGE + b'\0' * 8 + struct.pack('<HHI', len(info), len(info), 48) + info
+                    info = struct.pack('<HH', 2, 8) + 'TEST'.encode('utf-16le') + struct.pack('<HH', 1, 6) + 'SRV'.encode('utf-16le') + struct.pack('<HHQ', 7, 8, 132000000000000000) + b'\0' * 4
+                    # Complete Type 2 (target name, version, target info): Windows SSPI rejects truncated ones.
+                    name = 'TEST'.encode('utf-16le')
+                    packet = b'NTLMSSP\0' + struct.pack('<IHHII', 2, len(name), len(name), 56, 0xE2898215)
+                    packet += CHALLENGE + b'\0' * 8 + struct.pack('<HHI', len(info), len(info), 56 + len(name))
+                    packet += bytes([10, 0, 0x61, 0x58, 0, 0, 0, 15]) + name + info
                     return self.respond(401, WWW_Authenticate='NTLM ' + base64.b64encode(packet).decode())
                 if kind != 3:
                     return self.respond(401, WWW_Authenticate='NTLM')
