@@ -85,7 +85,9 @@ fn same_metadata_after_move(before: &Metadata, after: &Metadata) -> Result<bool,
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if before.file_attributes() != after.file_attributes() {
+        // NTFS sets the archive bit on a file when it is renamed.
+        const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
+        if (before.file_attributes() ^ after.file_attributes()) & !FILE_ATTRIBUTE_ARCHIVE != 0 {
             return Ok(false);
         }
     }
@@ -139,6 +141,150 @@ fn worker_error(_: tokio::task::JoinError) -> MediaError {
     MediaError::Io(std::io::Error::other("媒体文件校验线程失败"))
 }
 
+/// Atomic rename that never replaces an existing destination and leaves the
+/// file's attributes alone.
+#[cfg(windows)]
+fn rename_noclobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (from, to) = (wide(from), wide(to));
+    // Without MOVEFILE_REPLACE_EXISTING an existing destination fails the
+    // call. tempfile's persist would first reset the attributes to NORMAL,
+    // dropping the read-only/hidden state of a file being moved back.
+    // SAFETY: both buffers are NUL-terminated and outlive the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+#[cfg(not(windows))]
+fn rename_noclobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut path = TempPath::try_from_path(from)?;
+    // A failed move must not delete the only copy of the file.
+    path.disable_cleanup(true);
+    path.persist_noclobber(to).map_err(|error| error.error)
+}
+
+/// Deletes the replaced file after the new output is installed.
+fn remove_replaced(path: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        let error = match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => error,
+        };
+        // The replaced file keeps its read-only attribute, which blocks
+        // deletion on Windows.
+        #[cfg(windows)]
+        if error.kind() == ErrorKind::PermissionDenied
+            && let Ok(metadata) = fs::metadata(path)
+            && metadata.permissions().readonly()
+        {
+            let mut permissions = metadata.permissions();
+            // Windows only: this clears FILE_ATTRIBUTE_READONLY, nothing else.
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            if fs::set_permissions(path, permissions).is_ok() && fs::remove_file(path).is_ok() {
+                return Ok(());
+            }
+        }
+        // Scanners and indexers briefly hold a freshly renamed file open.
+        attempt += 1;
+        if attempt == 5 {
+            return Err(error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// Moving the occupant aside needs DELETE access, which Windows refuses while
+/// another program (a player, an editor) holds the file open without sharing
+/// deletion. Find that out before downloading, not after.
+#[cfg(windows)]
+fn check_replaceable(path: &Path) -> Result<(), MediaError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    const SHARE_ALL: u32 = 7;
+    match fs::OpenOptions::new().access_mode(DELETE).share_mode(SHARE_ALL).open(path) {
+        Ok(_) => Ok(()),
+        // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+        Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => Err(MediaError::DestinationBusy),
+        Err(error) if error.kind() == ErrorKind::NotFound => Err(MediaError::DestinationChanged),
+        Err(error) => Err(error.into()),
+    }
+}
+#[cfg(not(windows))]
+fn check_replaceable(_: &Path) -> Result<(), MediaError> {
+    Ok(())
+}
+
+/// `canonicalize` yields verbatim `\\?\C:\…` paths on Windows. They stay the
+/// internal identity, but FFmpeg arguments and paths shown to the user get the
+/// ordinary form whenever it addresses the same file.
+#[cfg(windows)]
+pub(crate) fn display_path(path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.into();
+    };
+    let (Prefix::VerbatimDisk(_), Some(text)) = (prefix.kind(), path.to_str()) else {
+        return path.into();
+    };
+    let reserved = |name: &str| {
+        let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.ends_with(|c: char| c.is_ascii_digit()))
+    };
+    // Long paths and names only the verbatim form can address keep the prefix.
+    let plain = text.len() < 240
+        && components.all(|component| match component {
+            Component::RootDir => true,
+            Component::Normal(name) => {
+                name.to_str().is_some_and(|name| !name.ends_with(['.', ' ']) && !reserved(name))
+            }
+            _ => false,
+        });
+    if plain { PathBuf::from(&text[4..]) } else { path.into() }
+}
+#[cfg(not(windows))]
+pub(crate) fn display_path(path: &Path) -> PathBuf {
+    path.into()
+}
+
+/// The staged FFmpeg output. Deleted unless it is published.
+pub(crate) struct Staged(Option<TempPath>);
+impl Staged {
+    pub fn path(&self) -> &Path {
+        self.0.as_deref().expect("staged output")
+    }
+}
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let Some(path) = self.0.take().and_then(|path| path.keep().ok()) else {
+            return;
+        };
+        if fs::remove_file(&path).is_ok() || !path.exists() {
+            return;
+        }
+        // A killed FFmpeg can still hold its output for a moment on Windows
+        // when the download future is dropped without awaiting the process.
+        // Retry off-thread instead of leaving `.swoop-media-*.part` behind.
+        std::thread::spawn(move || {
+            for _ in 0..50 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if fs::remove_file(&path).is_ok() || !path.exists() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
 /// Owns a recovery *name*, never automatic deletion of the user's file.
 struct RecoveryFile {
     path: PathBuf,
@@ -185,30 +331,27 @@ impl RecoveryFile {
     }
 
     fn restore(self, target: &Path, reason: MediaError) -> MediaError {
-        let Ok(mut path) = TempPath::try_from_path(&self.path) else {
-            return MediaError::RecoveryRequired(self.path);
-        };
-        // Never let a persist failure delete the only copy of the user's file.
-        // A late-arriving target belongs to its writer and is never overwritten.
-        path.disable_cleanup(true);
-        match path.persist_noclobber(target) {
+        // A late-arriving target belongs to its writer and is never
+        // overwritten; a failed move leaves the only copy of the user's file
+        // under its recovery name.
+        match rename_noclobber(&self.path, target) {
             Ok(()) => reason,
-            Err(_) => MediaError::RecoveryRequired(self.path),
+            Err(_) => MediaError::RecoveryRequired(display_path(&self.path)),
         }
     }
 
-    fn finish(self, verified: &Fingerprint, cancel: &CancellationToken) -> Result<(), MediaError> {
-        // Publication is the commit point. A late cancel must not report a
-        // cancelled download after the output was installed. Retain the old
-        // file in that case, or if its identity/write metadata changed.
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        if check_fingerprint(&self.path, verified).is_err() || fs::remove_file(&self.path).is_err()
+    /// Returns the recovery path when the replaced file is still there.
+    /// Publication is the commit point: the output is installed, so a late
+    /// cancel, a retained file whose identity/write metadata changed, or one
+    /// that cannot be deleted is reported, never turned into a failed download.
+    fn finish(self, verified: &Fingerprint, cancel: &CancellationToken) -> Option<PathBuf> {
+        if cancel.is_cancelled()
+            || check_fingerprint(&self.path, verified).is_err()
+            || remove_replaced(&self.path).is_err()
         {
-            return Err(MediaError::RecoveryRequired(self.path));
+            return Some(display_path(&self.path));
         }
-        Ok(())
+        None
     }
 }
 
@@ -235,7 +378,11 @@ impl Publication {
                 canonical_parent.join(requested.file_name().ok_or(MediaError::UnsafeDestination)?);
             let original = match fs::symlink_metadata(&requested) {
                 Ok(_) if !overwrite => return Err(MediaError::DestinationExists),
-                Ok(_) => Some(fingerprint(&requested, &cancel)?),
+                Ok(_) => {
+                    let original = fingerprint(&requested, &cancel)?;
+                    check_replaceable(&requested)?;
+                    Some(original)
+                }
                 Err(error) if error.kind() == ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),
             };
@@ -256,8 +403,17 @@ impl Publication {
         .map_err(worker_error)?
     }
 
-    pub fn parent(&self) -> &Path {
+    fn parent(&self) -> &Path {
         self.target.parent().expect("resolved parent")
+    }
+
+    /// Reserves the file FFmpeg writes, next to the destination.
+    pub fn stage(&self) -> std::io::Result<Staged> {
+        let file = tempfile::Builder::new()
+            .prefix(".swoop-media-")
+            .suffix(".part")
+            .tempfile_in(display_path(self.parent()))?;
+        Ok(Staged(Some(file.into_temp_path())))
     }
 
     fn check_parent(&self) -> Result<(), MediaError> {
@@ -274,11 +430,14 @@ impl Publication {
         Ok(())
     }
 
+    /// Installs the staged output. `Ok(Some(path))` means it is installed and
+    /// the replaced file was kept at `path`.
     pub async fn publish(
         self,
-        temporary: TempPath,
+        mut staged: Staged,
         cancel: CancellationToken,
-    ) -> Result<(), MediaError> {
+    ) -> Result<Option<PathBuf>, MediaError> {
+        let temporary = staged.0.take().expect("staged output");
         // Keep all potentially large hashes off the async runtime. Cancellation
         // is checked every 64 KiB, then immediately before publication.
         tokio::task::spawn_blocking(move || {
@@ -305,7 +464,7 @@ impl Publication {
                     && current.metadata.len() == replacement.metadata.len()
                 {
                     // Identical output is complete without replacing the inode.
-                    return Ok(());
+                    return Ok(None);
                 }
                 // A final path check followed by persist() is insufficient:
                 // another application can atomically save between them. Move
@@ -330,7 +489,7 @@ impl Publication {
                     };
                     return Err(recovery.restore(&self.target, reason));
                 }
-                recovery.finish(&moved, &cancel)?;
+                return Ok(recovery.finish(&moved, &cancel));
             } else {
                 // Authorization never applies to a file that appeared later.
                 check_cancel(&cancel)?;
@@ -342,7 +501,7 @@ impl Publication {
                     }
                 })?;
             }
-            Ok(())
+            Ok(None)
         })
         .await
         .map_err(worker_error)?
@@ -359,6 +518,123 @@ mod tests {
         fs::write(&file, bytes).unwrap();
         file
     }
+    fn staged(dir: &Path, bytes: &[u8]) -> Staged {
+        Staged(Some(stage(dir, bytes)))
+    }
+    fn leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".swoop-media-"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn read_only_originals_are_replaced_without_leaving_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("movie.mp4");
+        fs::write(&target, b"original").unwrap();
+        let mut permissions = fs::metadata(&target).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&target, permissions).unwrap();
+        let publication = Publication::prepare(target.clone(), true, CancellationToken::new()).await.unwrap();
+        let staged = publication.stage().unwrap();
+        fs::write(staged.path(), b"replacement").unwrap();
+        // The installed output is the result; the replaced read-only file is
+        // deleted instead of failing the finished download.
+        assert_eq!(publication.publish(staged, CancellationToken::new()).await.unwrap(), None);
+        assert_eq!(fs::read(&target).unwrap(), b"replacement");
+        assert_eq!(leftovers(dir.path()), Vec::<String>::new());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rollback_keeps_the_original_file_attributes() {
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+            SetFileAttributesW,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("movie.mp4");
+        fs::write(&target, b"original").unwrap();
+        let wide: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
+        let set = |attributes| assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), attributes) }, 0);
+        set(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN);
+        let before = fs::metadata(&target).unwrap().file_attributes();
+        assert_eq!(before, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN);
+        let cancel = CancellationToken::new();
+        let publication = Publication::prepare(target.clone(), true, cancel.clone()).await.unwrap();
+        let recovery = RecoveryFile::take(&target).unwrap();
+        recovery.verify(publication.original.as_ref().unwrap(), &cancel).unwrap();
+        assert!(matches!(recovery.restore(&target, MediaError::Cancelled), MediaError::Cancelled));
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        // Only the archive bit, which NTFS sets on every rename, may differ.
+        assert_eq!(fs::metadata(&target).unwrap().file_attributes() & !FILE_ATTRIBUTE_ARCHIVE, before);
+        assert_eq!(leftovers(dir.path()), Vec::<String>::new());
+        set(FILE_ATTRIBUTE_NORMAL);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_occupied_overwrite_target_is_reported_before_downloading() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("movie.mp4");
+        fs::write(&target, b"original").unwrap();
+        // A player keeps the file open for reading without sharing deletion.
+        let player = fs::OpenOptions::new().read(true).share_mode(1).open(&target).unwrap();
+        assert!(matches!(
+            Publication::prepare(target.clone(), true, CancellationToken::new()).await,
+            Err(MediaError::DestinationBusy)
+        ));
+        drop(player);
+        Publication::prepare(target.clone(), true, CancellationToken::new()).await.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn staged_output_is_removed_once_a_killed_writer_releases_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("movie.mp4");
+        let publication = Publication::prepare(target, false, CancellationToken::new()).await.unwrap();
+        let staged = publication.stage().unwrap();
+        let path = staged.path().to_path_buf();
+        assert!(!path.to_string_lossy().starts_with(r"\\?\"), "FFmpeg receives an ordinary path");
+        // FFmpeg opens its output without sharing deletion.
+        let mut writer = fs::OpenOptions::new();
+        writer.write(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut writer, 1);
+        let writer = writer.open(&path).unwrap();
+        drop(staged);
+        #[cfg(windows)]
+        assert!(path.exists(), "the open handle blocks deletion on Windows");
+        drop(writer);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while path.exists() {
+            assert!(std::time::Instant::now() < deadline, "staged output was left behind");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_paths_are_simplified_only_when_the_plain_form_is_equivalent() {
+        for (verbatim, plain) in [
+            (r"\\?\C:\Users\me\Videos\movie.mp4", r"C:\Users\me\Videos\movie.mp4"),
+            (r"\\?\D:\", r"D:\"),
+            (r"\\?\C:\dir\NUL.txt", r"\\?\C:\dir\NUL.txt"),
+            (r"\\?\C:\dir\com1", r"\\?\C:\dir\com1"),
+            (r"\\?\C:\dir\trailing.", r"\\?\C:\dir\trailing."),
+            (r"\\?\UNC\server\share\movie.mp4", r"\\?\UNC\server\share\movie.mp4"),
+            (r"C:\already\plain.mp4", r"C:\already\plain.mp4"),
+        ] {
+            assert_eq!(display_path(Path::new(verbatim)), Path::new(plain));
+        }
+        let long = format!(r"\\?\C:\{}\movie.mp4", "d".repeat(240));
+        assert_eq!(display_path(Path::new(&long)), Path::new(&long));
+    }
     #[tokio::test]
     async fn explicit_overwrite_is_checked_and_identical_content_preserves_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -373,7 +649,7 @@ mod tests {
             .await
             .unwrap();
         publication
-            .publish(stage(dir.path(), b"original"), CancellationToken::new())
+            .publish(staged(dir.path(), b"original"), CancellationToken::new())
             .await
             .unwrap();
         assert!(same_metadata(&before, &fs::metadata(&target).unwrap()).unwrap());
@@ -381,7 +657,7 @@ mod tests {
             .await
             .unwrap();
         publication
-            .publish(stage(dir.path(), b"replacement"), CancellationToken::new())
+            .publish(staged(dir.path(), b"replacement"), CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(fs::read(target).unwrap(), b"replacement");
@@ -399,7 +675,7 @@ mod tests {
                 .unwrap();
             fs::write(&target, b"user edit").unwrap();
             let result = publication
-                .publish(stage(dir.path(), b"replacement"), CancellationToken::new())
+                .publish(staged(dir.path(), b"replacement"), CancellationToken::new())
                 .await;
             assert!(matches!(
                 result,
@@ -414,7 +690,7 @@ mod tests {
         cancel.cancel();
         assert!(matches!(
             publication
-                .publish(stage(dir.path(), b"replacement"), cancel.clone())
+                .publish(staged(dir.path(), b"replacement"), cancel.clone())
                 .await,
             Err(MediaError::Cancelled)
         ));
@@ -505,7 +781,7 @@ mod tests {
             .persist_noclobber(&target)
             .unwrap();
         cancel.cancel();
-        recovery.finish(&moved, &cancel).unwrap();
+        assert_eq!(recovery.finish(&moved, &cancel), Some(display_path(&recovery_path)));
         assert_eq!(fs::read(target).unwrap(), b"completed");
         assert_eq!(fs::read(recovery_path).unwrap(), b"original");
     }
@@ -527,7 +803,7 @@ mod tests {
             .persist_noclobber(&target)
             .unwrap();
         fs::write(&recovery.path, b"user edited retained file").unwrap();
-        let Err(MediaError::RecoveryRequired(path)) = recovery.finish(&moved, &cancel) else {
+        let Some(path) = recovery.finish(&moved, &cancel) else {
             panic!("changed recovery file must be retained");
         };
         assert_eq!(fs::read(target).unwrap(), b"completed");
@@ -563,7 +839,7 @@ mod tests {
             let user_save = stage(dir.path(), b"user edit");
             tx.send((user_save.to_path_buf(), attempt % 128)).unwrap();
             let result = publication
-                .publish(downloaded, CancellationToken::new())
+                .publish(Staged(Some(downloaded)), CancellationToken::new())
                 .await;
             ack_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(
@@ -572,8 +848,8 @@ mod tests {
                 "external atomic save was lost at attempt {attempt}: {result:?}"
             );
             match result {
-                Ok(()) | Err(MediaError::DestinationChanged) => {}
-                Err(MediaError::RecoveryRequired(path)) => {
+                Ok(None) | Err(MediaError::DestinationChanged) => {}
+                Ok(Some(path)) | Err(MediaError::RecoveryRequired(path)) => {
                     // A blocked rollback must preserve both versions.
                     assert_eq!(fs::read(&path).unwrap(), b"original");
                     fs::remove_file(path).unwrap();
@@ -611,7 +887,7 @@ mod tests {
         fs::create_dir(&parent).unwrap();
         assert!(matches!(
             publication
-                .publish(temporary, CancellationToken::new())
+                .publish(Staged(Some(temporary)), CancellationToken::new())
                 .await,
             Err(MediaError::DestinationChanged)
         ));

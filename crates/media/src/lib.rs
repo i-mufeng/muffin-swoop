@@ -152,6 +152,9 @@ pub struct MediaResult {
     pub destination: PathBuf,
     pub bytes: u64,
     pub info: MediaInfo,
+    /// The overwritten file, when it could not or must not be deleted after
+    /// the new output was installed. The download itself succeeded.
+    pub retained_backup: Option<PathBuf>,
 }
 
 /// Errors intentionally exclude request URLs, header values and FFmpeg stderr.
@@ -207,6 +210,8 @@ pub enum MediaError {
     DestinationExists,
     #[error("目标文件在下载期间发生变化，请重新确认")]
     DestinationChanged,
+    #[error("目标文件被其他程序占用或不可替换，未开始下载")]
+    DestinationBusy,
     #[error("原文件已保留在恢复路径：{0}")]
     RecoveryRequired(PathBuf),
     #[error("目标不是普通文件，不能覆盖目录或符号链接")]
@@ -478,9 +483,7 @@ impl MediaDownloader {
         if info.is_live && request.duration_limit.is_none() {
             return Err(MediaError::LiveRequiresDuration);
         }
-        let parent = publication.parent();
-        let temporary =
-            tempfile::Builder::new().prefix(".swoop-media-").suffix(".part").tempfile_in(parent)?.into_temp_path();
+        let temporary = publication.stage()?;
         // FFmpeg only ever opens loopback capability URLs, so request headers,
         // credentials, proxies and rate limits stay in the controlled transport.
         // MMST is raw TCP: it has no HTTP request headers and cannot be relayed,
@@ -512,7 +515,7 @@ impl MediaDownloader {
         } else if self.transport.has_limits() {
             tracing::warn!("MMST is not relayed; speed limits do not apply to this recording");
         }
-        let mut command = self.command(&request, &info, &plan, format, &temporary);
+        let mut command = self.command(&request, &info, &plan, format, temporary.path());
         let mut progress = MediaProgress::default();
         let outcome = async {
         let mut child = command.spawn().map_err(|_| MediaError::FfmpegUnavailable)?;
@@ -605,7 +608,7 @@ impl MediaDownloader {
         {
             return Err(MediaError::IncompleteRecording);
         }
-        let output = tokio::fs::OpenOptions::new().read(true).write(true).open(&temporary).await?;
+        let output = tokio::fs::OpenOptions::new().read(true).write(true).open(temporary.path()).await?;
         let bytes = output.metadata().await?.len();
         if bytes == 0 {
             return Err(MediaError::EmptyOutput);
@@ -615,9 +618,9 @@ impl MediaDownloader {
         if cancel.is_cancelled() {
             return Err(MediaError::Cancelled);
         }
-        publication.publish(temporary, cancel.clone()).await?;
+        let retained_backup = publication.publish(temporary, cancel.clone()).await?;
         on_event(MediaEvent::Completed { bytes });
-        Ok(MediaResult { destination: request.destination, bytes, info })
+        Ok(MediaResult { destination: request.destination, bytes, info, retained_backup })
     }
 
     fn command(

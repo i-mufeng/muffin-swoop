@@ -179,7 +179,8 @@ struct History {
 
 enum Update {
     Progress(u64, MediaEvent),
-    Finished(u64, Result<u64, MediaError>, bool),
+    /// On success: output size and, when an overwritten file was kept, its path.
+    Finished(u64, Result<(u64, Option<PathBuf>), MediaError>, bool),
 }
 struct DownloadPlan {
     destination: PathBuf,
@@ -547,7 +548,7 @@ impl MediaTasks {
                         },
                     )
                     .await
-                    .map(|r| r.bytes)
+                    .map(|r| (r.bytes, r.retained_backup))
             }
             .await;
             drop(lease);
@@ -829,10 +830,18 @@ impl MediaTasks {
                     if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
                         let name = job.destination.file_name().unwrap_or_default().to_string_lossy().into_owned();
                         match result {
-                            Ok(bytes) => {
+                            Ok((bytes, retained)) => {
                                 job.bytes = bytes;
                                 job.status = MediaStatus::Completed;
-                                notices.push((true, name, String::new(), Some(job.destination.clone())));
+                                // The download is complete; a kept copy of the
+                                // overwritten file is only pointed out.
+                                let kept = retained
+                                    .map(|path| {
+                                        let path = path.display();
+                                        swoop_i18n::trf!("被覆盖的旧文件保留在 {path}")
+                                    })
+                                    .unwrap_or_default();
+                                notices.push((true, name, kept, Some(job.destination.clone())));
                             }
                             // Recovery evidence must remain visible even if cancellation raced publication.
                             Err(error @ MediaError::RecoveryRequired(_)) => {
@@ -1112,6 +1121,36 @@ mod tests {
         restored.update_file_policy(&engine);
         assert!(restored.network_error.is_some());
         assert!(!restored.network_ready);
+    }
+    #[test]
+    fn a_kept_copy_of_the_overwritten_file_does_not_fail_the_finished_download() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join(".swoop-media-recovery-kept.bak");
+        let store = Arc::new(Store::in_memory().unwrap());
+        let mut tasks = MediaTasks::load(rt.handle().clone(), store, TargetRegistry::default());
+        tasks.jobs.push(MediaJob {
+            id: 1,
+            url: "https://example.test/a.m3u8".into(),
+            headers: vec![],
+            destination: dir.path().join("video.mp4"),
+            duration_secs: None,
+            status: MediaStatus::Downloading,
+            bytes: 0,
+            media_seconds: 0,
+            selection: Default::default(),
+            auth_required: false,
+            speed_limit_bps: 0,
+        });
+        tasks.running.insert(1, CancellationToken::new());
+        tasks.tx.send(Update::Finished(1, Ok((4096, Some(kept.clone()))), false)).unwrap();
+        let notices = tasks.poll();
+        assert_eq!(tasks.jobs[0].status, MediaStatus::Completed);
+        assert_eq!(tasks.jobs[0].bytes, 4096);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].0, "the output is installed");
+        assert!(notices[0].2.contains(kept.to_str().unwrap()));
+        assert_eq!(notices[0].3.as_deref(), Some(dir.path().join("video.mp4").as_path()));
     }
     #[test]
     fn recovery_required_survives_cancellation_and_history_reload() {
