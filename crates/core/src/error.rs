@@ -6,7 +6,7 @@ pub enum Error {
     Authentication(String),
     #[error("认证传输失败（libcurl 错误 {0}）")]
     AuthTransport(u32),
-    #[error("FTP 传输失败: {0}")]
+    #[error("{}", crate::ftp::failure_message(.0))]
     Ftp(#[from] swoop_ftp::Error),
     #[error("等待 FTP 认证，请重新输入密码后继续")]
     FtpAuthenticationRequired,

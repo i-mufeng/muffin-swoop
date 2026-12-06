@@ -13,9 +13,22 @@ pub struct FtpEditor {
     pub options: FtpTaskOptions,
     pub username: String,
     pub password: String,
+    /// 下一帧把焦点放到密码框并滚动到它（继续需要登录的任务时）。
+    pub focus_password: bool,
+    /// 连接设置默认展开。
+    pub connection_open: bool,
     ca: String,
     active_address: String,
     bypass: String,
+}
+
+/// 去掉首尾空白，以及资源管理器「复制为路径」带上的一对引号。
+fn pasted_path(text: &str) -> &str {
+    let text = text.trim();
+    ['"', '\'']
+        .into_iter()
+        .find_map(|quote| text.strip_prefix(quote)?.strip_suffix(quote))
+        .map_or(text, str::trim)
 }
 
 impl Default for FtpEditor {
@@ -62,6 +75,8 @@ impl FtpEditor {
             username: options.username.clone().unwrap_or_default(),
             options,
             password: String::new(),
+            focus_password: false,
+            connection_open: false,
             ca,
             active_address,
             bypass,
@@ -79,7 +94,8 @@ impl FtpEditor {
         if url::Url::parse(value).is_ok_and(|url| url.scheme() == "ftps") {
             options.tls = FtpTlsMode::Implicit;
         }
-        options.config.ca_certificate = (!self.ca.trim().is_empty()).then(|| std::path::PathBuf::from(self.ca.trim()));
+        let ca = pasted_path(&self.ca);
+        options.config.ca_certificate = (!ca.is_empty()).then(|| std::path::PathBuf::from(ca));
         if let FtpDataMode::Active(active) = &mut options.config.data_mode {
             active.address = if self.active_address.trim().is_empty() {
                 None
@@ -106,6 +122,7 @@ impl FtpEditor {
             .map(|name| FtpCredentials::new(name, &self.password).map_err(|e| e.to_string()))
             .transpose()?;
         options.validate(value).map_err(|e| e.to_string())?;
+        options.check_ca().map_err(|e| e.to_string())?;
         Ok((options, credentials))
     }
 
@@ -140,34 +157,48 @@ impl FtpEditor {
         engine.set_ftp_defaults(options).map_err(|e| e.to_string())
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, implicit: bool) {
+    /// 返回 true 表示在密码框里按了回车。
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &crate::theme::Palette, implicit: bool) -> bool {
+        let mut submitted = false;
         ui.horizontal(|ui| {
             ui.label(swoop_i18n::tr!("用户名"));
             ui.add(crate::ui::field(&mut self.username).hint_text(swoop_i18n::tr!("留空为匿名")).desired_width(150.0));
             ui.label(swoop_i18n::tr!("密码"));
-            ui.add(crate::ui::field(&mut self.password).password(true).desired_width(130.0));
+            let password = ui.add(crate::ui::field(&mut self.password).password(true).desired_width(130.0));
+            if std::mem::take(&mut self.focus_password) {
+                password.request_focus();
+                password.scroll_to_me(Some(egui::Align::Center));
+            }
+            submitted = password.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         });
-        egui::CollapsingHeader::new(swoop_i18n::tr!("FTP 连接设置")).show(ui, |ui| {
+        egui::CollapsingHeader::new(swoop_i18n::tr!("FTP 连接设置")).default_open(self.connection_open).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("TLS");
                 if implicit {
                     ui.label(swoop_i18n::tr!("隐式 TLS（FTPS）"));
                 } else {
-                    for (mode, label) in [
-                        (FtpTlsMode::Plain, swoop_i18n::tr!("无")),
-                        (FtpTlsMode::Explicit, swoop_i18n::tr!("显式")),
-                        (FtpTlsMode::Implicit, swoop_i18n::tr!("隐式")),
-                    ] {
-                        ui.selectable_value(&mut self.options.tls, mode, label);
-                    }
+                    crate::ui::segmented(
+                        ui,
+                        p,
+                        &mut self.options.tls,
+                        &[
+                            (FtpTlsMode::Plain, swoop_i18n::tr!("无")),
+                            (FtpTlsMode::Explicit, swoop_i18n::tr!("显式")),
+                            (FtpTlsMode::Implicit, swoop_i18n::tr!("隐式")),
+                        ],
+                    );
                 }
             });
             ui.horizontal(|ui| {
                 ui.label(swoop_i18n::tr!("数据连接"));
                 let mut active = matches!(self.options.config.data_mode, FtpDataMode::Active(_));
                 let previous = active;
-                ui.selectable_value(&mut active, false, swoop_i18n::tr!("被动"));
-                ui.selectable_value(&mut active, true, swoop_i18n::tr!("主动"));
+                crate::ui::segmented(
+                    ui,
+                    p,
+                    &mut active,
+                    &[(false, swoop_i18n::tr!("被动")), (true, swoop_i18n::tr!("主动"))],
+                );
                 if previous != active {
                     self.options.config.data_mode =
                         if active { FtpDataMode::Active(ActiveMode::default()) } else { FtpDataMode::Passive };
@@ -202,13 +233,16 @@ impl FtpEditor {
                     FtpProxyPolicy::Custom(_) => 2,
                 };
                 let previous = choice;
-                for (value, label) in [
-                    (0, swoop_i18n::tr!("跟随网络设置")),
-                    (1, swoop_i18n::tr!("直连")),
-                    (2, swoop_i18n::tr!("指定代理")),
-                ] {
-                    ui.selectable_value(&mut choice, value, label);
-                }
+                crate::ui::segmented(
+                    ui,
+                    p,
+                    &mut choice,
+                    &[
+                        (0, swoop_i18n::tr!("跟随网络设置")),
+                        (1, swoop_i18n::tr!("直连")),
+                        (2, swoop_i18n::tr!("指定代理")),
+                    ],
+                );
                 if choice != previous {
                     self.options.proxy = match choice {
                         0 => FtpProxyPolicy::Network,
@@ -265,6 +299,7 @@ impl FtpEditor {
                     .desired_width(f32::INFINITY),
             );
         });
+        submitted
     }
 }
 
@@ -303,5 +338,19 @@ mod tests {
         editor.clear_credentials();
         assert!(editor.password.is_empty());
         assert!(editor.prepare("ftp://one.test/a").unwrap().1.is_none());
+    }
+    #[test]
+    fn pasted_ca_path_loses_its_quotes_and_is_checked_before_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("自定义 CA.pem");
+        std::fs::write(&path, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").unwrap();
+        let mut editor = FtpEditor { ca: format!("  \"{}\" ", path.display()), ..Default::default() };
+        assert_eq!(editor.prepare("ftp://one.test/a").unwrap().0.config.ca_certificate, Some(path.clone()));
+        std::fs::write(&path, "not a certificate").unwrap();
+        assert!(editor.prepare("ftp://one.test/a").unwrap_err().contains("PEM"));
+        editor.ca = "ca.pem".into();
+        assert!(editor.prepare("ftp://one.test/a").is_err());
+        assert_eq!(pasted_path(" 'C:\\a b\\ca.pem' "), "C:\\a b\\ca.pem");
+        assert_eq!(pasted_path("\"unbalanced"), "\"unbalanced");
     }
 }

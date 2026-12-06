@@ -9,9 +9,26 @@ pub struct TaskEditor {
     kib_per_second: u64,
     error: Option<String>,
     ftp: Option<crate::ftp_settings::FtpEditor>,
+    /// 由「继续」打开：登录成功后直接继续下载并关闭。
+    resume_after_login: bool,
 }
 
 impl SwoopApp {
+    /// 继续任务。需要重新登录的 FTP 任务改为打开属性并把焦点放到密码框，回车即登录并继续。
+    pub fn resume_task(&mut self, id: TaskId) -> swoop_core::Result<()> {
+        if self.engine.ftp_auth_required(id).unwrap_or(false) {
+            self.edit_task(id);
+            if let Some(editor) = &mut self.task_editor
+                && let Some(ftp) = &mut editor.ftp
+            {
+                ftp.focus_password = true;
+                editor.resume_after_login = true;
+            }
+            return Ok(());
+        }
+        self.engine.resume(id)
+    }
+
     pub fn edit_task(&mut self, id: TaskId) {
         let Some(task) = self.engine.snapshot_one(id) else {
             return;
@@ -31,6 +48,7 @@ impl SwoopApp {
                         .ok()
                         .flatten()
                         .map(crate::ftp_settings::FtpEditor::from_options),
+                    resume_after_login: false,
                 })
             }
             Err(error) => self.toasts.push_error(swoop_i18n::tr!("读取属性失败"), error.to_string()),
@@ -109,9 +127,9 @@ impl SwoopApp {
                     dialog::group(ui, &p, None, |ui| {
                         dialog::row_stack(ui, &p, "FTP", None, |ui| {
                             ui.add_enabled_ui(editable, |ui| {
-                                ftp.ui(ui, task.url.starts_with("ftps:"));
+                                save_ftp = ftp.ui(ui, &p, task.url.starts_with("ftps:"));
                                 ui.add_space(4.0);
-                                save_ftp =
+                                save_ftp |=
                                     super::ghost_button(ui, &p, swoop_i18n::tr!("应用 FTP 设置与登录")).clicked();
                             });
                         });
@@ -169,6 +187,13 @@ impl SwoopApp {
                     self.engine.configure_ftp_task(editor.id, options, credentials).map_err(|e| e.to_string())
                 });
             match result {
+                Ok(()) if editor.resume_after_login => {
+                    ftp.password.clear();
+                    match self.engine.resume(editor.id) {
+                        Ok(()) => close = true,
+                        Err(error) => editor.error = Some(error.to_string()),
+                    }
+                }
                 Ok(()) => {
                     ftp.password.clear();
                     editor.error = None;

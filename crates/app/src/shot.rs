@@ -35,6 +35,7 @@ pub const VIEWS: &[&str] = &[
     "media",
     "grabber",
     "add",
+    "add-ftp",
     "add-pending",
     "task-window",
     "cards",
@@ -127,6 +128,11 @@ fn open_view(app: &mut SwoopApp, ctx: &egui::Context, view: &str) -> bool {
         "media" => app.media_window.open = true,
         "grabber" => app.grabber.open = true,
         "add" => app.add_dialog.open_with(None),
+        // 带 FTP 登录与连接设置的新建下载
+        "add-ftp" => {
+            app.add_dialog.ftp.connection_open = true;
+            app.add_dialog.open_with(Some("ftp://files.example.test/pub/release.iso".into()));
+        }
         // 浏览器刚交来、还在探测的下载
         "add-pending" => app.add_dialog.begin_from_browser(
             1,

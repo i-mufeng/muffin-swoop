@@ -9,11 +9,13 @@ authors.workspace = true
 
 [dependencies]
 swoop-ftp = { workspace = true }
+# 仅用于把 FTP 传输错误归类成随界面语言显示的提示；该 crate 不含界面代码。
+swoop-i18n = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 reqwest = { workspace = true }
-# 与 reqwest 共用同一个系统代理解析器，供 libcurl 认证通道使用
-hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy-system"] }
+# 与 reqwest 共用同一个系统代理解析器，供 libcurl 认证通道和 FTP 使用
+hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 url = { workspace = true }
 percent-encoding = { workspace = true }
 encoding_rs = "0.8"
@@ -28,6 +30,7 @@ sha2 = "0.10"
 tempfile = "3"
 zeroize = "1"
 curl = { version = "0.4", features = ["ntlm"] }
+http = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
@@ -37,7 +40,7 @@ curl = { version = "0.4", features = ["force-system-lib-on-osx"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security_Credentials", "Win32_System_IO", "Win32_System_Ioctl"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security_Credentials", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Registry"] }
 
 [target.'cfg(windows)'.dependencies.curl]
 version = "0.4"

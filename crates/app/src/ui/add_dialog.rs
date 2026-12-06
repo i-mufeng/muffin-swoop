@@ -419,7 +419,7 @@ impl SwoopApp {
                     let implicit =
                         urls.iter().filter(|url| crate::ftp_settings::is_ftp(url)).all(|url| url.starts_with("ftps:"));
                     ui.vertical(|ui| {
-                        self.add_dialog.ftp.ui(ui, implicit);
+                        self.add_dialog.ftp.ui(ui, &p, implicit);
                         if super::ghost_button(ui, &p, swoop_i18n::tr!("记住连接设置"))
                             .on_hover_text(swoop_i18n::tr!("用户名和密码不保存为默认值"))
                             .clicked()

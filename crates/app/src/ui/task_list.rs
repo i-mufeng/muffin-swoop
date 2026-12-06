@@ -91,7 +91,7 @@ impl SwoopApp {
                 }
                 Err(error) => self.toasts.push_error(swoop_i18n::tr!("暂停失败"), error.to_string()),
             },
-            RowAction::Resume(id) => match self.engine.resume(id) {
+            RowAction::Resume(id) => match self.resume_task(id) {
                 Ok(()) => {
                     self.task_transfer.selected.remove(&id);
                 }

@@ -8,12 +8,15 @@ use std::{
 
 use bytes::Bytes;
 use curl::{
-    easy::{Easy2, Handler, InfoType, WriteError},
+    easy::{Auth, Easy2, Handler, InfoType, WriteError},
     multi::Multi,
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
-use crate::{Error, FtpConfig, FtpMetadata, FtpProxyKind, FtpRequest, FtpTlsMode, Result};
+use crate::{
+    Error, FtpConfig, FtpMetadata, FtpProxyAuth, FtpProxyCredentials, FtpProxyKind, FtpRequest,
+    FtpTlsMode, Result, read_ca_bundle,
+};
 
 mod ffi;
 
@@ -23,6 +26,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(25);
 #[derive(Clone, Debug)]
 pub struct FtpClient {
     config: FtpConfig,
+    proxy_credentials: Option<FtpProxyCredentials>,
 }
 
 impl FtpClient {
@@ -37,7 +41,22 @@ impl FtpClient {
         {
             return Err(Error::UnsupportedBuild);
         }
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            proxy_credentials: None,
+        })
+    }
+
+    /// Login for the configured proxy. Rejected without a proxy, so credentials can never be
+    /// attached to a direct connection.
+    pub fn with_proxy_credentials(mut self, credentials: FtpProxyCredentials) -> Result<Self> {
+        if self.config.proxy.is_none() {
+            return Err(Error::InvalidConfig(
+                "proxy credentials require a configured proxy",
+            ));
+        }
+        self.proxy_credentials = Some(credentials);
+        Ok(self)
     }
 
     pub fn probe(&self, request: FtpRequest) -> Result<Probe> {
@@ -72,9 +91,13 @@ impl FtpClient {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::MissingRuntime)?;
         let signal = Arc::new(Signal::default());
         let worker_signal = signal.clone();
-        let config = self.config.clone();
-        let handle =
-            runtime.spawn_blocking(move || run(config, request, offset, tx, worker_signal));
+        let setup = Setup {
+            config: self.config.clone(),
+            proxy_credentials: self.proxy_credentials.clone(),
+            request,
+            offset,
+        };
+        let handle = runtime.spawn_blocking(move || run(setup, tx, worker_signal));
         Ok(Job {
             signal,
             handle: Some(handle),
@@ -111,7 +134,8 @@ impl Download {
     pub async fn next_chunk(&mut self) -> Option<Bytes> {
         let chunk = self.rx.recv().await;
         self.drained = chunk.is_none();
-        self.job.signal.wake.notify_one();
+        // A freed slot lets the worker resume a transfer paused by a full queue.
+        self.job.signal.notify();
         chunk
     }
 
@@ -137,25 +161,36 @@ impl Download {
 struct Signal {
     cancelled: AtomicBool,
     wake: Condvar,
-    lock: Mutex<()>,
+    /// Set by `notify`, consumed by `wait`: a wakeup sent before the worker starts waiting
+    /// is not lost.
+    woken: Mutex<bool>,
 }
 
 impl Signal {
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        self.wake.notify_one();
+        self.notify();
     }
 
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    fn brief_wait(&self) {
-        if let Ok(guard) = self.lock.lock() {
-            // The predicate and short bound make missed wakeups harmless.
-            let _ = self
-                .wake
-                .wait_timeout_while(guard, POLL_INTERVAL, |_| !self.is_cancelled());
+    fn notify(&self) {
+        if let Ok(mut woken) = self.woken.lock() {
+            *woken = true;
+        }
+        self.wake.notify_one();
+    }
+
+    /// Returns at the next `notify`/`cancel`, or after `timeout`.
+    fn wait(&self, timeout: Duration) {
+        let Ok(guard) = self.woken.lock() else { return };
+        if let Ok((mut woken, _)) = self
+            .wake
+            .wait_timeout_while(guard, timeout, |woken| !*woken && !self.is_cancelled())
+        {
+            *woken = false;
         }
     }
 }
@@ -204,9 +239,29 @@ struct Receiver {
     tx: Option<mpsc::Sender<Bytes>>,
     signal: Arc<Signal>,
     paused: bool,
+    /// The probe's `REST 0` was accepted: libcurl reports it as a synthetic header.
+    accept_ranges: bool,
+    /// Body bytes handed to the consumer queue.
+    delivered: u64,
+}
+
+impl Receiver {
+    fn note_metadata(&mut self, line: &[u8]) {
+        if line
+            .trim_ascii()
+            .eq_ignore_ascii_case(b"accept-ranges: bytes")
+        {
+            self.accept_ranges = true;
+        }
+    }
 }
 
 impl Handler for Receiver {
+    fn header(&mut self, data: &[u8]) -> bool {
+        self.note_metadata(data);
+        true
+    }
+
     fn write(&mut self, data: &[u8]) -> std::result::Result<usize, WriteError> {
         if self.signal.is_cancelled() || data.len() > CHUNK_LIMIT {
             return Ok(0);
@@ -217,12 +272,14 @@ impl Handler for Receiver {
         // FTP NOBODY emits synthetic metadata headers through the write callback.
         // No RETR is sent in this mode, so these bytes can be discarded safely.
         let Some(tx) = &self.tx else {
+            self.note_metadata(data);
             return Ok(data.len());
         };
         // Reserve first so a full queue never allocates or accepts bytes that curl will redeliver.
         match tx.try_reserve() {
             Ok(permit) => {
                 permit.send(Bytes::copy_from_slice(data));
+                self.delivered += data.len() as u64;
                 Ok(data.len())
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -253,25 +310,36 @@ fn multi_error(error: curl::MultiError) -> Error {
     Error::Multi(error.code() as u32)
 }
 
-fn configured_handle(
-    config: &FtpConfig,
+/// Everything one worker needs; credentials stay off the serializable configuration.
+struct Setup {
+    config: FtpConfig,
+    proxy_credentials: Option<FtpProxyCredentials>,
     request: FtpRequest,
     offset: u64,
+}
+
+fn configured_handle(
+    setup: Setup,
     tx: Option<mpsc::Sender<Bytes>>,
     signal: Arc<Signal>,
 ) -> Result<Easy2<Receiver>> {
+    let Setup {
+        config,
+        proxy_credentials,
+        request,
+        offset,
+    } = setup;
+    let config = &config;
     let probe = tx.is_none();
     let mut easy = Easy2::new(Receiver {
         tx,
         signal,
         paused: false,
+        accept_ranges: false,
+        delivered: 0,
     });
-    let url = if request.tls == FtpTlsMode::Implicit && request.url.scheme() == "ftp" {
-        request.url.as_str().replacen("ftp://", "ftps://", 1)
-    } else {
-        request.url.to_string()
-    };
-    easy.url(&url).map_err(transfer_error)?;
+    easy.url(&request.connection_url())
+        .map_err(transfer_error)?;
     easy.progress(true).map_err(transfer_error)?;
     easy.signal(false).map_err(transfer_error)?;
     easy.verbose(false).map_err(transfer_error)?;
@@ -290,17 +358,33 @@ fn configured_handle(
             .map_err(transfer_error)?;
     }
     if let Some(ca) = &config.ca_certificate {
-        easy.cainfo(ca).map_err(transfer_error)?;
-        if config
+        // Read first on every platform: a missing or non-PEM file fails here with a specific
+        // error instead of a TLS failure after connecting.
+        // Read first on every platform: a missing or non-PEM file fails here with a specific
+        // error instead of a TLS failure after connecting.
+        let bundle = read_ca_bundle(ca)?;
+        let https_proxy = config
             .proxy
             .as_ref()
-            .is_some_and(|proxy| proxy.kind == FtpProxyKind::HttpsTunnel)
-        {
-            easy.proxy_cainfo(
-                ca.to_str()
-                    .ok_or(Error::InvalidConfig("HTTPS proxy CA path must be UTF-8"))?,
-            )
-            .map_err(transfer_error)?;
+            .is_some_and(|proxy| proxy.kind == FtpProxyKind::HttpsTunnel);
+        if cfg!(windows) {
+            // The Windows build verifies with Schannel, whose CAINFO loader opens the file
+            // through the ANSI code page: a path outside it (for example a Chinese user name)
+            // fails with CURLE_SSL_CACERT_BADFILE. Hand over the bytes instead.
+            easy.ssl_cainfo_blob(&bundle).map_err(transfer_error)?;
+            if https_proxy {
+                easy.proxy_ssl_cainfo_blob(&bundle)
+                    .map_err(transfer_error)?;
+            }
+        } else {
+            easy.cainfo(ca).map_err(transfer_error)?;
+            if https_proxy {
+                easy.proxy_cainfo(
+                    ca.to_str()
+                        .ok_or(Error::InvalidConfig("HTTPS proxy CA path must be UTF-8"))?,
+                )
+                .map_err(transfer_error)?;
+            }
         }
     }
     easy.fetch_filetime(true).map_err(transfer_error)?;
@@ -343,22 +427,41 @@ fn configured_handle(
         easy.noproxy(&proxy.bypass_hosts.join(","))
             .map_err(transfer_error)?;
         easy.http_proxy_tunnel(true).map_err(transfer_error)?;
+        if let Some(credentials) = &proxy_credentials {
+            // Proxy options only: used for CONNECT / SOCKS5 negotiation, never sent as FTP
+            // USER/PASS and never used for a host on the exclusion list.
+            easy.proxy_username(&credentials.username)
+                .map_err(transfer_error)?;
+            easy.proxy_password(&credentials.password)
+                .map_err(transfer_error)?;
+            if matches!(
+                proxy.kind,
+                FtpProxyKind::HttpTunnel | FtpProxyKind::HttpsTunnel
+            ) {
+                let mut auth = Auth::new();
+                match credentials.auth {
+                    FtpProxyAuth::Basic => auth.basic(true),
+                    FtpProxyAuth::Digest => auth.digest(true),
+                };
+                easy.proxy_auth(&auth).map_err(transfer_error)?;
+            }
+        }
     }
     ffi::configure(&easy, config, request.tls)?;
     Ok(easy)
 }
 
 fn run(
-    config: FtpConfig,
-    request: FtpRequest,
-    offset: u64,
+    setup: Setup,
     tx: Option<mpsc::Sender<Bytes>>,
     signal: Arc<Signal>,
 ) -> Result<FtpMetadata> {
     if signal.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let easy = configured_handle(&config, request, offset, tx, signal.clone())?;
+    let offset = setup.offset;
+    let protected = setup.request.tls != FtpTlsMode::Plain;
+    let easy = configured_handle(setup, tx, signal.clone())?;
     let multi = Multi::new();
     let mut handle = multi.add2(easy).map_err(multi_error)?;
     loop {
@@ -389,17 +492,38 @@ fn run(
             if signal.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            completion.map_err(|error| Error::Transfer {
-                code: error.code(),
-                status,
-            })?;
+            let probe = easy.get_ref().tx.is_none();
+            let mut metadata = ffi::metadata(&easy)?;
+            // After the last body byte libcurl closes the TLS data connection and waits for the
+            // server's close_notify. A server that has already closed answers with a reset, the
+            // unread alert is lost and libcurl fails a finished download with a receive error
+            // before it reads the final reply. Every byte announced by SIZE arrived over the
+            // protected channel, so the body is complete; only this case is accepted.
+            let closing_reset = !probe
+                && protected
+                && metadata.size == Some(easy.get_ref().delivered)
+                && completion
+                    .as_ref()
+                    .is_err_and(|error| error.code() == curl_sys::CURLE_RECV_ERROR);
+            if !closing_reset {
+                completion.map_err(|error| Error::Transfer {
+                    code: error.code(),
+                    status,
+                })?;
+            }
+            if probe {
+                // A metadata probe ends with libcurl's `REST 0` capability query, so the last
+                // reply only says whether the server can resume. A server without REST still
+                // serves a download from offset 0, which never sends REST.
+                metadata.rest_supported = Some(easy.get_ref().accept_ranges || status == 350);
+                return Ok(metadata);
+            }
             if status >= 400 {
                 return Err(Error::Transfer { code: 0, status });
             }
-            let mut metadata = ffi::metadata(&easy)?;
             // libcurl reports the remaining body length after REST. When SIZE says the
             // requested offset is already EOF it skips RETR and retains the original SIZE.
-            if offset > 0 && matches!(status, 226 | 250) {
+            if offset > 0 && (closing_reset || matches!(status, 226 | 250)) {
                 metadata.size = metadata.size.and_then(|size| size.checked_add(offset));
             }
             return Ok(metadata);
@@ -407,7 +531,42 @@ fn run(
         let before = Instant::now();
         multi.wait(&mut [], POLL_INTERVAL).map_err(multi_error)?;
         if before.elapsed() < Duration::from_millis(1) {
-            signal.brief_wait();
+            // libcurl has no socket to wait on (transfer paused by backpressure, or between
+            // connection phases). Sleep until the consumer frees a slot, cancels, or the poll
+            // interval passes.
+            signal.wait(POLL_INTERVAL);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consumer_wakeup_ends_the_backpressure_wait_and_is_not_lost() {
+        let long = Duration::from_secs(20);
+        let signal = Arc::new(Signal::default());
+        let waiter = signal.clone();
+        let start = Instant::now();
+        let thread = std::thread::spawn(move || waiter.wait(long));
+        std::thread::sleep(Duration::from_millis(50));
+        signal.notify();
+        thread.join().unwrap();
+        assert!(start.elapsed() < long / 2, "notify did not end the wait");
+        // The wakeup was consumed: the next wait runs to its timeout.
+        let start = Instant::now();
+        signal.wait(Duration::from_millis(40));
+        assert!(start.elapsed() >= Duration::from_millis(35));
+        // A wakeup sent before the worker waits is kept.
+        signal.notify();
+        let start = Instant::now();
+        signal.wait(long);
+        assert!(start.elapsed() < long / 2);
+        signal.cancel();
+        let start = Instant::now();
+        signal.wait(long);
+        signal.wait(long);
+        assert!(start.elapsed() < long / 2, "cancellation must keep ending waits");
     }
 }

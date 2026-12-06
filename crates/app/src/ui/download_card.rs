@@ -339,7 +339,7 @@ impl SwoopApp {
                     }
                 }
                 CardAction::Resume(id) => {
-                    if let Err(error) = self.engine.resume(id) {
+                    if let Err(error) = self.resume_task(id) {
                         self.toasts.push_error(swoop_i18n::tr!("继续失败"), error.to_string());
                     }
                 }

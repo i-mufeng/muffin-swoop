@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use swoop_core::{
-    AddOptions, Config, Engine, Event, FileConflictPolicy, FtpCredentials, FtpProxyPolicy,
-    FtpTaskOptions, FtpTlsMode, MAIN_QUEUE_ID, NetworkPolicy, ProxyConfig, QuotaPolicy, Store,
-    TaskId, TaskProperties, TaskStatus,
+    AddOptions, AuthSecret, Config, CredentialStorage, Engine, Event, FileConflictPolicy,
+    FtpCredentials, FtpProxyPolicy, FtpTaskOptions, FtpTlsMode, MAIN_QUEUE_ID, NetworkPolicy,
+    ProxyAuthRule, ProxyAuthScheme, ProxyConfig, QuotaPolicy, Store, TaskId, TaskProperties,
+    TaskStatus,
 };
 
 /// 夹具解释器：`SWOOP_FTP_TEST_PYTHON` 优先，否则用文档约定的 target 内 venv（Windows 为 Scripts\python.exe）。
@@ -33,6 +34,8 @@ struct Server {
     root: tempfile::TempDir,
     port: u16,
     proxy: u16,
+    /// 需要登录的 HTTP CONNECT（Basic）与 SOCKS5（用户名/密码）代理。
+    auth_proxies: [u16; 2],
 }
 impl Server {
     fn start(mode: &str) -> Self {
@@ -59,6 +62,8 @@ impl Server {
             root,
             port: ready["port"].as_u64().unwrap() as u16,
             proxy: ready["http_proxy"].as_u64().unwrap() as u16,
+            auth_proxies: ["auth_http_proxy", "auth_socks_proxy"]
+                .map(|name| ready[name].as_u64().unwrap() as u16),
         }
     }
     fn add(&self, dir: &Path, name: &str) -> AddOptions {
@@ -341,7 +346,7 @@ fn credentials_are_session_only_and_restart_never_falls_back_to_anonymous() {
         .unwrap();
     restored.resume(id).unwrap();
     assert!(
-        matches!(terminal(&restored, id), TaskStatus::Failed(message) if !message.contains("server-secret-leak"))
+        matches!(terminal(&restored, id), TaskStatus::Failed(message) if !message.contains("server-secret-leak") && message.contains("用户名或密码"))
     );
     restored
         .set_ftp_credentials(
@@ -471,19 +476,6 @@ fn stopped_queue_keeps_waiters_stopped_and_proxy_policy_is_explicit() {
     completed(&engine, first);
     completed(&engine, second);
     assert!(server.events().contains("http-tunnel"));
-}
-
-#[test]
-fn automatic_system_proxy_is_not_silently_bypassed() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let server = Server::start("plain");
-    let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::new(rt.handle().clone(), Config::default());
-    let id = engine.add(server.add(dir.path(), "payload.bin")).unwrap();
-    assert!(
-        matches!(terminal(&engine, id), TaskStatus::Failed(message) if message.contains("系统代理"))
-    );
-    assert_eq!(server.commands("USER"), 0);
 }
 
 #[test]
@@ -632,10 +624,14 @@ fn task_and_global_limits_apply_to_ftp_chunks() {
     engine
         .set_task_properties(id, TaskProperties::default())
         .unwrap();
+    let remaining = 1024 * 1024 - engine.snapshot_one(id).unwrap().downloaded;
     let start = Instant::now();
     engine.resume(id).unwrap();
     completed(&engine, id);
-    assert!(start.elapsed() >= Duration::from_secs(3));
+    // 续传只下载剩余部分：全局限速 256 KiB/s，空闲后允许一秒的突发额度。
+    let floor = (remaining as f64 / (256.0 * 1024.0) - 1.0).max(0.0) * 0.9;
+    assert!(floor > 1.5, "pause happened too late to observe the limit");
+    assert!(start.elapsed() >= Duration::from_secs_f64(floor));
     assert_eq!(
         std::fs::read(dir.path().join("payload.bin")).unwrap(),
         server.body()
@@ -643,7 +639,7 @@ fn task_and_global_limits_apply_to_ftp_chunks() {
 }
 
 #[test]
-fn transient_final_failure_retries_from_zero_and_bills_repeated_writes() {
+fn transient_final_failure_resumes_after_verifying_the_overlap() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let server = Server::start("plain");
     let dir = tempfile::tempdir().unwrap();
@@ -660,13 +656,293 @@ fn transient_final_failure_retries_from_zero_and_bills_repeated_writes() {
         .add(server.add(dir.path(), "retry-once.bin"))
         .unwrap();
     completed(&engine, id);
+    // 第一次传完全部字节但最终响应失败；重试只回读重叠区确认本地内容，不重写、不重复计费。
     assert_eq!(server.commands("RETR"), 2);
-    assert_eq!(server.commands("REST-nonzero"), 0);
-    assert_eq!(engine.quota().used_bytes, 2 * 1024 * 1024);
+    assert_eq!(server.commands("REST-nonzero"), 1);
+    assert_eq!(engine.quota().used_bytes, 1024 * 1024);
     assert_eq!(
         std::fs::read(dir.path().join("retry-once.bin")).unwrap(),
         server.body()
     );
+}
+
+#[test]
+fn changing_the_address_keeps_tls_port_and_saved_defaults_consistent() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&rt);
+    engine.stop_queue(MAIN_QUEUE_ID).unwrap();
+    let add = |url: &str, name: &str| AddOptions {
+        url: url.into(),
+        dir: dir.path().into(),
+        file_name: Some(name.into()),
+        ..Default::default()
+    };
+    let tls = |id| engine.ftp_task_options(id).unwrap().unwrap().tls;
+    // ftps:// 带来的隐式 TLS 随地址改回 ftp:// 而取消；手动选择的显式 TLS 保留。
+    let id = engine.add(add("ftps://127.0.0.1:1/a.bin", "a.bin")).unwrap();
+    assert_eq!(tls(id), FtpTlsMode::Implicit);
+    engine.update_task_url(id, "ftp://127.0.0.1:1/a.bin", None).unwrap();
+    assert_eq!(tls(id), FtpTlsMode::Plain);
+    let mut options = engine.ftp_task_options(id).unwrap().unwrap();
+    options.tls = FtpTlsMode::Explicit;
+    engine.configure_ftp_task(id, options, None).unwrap();
+    engine.update_task_url(id, "ftp://127.0.0.1:2/a.bin", None).unwrap();
+    assert_eq!(tls(id), FtpTlsMode::Explicit);
+    // HTTP 任务改成 FTP 地址：采用已保存的 FTP 默认配置（这里是直连），而不是库默认值。
+    let id = engine.add(add("http://127.0.0.1:1/b.bin", "b.bin")).unwrap();
+    engine.update_task_url(id, "ftp://127.0.0.1:1/b.bin", None).unwrap();
+    assert_eq!(
+        engine.ftp_task_options(id).unwrap().unwrap().proxy,
+        FtpProxyPolicy::Direct
+    );
+    // 隐式 TLS 写明的 :21 不会被换成 990。
+    let implicit = FtpTaskOptions {
+        tls: FtpTlsMode::Implicit,
+        proxy: FtpProxyPolicy::Direct,
+        ..Default::default()
+    };
+    for (written, stored) in [
+        ("ftp://127.0.0.1:21/c.bin", "ftps://127.0.0.1:21/c.bin"),
+        ("ftp://127.0.0.1/d.bin", "ftps://127.0.0.1/d.bin"),
+    ] {
+        let name = stored.rsplit('/').next().unwrap();
+        let id = engine
+            .enqueue_ftp(add(written, name), MAIN_QUEUE_ID, implicit.clone(), None)
+            .unwrap();
+        assert_eq!(engine.snapshot_one(id).unwrap().url, stored);
+    }
+}
+
+/// 用配额把任务停在 `written` 字节处并暂停，返回任务与部分文件路径。
+fn paused_at(engine: &Engine, server: &Server, dir: &Path, written: u64) -> TaskId {
+    engine
+        .set_quota_policy(QuotaPolicy {
+            max_bytes: written,
+            window_secs: 3600,
+        })
+        .unwrap();
+    let id = engine.add(server.add(dir, "payload.bin")).unwrap();
+    wait_until(|| engine.quota().waiting);
+    pause(engine, id);
+    assert_eq!(engine.snapshot_one(id).unwrap().downloaded, written);
+    engine.set_quota_policy(QuotaPolicy::default()).unwrap();
+    id
+}
+
+fn rewrite_keeping_mtime(path: &Path, content: &[u8]) {
+    let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+    std::fs::write(path, content).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+}
+
+#[test]
+fn paused_download_resumes_with_rest_after_overlap_verification_and_bills_written_bytes_only() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("swoop.db");
+    let server = Server::start("plain");
+    let written = 256 * 1024;
+    let id = {
+        let engine = Engine::with_store(
+            rt.handle().clone(),
+            Config::default(),
+            Arc::new(Store::open(&db).unwrap()),
+        );
+        engine.load(false).unwrap();
+        engine.set_ftp_defaults(server.options()).unwrap();
+        let id = paused_at(&engine, &server, dir.path(), written);
+        // 同一会话内继续：REST 回退重叠区，校验后只写剩余字节。
+        engine
+            .set_quota_policy(QuotaPolicy {
+                max_bytes: 512 * 1024,
+                window_secs: 3600,
+            })
+            .unwrap();
+        engine.resume(id).unwrap();
+        wait_until(|| engine.quota().waiting);
+        pause(&engine, id);
+        assert_eq!(engine.snapshot_one(id).unwrap().downloaded, 512 * 1024);
+        assert_eq!(server.commands("REST-nonzero"), 1);
+        id
+    };
+    // 重启应用后继续：进度来自 SQLite，仍先校验再续传。
+    let engine = Engine::with_store(
+        rt.handle().clone(),
+        Config::default(),
+        Arc::new(Store::open(&db).unwrap()),
+    );
+    engine.load(false).unwrap();
+    engine.set_quota_policy(QuotaPolicy::default()).unwrap();
+    engine.start_queue(MAIN_QUEUE_ID).unwrap();
+    engine.resume(id).unwrap();
+    completed(&engine, id);
+    assert_eq!(
+        std::fs::read(dir.path().join("payload.bin")).unwrap(),
+        server.body()
+    );
+    assert_eq!(server.commands("REST-nonzero"), 2);
+    assert_eq!(server.commands("RETR"), 3);
+    // 重叠区只用于比对，不落盘也不计费。
+    assert_eq!(engine.quota().used_bytes, 1024 * 1024);
+}
+
+#[test]
+fn changed_remote_content_or_mtime_restarts_from_zero() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let written = 256 * 1024;
+    // 大小与 MDTM 都没变、内容变了：重叠字节对不上，放弃续传。
+    {
+        let server = Server::start("plain");
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&rt);
+        let id = paused_at(&engine, &server, dir.path(), written);
+        let new = vec![99; 1024 * 1024];
+        rewrite_keeping_mtime(&server.root.path().join("payload.bin"), &new);
+        engine.resume(id).unwrap();
+        completed(&engine, id);
+        assert_eq!(std::fs::read(dir.path().join("payload.bin")).unwrap(), new);
+        assert_eq!(server.commands("REST-nonzero"), 1);
+        assert_eq!(engine.quota().used_bytes, written + 1024 * 1024);
+    }
+    // MDTM 变了：不发 REST，直接从头下载。
+    {
+        let server = Server::start("plain");
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&rt);
+        let id = paused_at(&engine, &server, dir.path(), written);
+        let remote = server.root.path().join("payload.bin");
+        std::fs::File::options()
+            .write(true)
+            .open(&remote)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)),
+            )
+            .unwrap();
+        engine.resume(id).unwrap();
+        completed(&engine, id);
+        assert_eq!(
+            std::fs::read(dir.path().join("payload.bin")).unwrap(),
+            server.body()
+        );
+        assert_eq!(server.commands("REST-nonzero"), 0);
+        assert_eq!(engine.quota().used_bytes, written + 1024 * 1024);
+    }
+}
+
+#[test]
+fn servers_without_rest_download_and_restart_from_zero() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // no-rest：探测已知不支持，不尝试 REST；rest-zero-only：探测通过但真实偏移被拒，回退重下。
+    for (mode, attempts) in [("no-rest", 0), ("rest-zero-only", 1)] {
+        let server = Server::start(mode);
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&rt);
+        let id = paused_at(&engine, &server, dir.path(), 256 * 1024);
+        engine.resume(id).unwrap();
+        completed(&engine, id);
+        assert_eq!(
+            std::fs::read(dir.path().join("payload.bin")).unwrap(),
+            server.body(),
+            "{mode}"
+        );
+        assert_eq!(server.commands("REST-nonzero"), attempts, "{mode}");
+        assert_eq!(server.commands("RETR"), 2, "{mode}");
+    }
+}
+
+#[test]
+fn transfer_dropped_midway_resumes_within_the_same_run() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = Server::start("plain");
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&rt);
+    engine
+        .set_network_policy(NetworkPolicy {
+            retries: 1,
+            retry_delay_ms: 1,
+            retry_max_delay_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let id = engine.add(server.add(dir.path(), "drop-once.bin")).unwrap();
+    completed(&engine, id);
+    assert_eq!(
+        std::fs::read(dir.path().join("drop-once.bin")).unwrap(),
+        server.body()
+    );
+    assert_eq!(server.commands("REST-nonzero"), 1);
+    assert_eq!(engine.quota().used_bytes, 1024 * 1024);
+}
+
+#[test]
+fn inherited_proxy_account_reaches_the_proxy_and_never_the_ftp_server() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = Server::start("plain");
+    let engine = engine(&rt);
+    for (index, (scheme, endpoint)) in [
+        (ProxyAuthScheme::Basic, format!("http://127.0.0.1:{}", server.auth_proxies[0])),
+        (ProxyAuthScheme::Socks5, format!("socks5://127.0.0.1:{}", server.auth_proxies[1])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = |password_storage| NetworkPolicy {
+            proxy: Some(ProxyConfig {
+                url: endpoint.clone(),
+                bypass: vec![],
+            }),
+            proxy_auth: Some(
+                ProxyAuthRule::new(&endpoint, scheme, "fixture-proxy-user".into(), password_storage).unwrap(),
+            ),
+            retries: 0,
+            use_system_proxy: false,
+            ..Default::default()
+        };
+        let secret = |password: &str| Some(AuthSecret::new(password.into()).unwrap());
+        let mut options = server.options();
+        options.proxy = FtpProxyPolicy::Network;
+        let accepted = server.commands("proxy-auth-accepted");
+        engine
+            .save_network_policy(policy(CredentialStorage::Session), secret("incorrect-proxy-password"))
+            .unwrap();
+        let name = format!("wrong-{index}.bin");
+        let mut add = server.add(dir.path(), "payload.bin");
+        add.file_name = Some(name);
+        let id = engine
+            .enqueue_ftp(add, MAIN_QUEUE_ID, options.clone(), None)
+            .unwrap();
+        let TaskStatus::Failed(message) = terminal(&engine, id) else {
+            panic!("wrong proxy password was accepted")
+        };
+        assert!(!message.contains("proxy-password"));
+        assert_eq!(server.commands("proxy-auth-accepted"), accepted);
+        engine
+            .save_network_policy(policy(CredentialStorage::Session), secret("fixture-proxy-password"))
+            .unwrap();
+        let mut add = server.add(dir.path(), "payload.bin");
+        add.file_name = Some(format!("right-{index}.bin"));
+        let id = engine
+            .enqueue_ftp(add, MAIN_QUEUE_ID, options, None)
+            .unwrap();
+        completed(&engine, id);
+        assert_eq!(
+            std::fs::read(dir.path().join(format!("right-{index}.bin"))).unwrap(),
+            server.body()
+        );
+        // 控制连接与数据连接都经过认证代理。
+        assert!(server.commands("proxy-auth-accepted") >= accepted + 2);
+    }
+    assert!(server.commands("proxy-auth-rejected") >= 2);
+    assert_eq!(server.commands("forbidden-at-origin"), 0);
 }
 
 #[test]

@@ -293,12 +293,15 @@ async fn failed_database_commit_preserves_network_and_removes_prepared_secret() 
     assert!(!json.contains("secret-marker"));
 }
 #[tokio::test]
-async fn ftp_inherited_authenticated_proxy_is_explicitly_rejected() {
+async fn ftp_inherits_basic_proxy_accounts_and_explicitly_rejects_ntlm() {
     let server = Server::start();
     let engine = engine(None);
+    // Basic 账号被 FTP 接受：失败只来自无法到达的目标，而不是配置被拒。
     engine.save_network_policy(server.policy("basic", CredentialStorage::Session), secret("Password")).unwrap();
+    assert!(matches!(engine.probe_url("ftp://127.0.0.1:1/file", &[]).await, Err(Error::Ftp(_))));
+    engine.save_network_policy(server.policy("ntlm", CredentialStorage::Session), secret("Password")).unwrap();
     assert!(
-        matches!(engine.probe_url("ftp://127.0.0.1:1/file", &[]).await, Err(Error::InvalidNetwork(message)) if message.contains("FTP 暂不支持继承代理账号"))
+        matches!(engine.probe_url("ftp://127.0.0.1:1/file", &[]).await, Err(Error::InvalidNetwork(message)) if message.contains("NTLM"))
     );
 }
 

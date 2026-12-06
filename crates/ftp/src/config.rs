@@ -1,7 +1,11 @@
-use std::{fmt, net::IpAddr, path::PathBuf};
+use std::{
+    fmt,
+    net::IpAddr,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
-use url::Url;
+use url::{Position, Url};
 
 use crate::{Error, Result};
 
@@ -139,6 +143,71 @@ impl FtpConfig {
     }
 }
 
+/// Largest private trust bundle accepted; a full public root store is well below 1 MiB.
+const CA_BUNDLE_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// Reads a PEM trust bundle so a bad path fails before any connection with a specific error.
+/// The path is opened by Rust: libcurl's own `fopen` uses the ANSI code page on Windows and
+/// cannot open paths with characters outside it.
+pub fn read_ca_bundle(path: &Path) -> Result<Vec<u8>> {
+    let metadata = std::fs::metadata(path).map_err(|_| Error::CaUnreadable)?;
+    if !metadata.is_file() || metadata.len() > CA_BUNDLE_LIMIT {
+        return Err(Error::CaUnreadable);
+    }
+    let bundle = std::fs::read(path).map_err(|_| Error::CaUnreadable)?;
+    let contains = |marker: &[u8]| bundle.windows(marker.len()).any(|part| part == marker);
+    if !contains(b"-----BEGIN CERTIFICATE-----") || !contains(b"-----END CERTIFICATE-----") {
+        return Err(Error::CaInvalid);
+    }
+    Ok(bundle)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FtpProxyAuth {
+    #[default]
+    Basic,
+    Digest,
+}
+
+/// Proxy login for the configured proxy only. It is handed to libcurl's proxy options, which
+/// use it in the CONNECT / SOCKS5 handshake and never on the FTP control or data stream.
+/// No serialization implementation; `auth` is ignored by SOCKS5 proxies.
+#[derive(Clone)]
+pub struct FtpProxyCredentials {
+    pub(crate) username: String,
+    pub(crate) password: String,
+    pub(crate) auth: FtpProxyAuth,
+}
+
+impl FtpProxyCredentials {
+    pub fn new(
+        username: impl Into<String>,
+        password: impl Into<String>,
+        auth: FtpProxyAuth,
+    ) -> Result<Self> {
+        let username = username.into();
+        let password = password.into();
+        if username.is_empty()
+            || [&username, &password]
+                .into_iter()
+                .any(|value| value.contains(['\0', '\r', '\n']))
+        {
+            return Err(Error::InvalidCredentials);
+        }
+        Ok(Self {
+            username,
+            password,
+            auth,
+        })
+    }
+}
+
+impl fmt::Debug for FtpProxyCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FtpProxyCredentials([redacted])")
+    }
+}
+
 /// Credentials are independent of URLs and have no serialization implementation.
 #[derive(Clone)]
 pub struct FtpCredentials {
@@ -176,6 +245,20 @@ pub struct FtpRequest {
     pub(crate) url: Url,
     pub(crate) tls: FtpTlsMode,
     pub(crate) credentials: Option<FtpCredentials>,
+    /// `ftp://host:21/…` was written with its port. The parsed URL drops a scheme-default
+    /// port, so it is remembered here for implicit TLS, whose own default is 990.
+    explicit_default_port: bool,
+}
+
+/// The port as written in the address text, before URL normalization.
+fn written_port(value: &str) -> Option<u16> {
+    let rest = value.trim().split_once("://")?.1;
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let after_host = match authority.rfind(']') {
+        Some(end) => &authority[end + 1..],
+        None => authority,
+    };
+    after_host.rsplit_once(':')?.1.parse().ok()
 }
 
 impl FtpRequest {
@@ -216,11 +299,34 @@ impl FtpRequest {
         } else {
             FtpTlsMode::Plain
         };
+        let explicit_default_port =
+            url.scheme() == "ftp" && url.port().is_none() && written_port(value) == Some(21);
         Ok(Self {
             url,
             tls,
             credentials: None,
+            explicit_default_port,
         })
+    }
+
+    /// The address libcurl connects to. Implicit TLS on an `ftp://` address is expressed as
+    /// `ftps://`: a port written in the address is kept (including `:21`), otherwise the
+    /// implicit default 990 applies. Callers that persist a normalized URL can store this
+    /// form to keep an explicitly written `:21`.
+    pub fn connection_url(&self) -> String {
+        if self.tls != FtpTlsMode::Implicit || self.url.scheme() != "ftp" {
+            return self.url.to_string();
+        }
+        let host = &self.url[Position::BeforeHost..Position::AfterHost];
+        let rest = &self.url[Position::BeforePath..];
+        let port = self
+            .url
+            .port()
+            .or(self.explicit_default_port.then_some(21));
+        match port {
+            Some(port) => format!("ftps://{host}:{port}{rest}"),
+            None => format!("ftps://{host}{rest}"),
+        }
     }
 
     pub fn with_credentials(mut self, credentials: FtpCredentials) -> Self {
@@ -279,8 +385,53 @@ mod tests {
         let request = FtpRequest::new("ftp://localhost/secret-path")
             .unwrap()
             .with_credentials(credentials.clone());
-        let text = format!("{credentials:?} {request:?}");
+        let proxy =
+            FtpProxyCredentials::new("secret-proxy-user", "secret-proxy", FtpProxyAuth::Digest)
+                .unwrap();
+        let text = format!("{credentials:?} {request:?} {proxy:?}");
         assert!(!text.contains("secret"));
+        assert!(FtpProxyCredentials::new("", "password", FtpProxyAuth::Basic).is_err());
+        assert!(FtpProxyCredentials::new("user", "a\r\nb", FtpProxyAuth::Basic).is_err());
+    }
+
+    #[test]
+    fn implicit_tls_keeps_a_written_port_and_defaults_to_990() {
+        let url = |value: &str, tls| {
+            FtpRequest::new(value)
+                .unwrap()
+                .with_tls(tls)
+                .unwrap()
+                .connection_url()
+        };
+        for (value, expected) in [
+            ("ftp://host.test/a%20b", "ftps://host.test/a%20b"),
+            ("ftp://host.test:21/a", "ftps://host.test:21/a"),
+            ("ftp://host.test:2121/a", "ftps://host.test:2121/a"),
+            ("ftp://[::1]:21/a", "ftps://[::1]:21/a"),
+            ("ftp://[::1]/a", "ftps://[::1]/a"),
+            ("ftps://host.test/a", "ftps://host.test/a"),
+            ("ftps://host.test:21/a", "ftps://host.test:21/a"),
+        ] {
+            assert_eq!(url(value, FtpTlsMode::Implicit), expected);
+        }
+        for tls in [FtpTlsMode::Plain, FtpTlsMode::Explicit] {
+            assert_eq!(url("ftp://host.test:21/a", tls), "ftp://host.test/a");
+        }
+    }
+
+    #[test]
+    fn ca_bundle_is_read_by_path_and_rejects_missing_or_non_pem_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("证书 é");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("ca.pem");
+        assert_eq!(read_ca_bundle(&path).unwrap_err(), Error::CaUnreadable);
+        assert_eq!(read_ca_bundle(&folder).unwrap_err(), Error::CaUnreadable);
+        std::fs::write(&path, b"not a certificate").unwrap();
+        assert_eq!(read_ca_bundle(&path).unwrap_err(), Error::CaInvalid);
+        let pem = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        std::fs::write(&path, pem).unwrap();
+        assert_eq!(read_ca_bundle(&path).unwrap(), pem);
     }
 
     #[test]
