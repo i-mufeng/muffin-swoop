@@ -418,6 +418,49 @@ async fn css_resume_uses_saved_stylesheets_and_enforces_robots_extension_and_ori
 }
 
 #[tokio::test]
+async fn undeclared_stylesheets_inherit_the_referring_encoding() {
+    let gbk = |text: &str| encoding_rs::GBK.encode(text).0.into_owned();
+    let server = serve(HashMap::from([
+        (
+            "/".into(),
+            Reply::data(
+                "text/html; charset=gbk",
+                &gbk(r#"<link rel="stylesheet" href="/site.css"><p>中文</p>"#),
+            ),
+        ),
+        (
+            "/site.css".into(),
+            Reply::data(
+                "text/css",
+                &gbk("@import '/nested.css'; /* 站点 */ .a{background:url('/a.png')}"),
+            ),
+        ),
+        (
+            "/nested.css".into(),
+            Reply::data("text/css", &gbk("/* 嵌套 */ .b{color:red}")),
+        ),
+        ("/a.png".into(), Reply::data("image/png", b"a")),
+    ]))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let result = Grabber::create(config(&server, dir.path()))
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.failed(), 0, "{:?}", result.pages);
+    assert_eq!(result.downloaded(), 4);
+    let css = std::fs::read_dir(result.mirror_dir.unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "css"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect::<Vec<_>>();
+    assert!(css.iter().any(|text| text.contains("站点")), "{css:?}");
+    assert!(css.iter().any(|text| text.contains("嵌套")), "{css:?}");
+}
+
+#[tokio::test]
 async fn declared_legacy_encodings_produce_utf8_mirrors_and_survive_resume() {
     let html = r#"<meta charset="utf-8"><title>中文页面</title><img src="/图.png"><a href="/meta">café</a><a href="/bad">bad</a><link rel="stylesheet" href="/legacy.css">"#;
     let (html, _, errors) = encoding_rs::GBK.encode(html);

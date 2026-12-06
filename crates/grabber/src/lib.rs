@@ -284,6 +284,10 @@ pub struct PageRecord {
     /// 已确认的 HTML/CSS 原始字符集；旧项目默认为重新检查声明。
     #[serde(default)]
     pub encoding: Option<String>,
+    /// Encoding of the page or stylesheet that first referenced this entry. A
+    /// stylesheet without a BOM, HTTP charset or @charset is read with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referrer_encoding: Option<String>,
     pub bytes: u64,
     /// 项目私有对象名，仅哈希字符；不接受网页文件名作为本地路径。
     pub object: Option<String>,
@@ -645,13 +649,15 @@ impl Grabber {
             }
             let bytes = verified_object(&self.private(), &page)?;
             let kind = text_kind(&page).expect("filtered text resource");
-            let (text, _) = resource_text(kind, &bytes, page.encoding.as_deref(), context.config.max_file_bytes)
-                .map_err(Error::Project)?;
+            let (text, encoding) =
+                resource_text(kind, &bytes, page.encoding.as_deref(), None, context.config.max_file_bytes)
+                    .map_err(Error::Project)?;
             self.discover(
                 &text,
                 &canonical(page.final_url.as_deref().unwrap_or(&page.url)).map_err(Error::Project)?,
                 page.depth,
                 kind,
+                &encoding,
                 &context,
             )?;
         }
@@ -739,22 +745,33 @@ impl Grabber {
         if is_text_resource(page) {
             let kind = text_kind(page).expect("filtered text resource");
             let max = context.config.max_file_bytes;
-            let (text, encoding) = match resource_text(kind, &fetched.body, fetched.charset.as_deref(), max) {
+            let referrer = page.referrer_encoding.as_deref();
+            let (text, encoding) = match resource_text(kind, &fetched.body, fetched.charset.as_deref(), referrer, max)
+            {
                 Ok(decoded) => decoded,
                 Err(error) => {
                     page.state = PageState::Failed(error);
                     return Ok(());
                 }
             };
-            page.encoding = Some(encoding);
-            if let Err(error) = self.discover(&text, &fetched.url, depth, kind, context) {
+            page.encoding = Some(encoding.clone());
+            if let Err(error) = self.discover(&text, &fetched.url, depth, kind, &encoding, context) {
                 self.state.pages[index].state = PageState::Failed(error.to_string());
             }
         }
         Ok(())
     }
 
-    fn discover(&mut self, text: &str, page_url: &Url, depth: u32, kind: TextKind, context: &Context) -> Result<()> {
+    /// `encoding`: what `text` was decoded with, inherited by stylesheets it references.
+    fn discover(
+        &mut self,
+        text: &str,
+        page_url: &Url,
+        depth: u32,
+        kind: TextKind,
+        encoding: &str,
+        context: &Context,
+    ) -> Result<()> {
         let links = match kind {
             TextKind::Html | TextKind::Svg => {
                 html::links(text, page_url, &context.config.capture).map_err(Error::Project)?
@@ -766,7 +783,8 @@ impl Grabber {
             }
             TextKind::Sitemap => vec![],
         };
-        self.add_links(links, depth, context);
+        let referrer = matches!(kind, TextKind::Html | TextKind::Svg | TextKind::Css).then_some(encoding);
+        self.add_links(links, depth, referrer, context);
         Ok(())
     }
 
@@ -785,10 +803,10 @@ impl Grabber {
             sitemaps.push(default);
         }
         let links = sitemaps.into_iter().map(|url| html::Link { url, page: false, manifest: false, sitemap: true });
-        self.add_links(links.collect(), 0, context);
+        self.add_links(links.collect(), 0, None, context);
     }
 
-    fn add_links(&mut self, links: Vec<html::Link>, depth: u32, context: &Context) {
+    fn add_links(&mut self, links: Vec<html::Link>, depth: u32, referrer: Option<&str>, context: &Context) {
         for link in links {
             let depth = depth.saturating_add(u32::from(link.page));
             let Ok(url) = canonical(link.url.as_str()) else {
@@ -809,6 +827,9 @@ impl Grabber {
                 page.depth = page.depth.min(depth);
                 page.manifest |= link.manifest;
                 page.sitemap |= link.sitemap;
+                if page.referrer_encoding.is_none() && page.state == PageState::Pending {
+                    page.referrer_encoding = referrer.map(str::to_owned);
+                }
                 continue;
             }
             if self.state.pages.len() >= context.config.max_pages {
@@ -822,6 +843,7 @@ impl Grabber {
             let mut record = pending(url, depth);
             record.manifest = link.manifest;
             record.sitemap = link.sitemap;
+            record.referrer_encoding = referrer.map(str::to_owned);
             self.state.pages.push(record);
         }
     }
@@ -933,7 +955,7 @@ impl Grabber {
                 let kind = text_kind(page).expect("filtered text resource");
                 let html = kind == TextKind::Html;
                 let (text, _) =
-                    text_encoding::decode(&bytes, page.encoding.as_deref(), html).map_err(Error::Project)?;
+                    text_encoding::decode(&bytes, page.encoding.as_deref(), html, None).map_err(Error::Project)?;
                 let url = canonical(page.final_url.as_deref().unwrap_or(&page.url)).map_err(Error::Project)?;
                 let rewritten = match kind {
                     TextKind::Html | TextKind::Svg => {
@@ -1011,6 +1033,7 @@ fn pending(url: Url, depth: u32) -> PageRecord {
         final_url: None,
         content_type: None,
         encoding: None,
+        referrer_encoding: None,
         bytes: 0,
         object: None,
         sha256: None,
@@ -1072,11 +1095,13 @@ fn resource_text(
     kind: TextKind,
     bytes: &[u8],
     charset: Option<&str>,
+    referrer: Option<&str>,
     max: u64,
 ) -> std::result::Result<(String, String), String> {
     match kind {
         TextKind::Sitemap => sitemap::text(bytes, max).map(|text| (text, "UTF-8".into())),
-        kind => text_encoding::decode(bytes, charset, kind == TextKind::Html),
+        TextKind::Css => text_encoding::decode(bytes, charset, false, referrer),
+        kind => text_encoding::decode(bytes, charset, kind == TextKind::Html, None),
     }
 }
 

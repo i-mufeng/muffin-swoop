@@ -9,11 +9,14 @@ pub(crate) fn header_charset(content_type: &str) -> Option<String> {
         .map(|value| value.as_str().to_owned())
 }
 
-/// Explicit BOM/HTTP/meta/@charset declarations only; no locale guessing.
+/// Explicit BOM/HTTP/meta/@charset declarations, then `fallback` (for CSS the
+/// referring document's encoding, as CSS Syntax §3.2 specifies), then UTF-8;
+/// no locale guessing.
 pub(crate) fn decode(
     bytes: &[u8],
     explicit: Option<&str>,
     html: bool,
+    fallback: Option<&str>,
 ) -> Result<(String, String), String> {
     let encoding = if let Some((encoding, _)) = Encoding::for_bom(bytes) {
         encoding
@@ -24,7 +27,9 @@ pub(crate) fn decode(
         match declared {
             Some(label) => Encoding::for_label_no_replacement(label.as_bytes())
                 .ok_or_else(|| format!("不支持声明的字符编码：{label}"))?,
-            None => UTF_8,
+            None => fallback
+                .and_then(|label| Encoding::for_label_no_replacement(label.as_bytes()))
+                .unwrap_or(UTF_8),
         }
     };
     let (text, actual, errors) = encoding.decode(bytes);
@@ -87,24 +92,41 @@ mod tests {
             Some("windows-1252".into())
         );
         assert!(
-            decode(b"<meta charset=windows-1252><p>caf\xe9", None, true)
+            decode(b"<meta charset=windows-1252><p>caf\xe9", None, true, None)
                 .unwrap()
                 .0
                 .ends_with("café")
         );
         assert!(
-            decode(b"@charset \"windows-1252\"; /*caf\xe9*/", None, false)
+            decode(b"@charset \"windows-1252\"; /*caf\xe9*/", None, false, None)
                 .unwrap()
                 .0
                 .ends_with("café*/")
         );
         assert_eq!(
-            decode(b"\xef\xbb\xbfhello", Some("unknown"), true)
+            decode(b"\xef\xbb\xbfhello", Some("unknown"), true, None)
                 .unwrap()
                 .1,
             "UTF-8"
         );
-        assert!(decode(b"bad\xff", None, true).is_err());
-        assert!(decode(b"plain", Some("unknown"), true).is_err());
+        assert!(decode(b"bad\xff", None, true, None).is_err());
+        assert!(decode(b"plain", Some("unknown"), true, None).is_err());
+    }
+
+    #[test]
+    fn undeclared_css_uses_the_referring_document_encoding() {
+        let css = b"/*\xd6\xd0\xce\xc4*/";
+        assert_eq!(
+            decode(css, None, false, Some("GBK")).unwrap(),
+            ("/*中文*/".into(), "GBK".into())
+        );
+        // Its own declarations still win over the referrer's encoding.
+        let declared = decode(b"@charset \"windows-1252\"; /*caf\xe9*/", None, false, Some("GBK")).unwrap();
+        assert_eq!(declared.1, "windows-1252");
+        assert_eq!(
+            decode(b"/*x*/", Some("utf-8"), false, Some("GBK")).unwrap().1,
+            "UTF-8"
+        );
+        assert!(decode(css, None, false, None).is_err());
     }
 }
