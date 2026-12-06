@@ -473,13 +473,29 @@ impl SwoopApp {
         while let Some(ev) = self.bridge.try_recv() {
             match ev {
                 BridgeEvent::Show => self.show_window(ctx),
-                BridgeEvent::Control(request) => request.respond(|command| {
-                    if self.quitting || self.updates.installing() {
-                        Err(swoop_i18n::tr!("界面正在退出").into())
-                    } else {
-                        execute_desktop_control(command, &mut self.media_tasks, &mut self.grabber, ctx, &self.engine)
+                BridgeEvent::Control(request) => {
+                    // 与托盘「退出 Swoop」同一条路径；过期或已放弃的请求不会执行到这里
+                    let mut quit = false;
+                    request.respond(|command| {
+                        if command == crate::instance::Command::Quit {
+                            quit = true;
+                            Ok(serde_json::json!({"accepted":true}))
+                        } else if self.quitting || self.updates.installing() {
+                            Err(swoop_i18n::tr!("界面正在退出").into())
+                        } else {
+                            execute_desktop_control(
+                                command,
+                                &mut self.media_tasks,
+                                &mut self.grabber,
+                                ctx,
+                                &self.engine,
+                            )
+                        }
+                    });
+                    if quit {
+                        self.request_quit(ctx);
                     }
-                }),
+                }
                 BridgeEvent::Added { id, file_name } => {
                     // 卡片或进度窗口已经说明了，不再叠一条吐司
                     if !self.show_progress(ctx, id) {

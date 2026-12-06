@@ -21,6 +21,15 @@ use tokio_util::sync::CancellationToken;
 const CONTROL_DIR: &str = ".swoop-control";
 const MAX_BODY: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_RETRIES: u32 = 5;
+const PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(50);
+const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
+/// A second launch waits this long for the first one to publish its control endpoint.
+const STARTUP_WAIT: Duration = Duration::from_secs(10);
+/// Request headers a client may attach to one task.
+const MAX_HEADERS: usize = 32;
+const MAX_HEADER_VALUE: usize = 8 * 1024;
 
 pub fn data_dir() -> PathBuf {
     std::env::var_os("SWOOP_DATA_DIR")
@@ -69,19 +78,27 @@ impl InstanceGuard {
         }
         let lock = options.open(&path)?;
         restrict_permissions(&path, false)?;
-        match FileExt::try_lock_exclusive(&lock) {
-            Ok(()) => {
-                // Clear a crashed owner's endpoint before opening SQLite.
-                match std::fs::remove_file(directory.join("locator.json")) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
+        // A client probing for an owner (`read_locator`) holds this lock for an instant.
+        // Only a holder that outlasts the retries is another instance.
+        let mut retries = PROBE_RETRIES;
+        loop {
+            match FileExt::try_lock_exclusive(&lock) {
+                Ok(()) => break,
+                Err(error) if lock_busy(&error) && retries > 0 => {
+                    retries -= 1;
+                    std::thread::sleep(PROBE_RETRY_INTERVAL);
                 }
-                Ok(Some(Self { _lock: lock, directory }))
+                Err(error) if lock_busy(&error) => return Ok(None),
+                Err(error) => return Err(error),
             }
-            Err(error) if lock_busy(&error) => Ok(None),
-            Err(error) => Err(error),
         }
+        // Clear a crashed owner's endpoint before opening SQLite.
+        match std::fs::remove_file(directory.join("locator.json")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(Some(Self { _lock: lock, directory }))
     }
 
     fn publish(&self, locator: &Locator) -> io::Result<()> {
@@ -134,7 +151,56 @@ fn restrict_permissions(path: &Path, directory: bool) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn restrict_permissions(path: &Path, _directory: bool) -> io::Result<()> {
+fn restrict_permissions(path: &Path, directory: bool) -> io::Result<()> {
+    // Protected DACL naming the account itself. An "owner rights" entry would follow the
+    // object's owner instead: files created by an elevated launch are owned by the
+    // Administrators group, which the same account's normal (filtered) token cannot use.
+    // The user SID is identical in both tokens. No token exists until this DACL is installed.
+    let user = current_user_sid()?;
+    let inherit = if directory { "OICI" } else { "" };
+    apply_dacl(path, &format!("D:P(A;{inherit};FA;;;{user})(A;{inherit};FA;;;SY)"))
+}
+
+#[cfg(windows)]
+fn current_user_sid() -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // TOKEN_USER followed by the SID it points to (at most 68 bytes); u64 keeps it aligned.
+        let mut buffer = [0u64; 16];
+        let mut length = 0;
+        let read = GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buffer) as u32,
+            &mut length,
+        );
+        let error = (read == 0).then(io::Error::last_os_error);
+        CloseHandle(token);
+        if let Some(error) = error {
+            return Err(error);
+        }
+        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        let mut text: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let length = (0..).take_while(|&index| *text.add(index) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+        LocalFree(text.cast());
+        Ok(sid)
+    }
+}
+
+#[cfg(windows)]
+fn apply_dacl(path: &Path, sddl: &str) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
@@ -143,9 +209,7 @@ fn restrict_permissions(path: &Path, _directory: bool) -> io::Result<()> {
     use windows_sys::Win32::Security::{
         DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetFileSecurityW,
     };
-    // Protected DACL: only the file owner, inherited by newly created children.
-    // No token exists until the private directory's DACL has been installed.
-    let sddl: Vec<u16> = "D:P(A;OICI;FA;;;OW)\0".encode_utf16().collect();
+    let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
     let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut descriptor = std::ptr::null_mut();
     unsafe {
@@ -212,11 +276,72 @@ fn conflict_policy_name(policy: swoop_core::FileConflictPolicy) -> &'static str 
     }
 }
 
+/// Request headers a client attaches to a new task. Values can be session secrets
+/// (Cookie, Authorization): `Debug` and error messages name headers, never their values,
+/// and no control response returns them.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct RequestHeaders(Vec<(String, String)>);
+
+impl std::fmt::Debug for RequestHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.iter().map(|(name, _)| name)).finish()
+    }
+}
+
+impl RequestHeaders {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn push(&mut self, name: String, value: String) {
+        self.0.push((name, value));
+    }
+    /// Same rules for CLI input and raw control requests; the engine applies
+    /// `swoop_core::probe::build_headers` again when the task is created.
+    fn validate(&self, url: &str) -> Result<(), String> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        if url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "ftp" | "ftps")) {
+            return Err(swoop_i18n::tr!("FTP 链接不接受 HTTP 请求头").into());
+        }
+        if self.0.len() > MAX_HEADERS {
+            return Err(swoop_i18n::trf!("请求头最多 {MAX_HEADERS} 个"));
+        }
+        for (index, (name, value)) in self.0.iter().enumerate() {
+            let shown = name.trim();
+            if value.trim().is_empty() || value.len() > MAX_HEADER_VALUE {
+                return Err(swoop_i18n::trf!("请求头的值为空或过长：{shown}"));
+            }
+            if shown.as_bytes().get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"x-swoop-")) {
+                return Err(swoop_i18n::trf!("请求头由下载引擎管理，不能指定：{shown}"));
+            }
+            match swoop_core::probe::build_headers(std::slice::from_ref(&self.0[index])) {
+                Err(_) => return Err(swoop_i18n::trf!("请求头无效：{shown}")),
+                // Range, Host and the like are dropped by the engine; say so instead of ignoring input.
+                Ok(accepted) if accepted.is_empty() => {
+                    return Err(swoop_i18n::trf!("请求头由下载引擎管理，不能指定：{shown}"));
+                }
+                Ok(_) => {}
+            }
+            let single = ["cookie", "referer", "user-agent", "authorization"]
+                .iter()
+                .any(|known| shown.eq_ignore_ascii_case(known));
+            if single && self.0[..index].iter().any(|(earlier, _)| earlier.trim().eq_ignore_ascii_case(shown)) {
+                return Err(swoop_i18n::trf!("请求头重复：{shown}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Command {
     Status,
     Show,
+    /// Ask the desktop to quit the way its tray menu does.
+    Quit,
     Resolve {
         id: u64,
         action: ConflictAction,
@@ -229,6 +354,8 @@ pub enum Command {
         directory: Option<PathBuf>,
         name: Option<String>,
         queue: Option<u64>,
+        #[serde(default, skip_serializing_if = "RequestHeaders::is_empty")]
+        headers: RequestHeaders,
     },
     Pause {
         id: u64,
@@ -288,7 +415,8 @@ impl Command {
     pub fn desktop(&self) -> bool {
         matches!(
             self,
-            Self::MediaAdd { .. }
+            Self::Quit
+                | Self::MediaAdd { .. }
                 | Self::MediaStatus { .. }
                 | Self::MediaStop { .. }
                 | Self::MediaLimit { .. }
@@ -304,7 +432,10 @@ impl Command {
     /// Validate both CLI input and raw authenticated HTTP requests before UI dispatch.
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Self::Add { url, .. } => download_url(url)?,
+            Self::Add { url, headers, .. } => {
+                download_url(url)?;
+                headers.validate(url)?;
+            }
             Self::Resolve { id: 0, .. } | Self::MediaResolve { id: 0, .. } => {
                 return Err(swoop_i18n::tr!("ID 必须是正整数").into());
             }
@@ -452,10 +583,7 @@ impl ControlServer {
         let stop = cancel.clone();
         handle.spawn(async move {
             let slots = Arc::new(tokio::sync::Semaphore::new(16));
-            loop {
-                let accepted =
-                    tokio::select! { biased; _ = stop.cancelled() => return, result = listener.accept() => result };
-                let Ok((stream, peer)) = accepted else { return };
+            while let Some((stream, peer)) = accept_next(&stop, || listener.accept()).await {
                 if !peer.ip().is_loopback() {
                     continue;
                 }
@@ -477,6 +605,26 @@ impl ControlServer {
 impl Drop for ControlServer {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+/// The instance keeps its lock and published locator for as long as it runs, so a failed
+/// accept (aborted handshake, handle exhaustion) must not end the service: back off, retry.
+async fn accept_next<T, F, Fut>(stop: &CancellationToken, mut accept: F) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<T>>,
+{
+    let mut delay = ACCEPT_RETRY_MIN;
+    loop {
+        match tokio::select! { biased; _ = stop.cancelled() => return None, result = accept() => result } {
+            Ok(accepted) => return Some(accepted),
+            Err(error) => {
+                tracing::warn!("控制服务 accept 失败，{} 毫秒后重试：{error}", delay.as_millis());
+                tokio::select! { biased; _ = stop.cancelled() => return None, _ = tokio::time::sleep(delay) => {} }
+                delay = (delay * 2).min(ACCEPT_RETRY_MAX);
+            }
+        }
     }
 }
 
@@ -611,7 +759,7 @@ async fn execute(shared: &ControlState, command: Command) -> Result<Value, Contr
                 Err(swoop_i18n::tr!("界面正在退出").into())
             }
         }
-        Command::Add { url, directory, name, queue } => {
+        Command::Add { url, directory, name, queue, headers } => {
             let directory = directory.unwrap_or_else(|| (shared.directory)(&url, name.as_deref()));
             if !directory.is_absolute() {
                 return Err(swoop_i18n::tr!("下载目录必须为绝对路径").into());
@@ -621,7 +769,7 @@ async fn execute(shared: &ControlState, command: Command) -> Result<Value, Contr
             }
             let id = engine
                 .enqueue(
-                    AddOptions { url, dir: directory, file_name: name, headers: vec![] },
+                    AddOptions { url, dir: directory, file_name: name, headers: headers.0 },
                     QueueId(queue.unwrap_or(1)),
                 )
                 .map_err(|e| e.to_string())?;
@@ -695,10 +843,8 @@ fn read_locator(data: &Path) -> Result<Locator, &'static str> {
 pub async fn send(data: &Path, command: &Command, wait_for_startup: bool) -> Result<Value, String> {
     let mut locator = read_locator(data);
     if wait_for_startup {
-        for _ in 0..30 {
-            if locator.is_ok() {
-                break;
-            }
+        let deadline = Instant::now() + STARTUP_WAIT;
+        while locator.is_err() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
             locator = read_locator(data);
         }
@@ -821,6 +967,7 @@ mod tests {
                     directory: None,
                     name: Some("文件.bin".into()),
                     queue: None,
+                    headers: RequestHeaders::default(),
                 },
                 false,
             )
@@ -858,6 +1005,232 @@ mod tests {
         assert!(read_locator(directory.path()).is_err());
         assert!(!directory.path().join(CONTROL_DIR).join("locator.json").exists());
         assert!(directory.path().join(CONTROL_DIR).join("instance.lock").exists());
+    }
+
+    #[cfg(windows)]
+    fn dacl(path: &Path) -> (String, std::collections::BTreeSet<String>) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+            SE_FILE_OBJECT,
+        };
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let sddl = unsafe {
+            let mut descriptor = std::ptr::null_mut();
+            let status = GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            );
+            assert_eq!(status, 0, "GetNamedSecurityInfoW {}", path.display());
+            let mut text: *mut u16 = std::ptr::null_mut();
+            assert_ne!(
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    descriptor,
+                    SDDL_REVISION_1,
+                    DACL_SECURITY_INFORMATION,
+                    &mut text,
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+            let length = (0..).take_while(|&index| *text.add(index) != 0).count();
+            let sddl = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+            LocalFree(text.cast());
+            LocalFree(descriptor);
+            sddl
+        };
+        let (flags, entries) = sddl.strip_prefix("D:").unwrap().split_once('(').unwrap();
+        (flags.to_owned(), entries.trim_end_matches(')').split(")(").map(str::to_owned).collect())
+    }
+
+    /// The control files are a local credential: exactly this account and SYSTEM, nothing
+    /// inherited from the data directory, and no entry that depends on who owns the object.
+    #[cfg(windows)]
+    #[test]
+    fn windows_control_files_grant_only_the_current_user_and_system() {
+        let directory = tempfile::tempdir().unwrap();
+        let control = directory.path().join(CONTROL_DIR);
+        let user = current_user_sid().unwrap();
+        assert!(user.starts_with("S-1-"), "{user}");
+        let expect = |path: &Path, inherit: &str| {
+            let (flags, entries) = dacl(path);
+            assert!(flags.contains('P'), "{} must not inherit: {flags}", path.display());
+            assert_eq!(
+                entries,
+                [format!("A;{inherit};FA;;;{user}"), format!("A;{inherit};FA;;;SY")].into_iter().collect(),
+                "{}",
+                path.display()
+            );
+        };
+        // An installation created by an earlier version carries the owner-rights DACL.
+        std::fs::create_dir(&control).unwrap();
+        apply_dacl(&control, "D:P(A;OICI;FA;;;OW)").unwrap();
+        assert_eq!(dacl(&control).1, ["A;OICI;FA;;;OW".to_owned()].into_iter().collect());
+
+        let guard = InstanceGuard::acquire(directory.path()).unwrap().unwrap();
+        guard.publish(&Locator { protocol: 1, port: 1234, token: "a".repeat(64) }).unwrap();
+        expect(&control, "OICI");
+        expect(&control.join("instance.lock"), "");
+        expect(&control.join("locator.json"), "");
+        assert!(read_locator(directory.path()).is_ok());
+    }
+
+    #[test]
+    fn a_probing_client_does_not_take_the_lock_from_a_starting_instance() {
+        let directory = tempfile::tempdir().unwrap();
+        drop(InstanceGuard::acquire(directory.path()).unwrap().unwrap());
+        // What `read_locator` does when no instance runs: hold the exclusive lock for a moment.
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(directory.path().join(CONTROL_DIR).join("instance.lock"))
+            .unwrap();
+        FileExt::try_lock_exclusive(&probe).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(PROBE_RETRY_INTERVAL * 2);
+            drop(probe);
+        });
+        assert!(InstanceGuard::acquire(directory.path()).unwrap().is_some());
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn accept_errors_back_off_and_the_service_keeps_listening() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = tokio::spawn(tokio::net::TcpStream::connect(address));
+            let stop = CancellationToken::new();
+            let failures = std::cell::Cell::new(3u32);
+            let started = Instant::now();
+            let accepted = accept_next(&stop, || {
+                let fail = failures.get() > 0;
+                failures.set(failures.get().saturating_sub(1));
+                let listener = &listener;
+                async move {
+                    if fail { Err(io::Error::from(io::ErrorKind::ConnectionAborted)) } else { listener.accept().await }
+                }
+            })
+            .await;
+            assert!(accepted.is_some());
+            assert!(started.elapsed() >= ACCEPT_RETRY_MIN * 7, "three failures wait 50 + 100 + 200 ms");
+            client.await.unwrap().unwrap();
+
+            // A listener that only fails still stops as soon as the server is dropped.
+            let cancel = stop.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(ACCEPT_RETRY_MIN).await;
+                cancel.cancel();
+            });
+            let stopped: Option<()> =
+                accept_next(&stop, || async { Err(io::Error::from(io::ErrorKind::ConnectionAborted)) }).await;
+            assert!(stopped.is_none());
+        });
+    }
+
+    #[test]
+    fn request_headers_are_validated_named_but_never_shown() {
+        let headers = |pairs: &[(&str, &str)]| {
+            let mut headers = RequestHeaders::default();
+            for (name, value) in pairs {
+                headers.push((*name).into(), (*value).into());
+            }
+            headers
+        };
+        let add = |url: &str, headers: RequestHeaders| Command::Add {
+            url: url.into(),
+            directory: None,
+            name: None,
+            queue: None,
+            headers,
+        };
+        let accepted = add(
+            "https://example.test/a.zip",
+            headers(&[
+                ("Cookie", "session=never-shown"),
+                ("Referer", "https://example.test/"),
+                ("User-Agent", "Agent/1"),
+                ("Authorization", "Bearer never-shown"),
+                ("X-Custom", "one"),
+                ("X-Custom", "two"),
+            ]),
+        );
+        accepted.validate().unwrap();
+        let shown = format!("{accepted:?}");
+        assert!(shown.contains("Cookie") && !shown.contains("never-shown"), "{shown}");
+
+        for pairs in [
+            vec![("Bad Name", "x")],
+            vec![("X-A", "line\nbreak")],
+            vec![("X-A", " ")],
+            vec![("Range", "bytes=0-1")],
+            vec![("Host", "example.test")],
+            vec![("Proxy-Authorization", "Basic never-shown")],
+            vec![("X-Swoop-Redirect-Cookie", "https://other.test never-shown")],
+            vec![("Cookie", "a=1"), ("cookie", "never-shown")],
+            vec![("User-Agent", "a"), ("USER-AGENT", "never-shown")],
+        ] {
+            let error = add("https://example.test/a.zip", headers(&pairs)).validate().unwrap_err();
+            assert!(!error.contains("never-shown") && !error.contains("line"), "{error}");
+        }
+        assert!(
+            add("https://example.test/a.zip", headers(&[("X-A", &"v".repeat(MAX_HEADER_VALUE + 1))]))
+                .validate()
+                .is_err()
+        );
+        let many: Vec<_> = (0..=MAX_HEADERS).map(|_| ("X-A", "v")).collect();
+        assert!(add("https://example.test/a.zip", headers(&many)).validate().is_err());
+        assert!(add("ftp://example.test/a.zip", headers(&[("Cookie", "a=1")])).validate().is_err());
+        add("ftp://example.test/a.zip", RequestHeaders::default()).validate().unwrap();
+
+        // Requests without the field (earlier clients) still parse; unused headers are not sent.
+        let plain = add("https://example.test/a.zip", RequestHeaders::default());
+        let encoded = serde_json::to_string(&plain).unwrap();
+        assert!(!encoded.contains("headers"), "{encoded}");
+        assert_eq!(serde_json::from_str::<Command>(&encoded).unwrap(), plain);
+        let encoded = serde_json::to_value(&accepted).unwrap();
+        assert_eq!(encoded["headers"][0], json!(["Cookie", "session=never-shown"]));
+        assert_eq!(serde_json::from_value::<Command>(encoded).unwrap(), accepted);
+    }
+
+    #[test]
+    fn quit_is_delivered_to_the_desktop_and_reports_its_answer() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let guard = InstanceGuard::acquire(directory.path()).unwrap().unwrap();
+        let engine = Arc::new(Engine::new(runtime.handle().clone(), swoop_core::Config::default()));
+        let output = directory.path().to_owned();
+        let quits = Arc::new(AtomicUsize::new(0));
+        let seen = quits.clone();
+        let _server = ControlServer::start(
+            &guard,
+            engine,
+            runtime.handle(),
+            Arc::new(|| true),
+            Arc::new(move |_, _| output.clone()),
+            Arc::new(move |request| {
+                request.respond(|command| {
+                    assert_eq!(command, Command::Quit);
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"accepted":true}))
+                });
+                true
+            }),
+        )
+        .unwrap();
+        let response = runtime.block_on(send(directory.path(), &Command::Quit, false)).unwrap();
+        assert_eq!(response, json!({"ok":true,"data":{"accepted":true}}));
+        assert_eq!(quits.load(Ordering::SeqCst), 1);
+        assert_eq!(serde_json::to_string(&Command::Quit).unwrap(), r#"{"command":"quit"}"#);
     }
 
     #[test]
@@ -1018,6 +1391,7 @@ mod tests {
                         directory: None,
                         name: Some(name.into()),
                         queue: None,
+                        headers: RequestHeaders::default(),
                     },
                     false,
                 )
