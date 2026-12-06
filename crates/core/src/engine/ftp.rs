@@ -29,6 +29,7 @@ impl Engine {
             return Err(Error::InvalidTaskUpdate("FTP 默认配置不能包含用户名".into()));
         }
         options.validate("ftp://localhost/default")?;
+        options.check_ca()?;
         let mut defaults = self.inner.ftp_defaults.lock().unwrap();
         if let Some(store) = &self.inner.store {
             store.set_setting("ftp_defaults", &serde_json::to_string(&options)?)?;
@@ -79,6 +80,7 @@ impl Engine {
             options.username = Some(credentials.username().to_owned());
         }
         options.validate(task.shared.url.as_str())?;
+        options.check_ca()?;
         let previous = task
             .shared
             .ftp_options

@@ -334,7 +334,7 @@ fn credentials_are_session_only_and_restart_never_falls_back_to_anonymous() {
         .unwrap();
     restored.resume(id).unwrap();
     assert!(
-        matches!(terminal(&restored, id), TaskStatus::Failed(message) if !message.contains("server-secret-leak"))
+        matches!(terminal(&restored, id), TaskStatus::Failed(message) if !message.contains("server-secret-leak") && message.contains("用户名或密码"))
     );
     restored
         .set_ftp_credentials(

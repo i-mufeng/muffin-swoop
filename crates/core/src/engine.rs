@@ -605,6 +605,7 @@ impl Engine {
             ftp.username = Some(credentials.username().to_owned());
         }
         ftp.validate(&opts.url)?;
+        ftp.check_ca()?;
         if ftp.tls == crate::FtpTlsMode::Implicit {
             // 隐式 TLS 的地址统一记为 ftps://：URL 解析会丢掉 ftp:// 上写明的 :21，
             // 之后就无法与隐式默认端口 990 区分。
