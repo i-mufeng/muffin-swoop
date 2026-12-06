@@ -34,12 +34,92 @@ pub(crate) fn set_sparse(_file: &File, _sparse: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// 文件被别的程序短暂占用。Windows 上杀毒软件和索引器会在文件刚关闭时独占扫描它，
+/// 此时改名、删除得到共享冲突（32）、锁冲突（33）或拒绝访问（5），稍等即可成功。
+pub(crate) fn is_transient_busy(error: &io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// 发布下载结果时的等待节奏，合计约 1.6 秒。
+pub(crate) const BUSY_RETRY: &[u64] = &[25, 50, 100, 200, 400, 800];
+/// 持有任务状态锁时用的短节奏，合计不到 0.4 秒，界面读取状态不会被长时间挡住。
+pub(crate) const BUSY_RETRY_SHORT: &[u64] = &[25, 50, 100, 200];
+
+/// 文件被短暂占用时按 `delays_ms` 等待后重试；其它错误立即返回。重试用尽后的错误说明文件被占用。
+/// 会阻塞当前线程，只在阻塞线程池或同步上下文里调用。
+pub(crate) fn retry_busy<T>(delays_ms: &[u64], mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for delay in delays_ms {
+        match operation() {
+            Err(error) if is_transient_busy(&error) => std::thread::sleep(std::time::Duration::from_millis(*delay)),
+            result => return result,
+        }
+    }
+    operation().map_err(busy_error)
+}
+
+/// 重试用尽：把系统的原始错误换成用户看得懂的说法，保留原错误作为细节。
+pub(crate) fn busy_error(error: io::Error) -> io::Error {
+    if is_transient_busy(&error) {
+        io::Error::new(error.kind(), format!("文件被其他程序占用或无权访问，关闭占用它的程序后继续任务即可（{error}）"))
+    } else {
+        error
+    }
+}
+
+/// 不覆盖地把临时文件改名到 `target`，文件被短暂占用时重试。失败时交还临时文件的所有权。
+pub(crate) fn persist_noclobber_retrying(
+    mut temporary: tempfile::TempPath,
+    target: &std::path::Path,
+    delays_ms: &[u64],
+) -> Result<(), tempfile::PathPersistError> {
+    for delay in delays_ms {
+        match temporary.persist_noclobber(target) {
+            Err(failed) if is_transient_busy(&failed.error) => {
+                temporary = failed.path;
+                std::thread::sleep(std::time::Duration::from_millis(*delay));
+            }
+            result => return result,
+        }
+    }
+    temporary
+        .persist_noclobber(target)
+        .map_err(|failed| tempfile::PathPersistError { error: busy_error(failed.error), path: failed.path })
+}
+
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use std::os::windows::fs::{FileExt, MetadataExt};
+    use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 
     const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+
+    /// 像杀毒软件扫描那样打开文件：允许别人读，不允许改名或删除。
+    fn scan(path: &std::path::Path) -> File {
+        File::options().read(true).share_mode(1).open(path).unwrap()
+    }
+
+    #[test]
+    fn renames_wait_out_a_brief_scan_and_report_a_lasting_one_as_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a.bin.swoop"), dir.path().join("a.bin"));
+        std::fs::write(&from, b"data").unwrap();
+        let scanner = scan(&from);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(scanner);
+        });
+        crate::util::rename_noclobber(&from, &to).unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"data");
+
+        std::fs::write(&from, b"next").unwrap();
+        let scanner = scan(&from);
+        let error = crate::util::rename_noclobber(&from, &dir.path().join("b.bin")).unwrap_err();
+        assert!(error.to_string().contains("被其他程序占用"), "{error}");
+        drop(scanner);
+        assert_eq!(std::fs::read(&from).unwrap(), b"next", "失败时临时文件原样保留");
+        assert!(!dir.path().join("b.bin").exists());
+    }
 
     #[test]
     fn sparse_files_take_high_offset_writes_without_filling_the_gap_and_can_be_made_ordinary_again() {

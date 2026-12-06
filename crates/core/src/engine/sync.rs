@@ -13,7 +13,8 @@ use crate::probe::{ProbeInfo, content_range_total};
 use crate::segment::{SegmentMap, SegmentState};
 use crate::sync::{SyncBaseline, strong_etag};
 use crate::util::{
-    MAX_NUMBERED, numbered_name, open_resume_file, part_path, rename_noclobber, reserve_file, sanitize_file_name,
+    MAX_NUMBERED, numbered_name, open_resume_file, part_name_taken, part_path, rename_noclobber, reserve_file,
+    sanitize_file_name,
 };
 use crate::{Error, FileConflictPolicy, Result, TaskStatus};
 
@@ -216,7 +217,7 @@ async fn prepare_destination(
                     return Ok(Destination::Ready(Some(file), lease));
                 }
                 // 只是另一个未完成任务的临时文件，不算同名文件：顺延编号。
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(error) if part_name_taken(&error, &part) => {
                     let (name, file, lease) = reserve_file(&shared.dir, &name, &inner.target_registry)?;
                     *shared.file_name.lock().unwrap() = name;
                     shared.part_file.store(true, Ordering::Relaxed);
@@ -356,7 +357,11 @@ pub(super) async fn run(
                 .await;
                 let verified_info = shared.sync_probe.lock().unwrap().take().unwrap_or(info);
                 downloaded?;
-                publish_part(inner, shared)?;
+                // 改名遇到文件被短暂占用时会等待重试，放到阻塞线程池里。
+                let (publish_inner, publish_shared) = (inner.clone(), shared.clone());
+                tokio::task::spawn_blocking(move || publish_part(&publish_inner, &publish_shared))
+                    .await
+                    .map_err(|error| Error::Internal(format!("文件发布线程失败: {error}")))??;
                 let actual = fingerprint(shared.path(), cancel.clone()).await?;
                 let baseline = SyncBaseline {
                     canonical_path: actual.canonical_path,
@@ -553,8 +558,8 @@ fn same_moved_file(before: &std::fs::Metadata, after: &std::fs::Metadata) -> Res
 fn restore_recovery(path: &Path, recovery: &Path) -> Result<()> {
     let mut saved = tempfile::TempPath::try_from_path(recovery.to_owned())?;
     saved.disable_cleanup(true);
-    saved
-        .persist_noclobber(path)
+    // 失败时交还的仍是关闭了自动清理的同一个 TempPath：用户的原件留在恢复路径上。
+    crate::platform::persist_noclobber_retrying(saved, path, crate::platform::BUSY_RETRY)
         .map_err(|_| Error::UnsafeSync(format!("目标已被其它文件占用，原文件保留于 {}", recovery.display())))
 }
 
@@ -580,7 +585,8 @@ fn publish_checked<G>(
         return Err(Error::UnsafeSync("发布前目标路径改变".into()));
     }
     // 原子捕获此刻真正位于目标路径的文件；不能在校验后无条件覆盖一个可能刚保存的新文件。
-    std::fs::rename(path, recovery)?;
+    // 原件正被播放器、杀毒软件等短暂占用时稍等再试；一直被占用则放弃这次替换，原件原地不动。
+    crate::platform::retry_busy(crate::platform::BUSY_RETRY, || std::fs::rename(path, recovery))?;
     let publish = (|| {
         let moved = fingerprint_sync(recovery, cancel)?;
         if moved.sha256 != baseline.sha256
@@ -596,7 +602,8 @@ fn publish_checked<G>(
         }
         let _guard = commit_guard()?;
         // 此时新出现的任何外部文件都获胜，不以回滚或发布覆盖它。
-        temporary.persist_noclobber(path).map_err(|error| Error::Io(error.error))?;
+        crate::platform::persist_noclobber_retrying(temporary, path, crate::platform::BUSY_RETRY_SHORT)
+            .map_err(|failed| Error::Io(failed.error))?;
         Ok(moved.metadata)
     })();
     match publish {
@@ -604,7 +611,7 @@ fn publish_checked<G>(
             if !same_metadata(&saved, &std::fs::symlink_metadata(recovery)?)? {
                 return Err(Error::UnsafeSync(format!("原文件在发布期间改变，恢复文件保留于 {}", recovery.display())));
             }
-            std::fs::remove_file(recovery)?;
+            crate::platform::retry_busy(crate::platform::BUSY_RETRY, || std::fs::remove_file(recovery))?;
             Ok(())
         }
         Err(error) => {

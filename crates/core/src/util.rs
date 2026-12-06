@@ -118,17 +118,33 @@ pub fn reserve_file(
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        match OpenOptions::new().create_new(true).read(true).write(true).open(part_path(&target)) {
+        let part = part_path(&target);
+        match OpenOptions::new().create_new(true).read(true).write(true).open(&part) {
             Ok(file) => return Ok((candidate, file, lease)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) if part_name_taken(&error, &part) => {}
             Err(error) => return Err(error),
         }
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "同名文件过多，请更换下载文件名"))
 }
 
+/// `create_new` 失败是不是因为这个临时文件名已经有主。Windows 上被删除但仍有句柄未关闭的文件
+/// （exFAT、网络共享上刚移除的下载）处于“等待删除”，此时新建同名文件得到的是拒绝访问而不是已存在；
+/// 目录本身不可写时名字并不存在，仍按错误处理。
+pub fn part_name_taken(error: &io::Error, part: &Path) -> bool {
+    error.kind() == io::ErrorKind::AlreadyExists
+        || (cfg!(windows)
+            && error.kind() == io::ErrorKind::PermissionDenied
+            && !matches!(std::fs::symlink_metadata(part), Err(missing) if missing.kind() == io::ErrorKind::NotFound))
+}
+
 /// 不覆盖地改名；目标已存在返回 `AlreadyExists`，源文件保持原样。
+/// 文件被别的程序短暂占用（Windows 上刚关闭的文件常被杀毒软件扫描）时等待后重试，会阻塞当前线程。
 pub fn rename_noclobber(from: &Path, to: &Path) -> io::Result<()> {
+    crate::platform::retry_busy(crate::platform::BUSY_RETRY, || rename_noclobber_once(from, to))
+}
+
+fn rename_noclobber_once(from: &Path, to: &Path) -> io::Result<()> {
     let error = match tempfile::TempPath::try_from_path(from)?.persist_noclobber(to) {
         Ok(()) => return Ok(()),
         Err(error) => {
@@ -137,7 +153,8 @@ pub fn rename_noclobber(from: &Path, to: &Path) -> io::Result<()> {
             error.error
         }
     };
-    if error.kind() == io::ErrorKind::AlreadyExists {
+    // 文件被占用不代表文件系统不支持原子改名：交给调用方重试，不走下面会覆盖目标的普通改名。
+    if error.kind() == io::ErrorKind::AlreadyExists || crate::platform::is_transient_busy(&error) {
         return Err(error);
     }
     // exFAT 等不支持原子不覆盖改名（也不支持硬链接）的文件系统：先确认目标不存在再普通改名。
@@ -214,6 +231,42 @@ mod tests {
         std::fs::write(&external, b"preserve").unwrap();
         assert!(open_resume_file(&dir.path().join("file.bin")).is_err());
         assert_eq!(std::fs::read(external).unwrap(), b"preserve");
+    }
+
+    /// 被删除但句柄未关的临时文件处于“等待删除”：名字仍被占着，新建得到拒绝访问。
+    #[cfg(windows)]
+    #[test]
+    fn a_delete_pending_part_file_counts_as_taken_but_an_unwritable_name_is_still_an_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("file.bin.swoop");
+        let still_open = File::create(&part).unwrap();
+        {
+            const DELETE: u32 = 0x0001_0000;
+            let deleter = OpenOptions::new().access_mode(DELETE).open(&part).unwrap();
+            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: 句柄有效，缓冲区是与信息类匹配的定长结构。
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    deleter.as_raw_handle(),
+                    FileDispositionInfo,
+                    (&raw const info).cast(),
+                    size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            };
+            assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+        }
+        let denied = OpenOptions::new().create_new(true).write(true).open(&part).unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        let (name, _, _lease) = reserve_file(dir.path(), "file.bin", &crate::TargetRegistry::default()).unwrap();
+        assert_eq!(name, "file (1).bin");
+        drop(still_open);
+        assert!(!part.exists());
+        assert!(!part_name_taken(&denied, &part), "名字不存在时的拒绝访问是真正的权限错误");
     }
 
     #[test]
