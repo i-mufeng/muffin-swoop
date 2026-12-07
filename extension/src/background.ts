@@ -170,6 +170,18 @@ if (!browser.downloads.onDeterminingFilename && browser.webRequest.onBeforeRedir
     { urls: ["http://*/*", "https://*/*"] });
 }
 
+/** 空闲 30 秒后 Chromium 回收 service worker、Firefox 回收事件页，等待中的 fetch 随之中断；
+ *  调用扩展 API 会重置空闲计时，所以等 Swoop 回答（询问模式最长 15 秒 + ask_wait_secs）期间每 20 秒调用一次 */
+const KEEP_ALIVE_MS = 20_000;
+async function keepingAlive<T>(work: Promise<T>): Promise<T> {
+  const timer = setInterval(() => { void browser.runtime.getPlatformInfo().catch(() => {}); }, KEEP_ALIVE_MS);
+  try {
+    return await work;
+  } finally {
+    clearInterval(timer);
+  }
+}
+
 /** 提交给 Swoop；接手成功就取消并抹掉浏览器下载，返回 true。 */
 async function handOff(item: chrome.downloads.DownloadItem, { port, info }: Desktop): Promise<boolean> {
   // Firefox 容器的下载自带 cookieStoreId；分区 Cookie 按发起下载的页面推断
@@ -187,7 +199,7 @@ async function handOff(item: chrome.downloads.DownloadItem, { port, info }: Desk
   body.size = knownSize(item);
   // 浏览器还拿着下载：询问模式下等用户在 Swoop 里确认，取消就继续由浏览器下载
   if (info.askWaitSecs > 0) body.await_user = true;
-  const result = await sendTask(port, body, handoffTimeout(body, info));
+  const result = await keepingAlive(sendTask(port, body, handoffTimeout(body, info)));
 
   if (result.ok) {
     await browser.downloads.cancel(item.id).catch(() => {});

@@ -23,6 +23,7 @@ const chromeMock = {
   runtime: {
     getURL: (path: string) => extUrl + path,
     getManifest: () => ({ version: "0.4.0" }),
+    getPlatformInfo: vi.fn(async () => ({ os: "win" })),
     onMessage: { addListener: vi.fn((handler) => { message = handler; }) },
     onInstalled: { addListener: vi.fn((handler) => { installed = handler; }) },
     onStartup: { addListener: vi.fn((handler) => { startup = handler; }) },
@@ -339,6 +340,27 @@ describe("浏览器下载接管", () => {
     await vi.waitFor(() => expect(chromeMock.downloads.erase).toHaveBeenCalledWith({ id: 7 }));
     expect(JSON.parse(posts()[0]![1]!.body as string).await_user).toBeUndefined();
     expect(legacy).not.toHaveBeenCalled();
+  });
+  it("等用户确认期间不断调用扩展 API，service worker 不会因空闲 30 秒被回收", async () => {
+    vi.useFakeTimers();
+    try {
+      let answer: ((response: Response) => void) | undefined;
+      vi.mocked(fetch).mockImplementation((url) => String(url).endsWith("/ping")
+        ? Promise.resolve(Response.json(protocol.ping)) : new Promise<Response>((resolve) => { answer = resolve; }));
+      determining(download, vi.fn());
+      await vi.waitFor(() => expect(answer).toBeDefined());
+      chromeMock.runtime.getPlatformInfo.mockClear();
+      await vi.advanceTimersByTimeAsync(100_000);
+      // 空闲计时 30 秒：相邻两次调用的间隔要更短
+      expect(chromeMock.runtime.getPlatformInfo.mock.calls.length).toBeGreaterThanOrEqual(4);
+      answer!(Response.json(protocol.responses.accepted.body));
+      await vi.waitFor(() => expect(chromeMock.downloads.erase).toHaveBeenCalledWith({ id: 7 }));
+      chromeMock.runtime.getPlatformInfo.mockClear();
+      await vi.advanceTimersByTimeAsync(100_000);
+      expect(chromeMock.runtime.getPlatformInfo).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it("Swoop 拒绝、未运行或不该接管时立即放行浏览器下载", async () => {
     vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
