@@ -81,7 +81,7 @@ Chromium 要等文件名确定后才把下载交给下载面板和"另存为"对
 
 协议样例集中在 `extension/test-fixtures/bridge-protocol.json`：扩展测试断言自己发出的请求与样例逐字段相同，`bridge.rs` 测试断言桌面认得样例里的每个字段（测试构建拒绝未知字段，发布构建仍忽略未知字段以兼容更新的扩展）、`/ping` 声明的能力与样例一致。改协议先改这个文件。
 
-- `redirect_cookies`（可选）：浏览器下载跳转到其他源时，附带那个源的 Cookie。跳转目标取 `DownloadItem.finalUrl`；Firefox 的下载项没有这个字段，扩展用 `webRequest.onBeforeRedirect` 在内存里记最近 60 秒、最多 200 条重定向，按原链接顺着跳转链还原。已登录站点常这样跳（download.oracle.com → edelivery.oracle.com）。Swoop 跨域跳转时照旧丢弃原 Cookie，只在请求对应源时带上它自己的 Cookie；任务里以内部头 `x-swoop-redirect-cookie: <origin> <cookie>` 持久化，从不原样发出。
+- `redirect_cookies`（可选）：浏览器下载跳转到其他源时，附带那个源的 Cookie。跳转目标取 `DownloadItem.finalUrl`；Firefox 的下载项没有这个字段，且 `url` 已是跳转后的地址，扩展用 `webRequest.onBeforeRedirect` 在内存里记最近 60 秒、最多 200 条重定向，按这个地址倒着找回原始链接（同一地址由几处跳来时取最近一次），原始链接交给 Swoop，跳转后的地址作为跳转目标。已登录站点常这样跳（download.oracle.com → edelivery.oracle.com）。Swoop 跨域跳转时照旧丢弃原 Cookie，只在请求对应源时带上它自己的 Cookie；任务里以内部头 `x-swoop-redirect-cookie: <origin> <cookie>` 持久化，从不原样发出。
 - `await_user`（可选）：见第 3 节“询问模式的取消”。409 的 `error` 说明是用户取消还是等待超时。
 
 - FTP(S) 仅通过手动入口发送，例如 `{ "url": "ftp://files.example.com/archive.zip", "headers": [] }`，不带 `referrer`。桌面按 FTP 默认配置探测并接收匿名下载；`ftps://` 使用隐式 TLS 且验证证书。需要账号的站点应在桌面新建任务中填写独立 FTP 凭据，不能把用户名或密码放进 URL。扩展不接受 FTP 目录、查询参数、控制字符或 `;type=` 指令；被拒绝的凭据 URL 不写入链接列表，最近结果也会清除用户名和密码。
@@ -147,7 +147,7 @@ extension/
 
 - `manifest.json` 权限：`downloads`、`cookies`、`contextMenus`、`storage`、`alarms`、`activeTab`、`scripting`、`webRequest`；`host_permissions`：`<all_urls>`（Cookie / 响应元数据）、`http://127.0.0.1/*`。仅在用户点击入口时执行网页链接提取；媒体监听为非阻塞只读，不申请 `webRequestBlocking`。
 - 每次接管前都现 ping 一次（800ms 超时）再决定是否拿住下载，不依赖可能过期的心跳缓存；本机端口未监听时连接被拒是瞬时的。
-- 交给 Swoop 的是 `item.url`（原始链接）而不是 `finalUrl`：重定向后的签名链接常常几分钟就过期，续传时需要从原始链接重新走一遍。
+- 交给 Swoop 的是原始链接（Chromium 的 `item.url`，Firefox 由重定向记录倒推）而不是跳转后的地址：重定向后的签名链接常常几分钟就过期，续传时需要从原始链接重新走一遍。
 - 隐身窗口的下载不接管；右键菜单在隐身窗口里可用但不带 Cookie，避免把隐身会话写进 `swoop.db`。
 - 右键菜单"用 Swoop 下载"：`contexts: ["link", "image", "video", "audio"]`，直接 POST，不经过 `downloads`。
 - 徽标：已连接无标；断开显示灰点；上一次交接失败显示 `!`，popup 里给出原因。询问模式下用户在 Swoop 里取消或没有确认（409）是交回浏览器，不算失败，不显示 `!`，也不覆盖上一次结果。

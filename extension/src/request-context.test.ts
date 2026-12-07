@@ -42,6 +42,18 @@ describe("提交请求的上下文", () => {
     log.record("https://d.test/", "https://e.test/", 50);
     expect(log.finalUrl("https://a.test/1", 60)).toBeUndefined();
   });
+  it("重定向记录按跳转后的地址倒推原链接，取最近一次，过期与成环不会误用", () => {
+    const log = new RedirectLog(1000, 10);
+    log.record("https://a.test/1", "https://b.test/2", 0);
+    log.record("https://b.test/2", "https://c.test/3", 10);
+    expect(log.originalUrl("https://c.test/3", 20)).toBe("https://a.test/1");
+    expect(log.originalUrl("https://a.test/1", 20)).toBeUndefined();
+    expect(log.originalUrl("https://c.test/3", 2000)).toBeUndefined();
+    log.record("https://x.test/0", "https://c.test/3", 30);
+    expect(log.originalUrl("https://c.test/3", 40)).toBe("https://x.test/0");
+    log.record("https://c.test/3", "https://x.test/0", 50);
+    expect(log.originalUrl("https://c.test/3", 60)).toBe("https://x.test/0");
+  });
   it("下载跳到其他源时才返回跳转目标", () => {
     const zip = "https://download.oracle.com/otn/jdk.zip";
     expect(redirectTarget(zip, "https://edelivery.oracle.com/akam/otn/jdk.zip?AuthParam=1"))

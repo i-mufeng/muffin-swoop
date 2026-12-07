@@ -169,7 +169,7 @@ async function readyToTake(item: chrome.downloads.DownloadItem): Promise<Desktop
   return { port: settings.port, info };
 }
 
-// Firefox 的下载项没有 finalUrl，只能从重定向记录里还原跳转目标
+// Firefox 的下载项没有 finalUrl，url 是跳转后的地址，只能从重定向记录里还原原始链接
 const redirects = new RedirectLog();
 if (!browser.downloads.onDeterminingFilename && browser.webRequest.onBeforeRedirect) {
   browser.webRequest.onBeforeRedirect.addListener((details) => redirects.record(details.url, details.redirectUrl),
@@ -194,10 +194,13 @@ async function handOff(item: chrome.downloads.DownloadItem, { port, info }: Desk
   // （跳转后按目标站点）；发起下载的页面只决定 Referer，用它选分区会拿到别的站点下的分区 Cookie
   const storeId = (item as { cookieStoreId?: string }).cookieStoreId || undefined;
   const scope = (url: string): CookieScope => ({ storeId, topLevelUrl: url });
-  // 用原始 URL 而不是 finalUrl：重定向后的签名链接往往很快过期，续传时还得从头走一遍
-  const body = await buildTask(item.url, item.referrer, scope(item.url));
+  // 用原始 URL 而不是 finalUrl：重定向后的签名链接往往很快过期，续传时还得从头走一遍。
+  // Chromium 的 url 是原始链接；Firefox 的 url 已是跳转后的地址，从重定向记录倒推原始链接
+  const original = item.finalUrl ? undefined : redirects.originalUrl(item.url);
+  const url = original ?? item.url;
+  const body = await buildTask(url, item.referrer, scope(url));
   // 已登录站点常跳到另一个域名再发文件，那个域名的登录 Cookie 也要交给 Swoop
-  const target = redirectTarget(item.url, item.finalUrl || redirects.finalUrl(item.url));
+  const target = redirectTarget(url, original ? item.url : item.finalUrl || redirects.finalUrl(item.url));
   const targetCookie = target ? await cookieHeader(target, scope(target)) : undefined;
   if (target && targetCookie) body.redirect_cookies = [[new URL(target).origin, targetCookie]];
   body.mime = item.mime || undefined;
@@ -210,7 +213,7 @@ async function handOff(item: chrome.downloads.DownloadItem, { port, info }: Desk
     await browser.downloads.cancel(item.id).catch(() => {});
     await browser.downloads.erase({ id: item.id }).catch(() => {});
   }
-  await record(item.url, result, true).catch(() => {});
+  await record(url, result, true).catch(() => {});
   return result.ok;
 }
 

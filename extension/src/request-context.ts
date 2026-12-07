@@ -64,6 +64,20 @@ export class RedirectLog {
     }
     return current === url ? undefined : current;
   }
+
+  /** Firefox 下载项的 url 已是跳转后的地址：倒着顺跳转链找回最初的链接；同一地址由几处跳来时取最近一次。 */
+  originalUrl(url: string, now = Date.now()): string | undefined {
+    const seen = new Set([url]);
+    let current = url;
+    for (;;) {
+      let from: string | undefined;
+      for (const [key, hop] of this.hops) if (hop.to === current && now - hop.at < this.ttlMs) from = key;
+      if (from === undefined || seen.has(from)) break;
+      seen.add(from);
+      current = from;
+    }
+    return current === url ? undefined : current;
+  }
 }
 
 /** 浏览器下载跳到了别的源（如登录后从 download.* 跳到 edelivery.*）时返回跳转目标；同源或非 HTTP(S) 返回 undefined。 */

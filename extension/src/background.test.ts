@@ -410,14 +410,16 @@ describe("浏览器下载接管", () => {
     expect(chromeMock.downloads.pause).toHaveBeenCalledWith(7);
     expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
   });
-  it("Firefox 容器下载使用下载项的 Cookie 存储，并从重定向记录还原跳转目标", async () => {
+  it("Firefox 容器下载使用下载项的 Cookie 存储，并从重定向记录还原原始链接与跳转目标", async () => {
     chromeMock.downloads.onDeterminingFilename = undefined;
     vi.resetModules();
     vi.clearAllMocks();
     await import("./background");
     const url = "https://download.example.com/file.zip";
     redirected({ url, redirectUrl: "https://edelivery.example.net/akam/file.zip?sig=1" });
-    created({ ...download, url, finalUrl: undefined, cookieStoreId: "firefox-container-1" } as unknown as chrome.downloads.DownloadItem);
+    // Firefox 下载项的 url 是跳转后的地址，没有 finalUrl
+    created({ ...download, url: "https://edelivery.example.net/akam/file.zip?sig=1", finalUrl: undefined,
+      cookieStoreId: "firefox-container-1" } as unknown as chrome.downloads.DownloadItem);
     await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7));
     expect(JSON.parse(posts()[0]![1]!.body as string)).toEqual(protocol.requests.auto_redirect);
     expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url, storeId: "firefox-container-1" });
