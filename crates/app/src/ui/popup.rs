@@ -80,7 +80,7 @@ fn ensure_window_with(
     false
 }
 
-/// 画一个独立窗口；返回 true 表示用户点了关闭按钮或按了 Esc
+/// 画一个独立窗口；返回 true 表示用户点了关闭按钮或按了 Esc（用来收起下拉菜单、退出输入框的 Esc 除外）
 pub fn show(
     ctx: &egui::Context,
     id: ViewportId,
@@ -137,6 +137,8 @@ pub fn show_with_margin(
     }
     let mut add_contents = Some(add_contents);
     ctx.show_viewport_immediate(id, builder, |ui, _class| {
+        // 收起下拉菜单、退出输入框的 Esc 不关窗：下拉菜单画的时候就关了，要在画内容之前判断
+        let esc_owned = crate::ui::dialog::esc_owned(ui.ctx());
         egui::CentralPanel::default().frame(Frame::new().fill(p.surface).inner_margin(Margin::same(margin))).show(
             ui,
             |ui| {
@@ -145,7 +147,8 @@ pub fn show_with_margin(
                 }
             },
         );
-        ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape))
+        crate::ui::dialog::remember_keyboard(ui.ctx());
+        ui.input(|i| i.viewport().close_requested() || (!esc_owned && i.key_pressed(egui::Key::Escape)))
     })
 }
 
@@ -254,6 +257,72 @@ fn show_inline(
             });
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Event, Key, Modifiers, RawInput, ViewportBuilder, ViewportId, ViewportInfo};
+
+    use crate::theme::Palette;
+
+    fn escape() -> Vec<Event> {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .into()
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Poke {
+        None,
+        OpenDropdown,
+        FocusField,
+    }
+
+    /// 一帧：窗口里一个下拉框和一个输入框；返回窗口是否要关
+    fn frame(ctx: &egui::Context, events: Vec<Event>, poke: Poke) -> bool {
+        let id = ViewportId::from_hash_of("esc-test");
+        let mut raw = RawInput { events, ..Default::default() };
+        // 窗口已建好（测试里没有原生窗口，内容嵌在根视口里画）
+        raw.viewports.insert(id, ViewportInfo { native_pixels_per_point: Some(1.0), ..Default::default() });
+        let mut close = false;
+        let mut text = String::from("https://example.test/a.zip");
+        let mut output = ctx.run_ui(raw, |ui| {
+            close = super::show(ui.ctx(), id, ViewportBuilder::default(), &Palette::light(), |ui| {
+                let combo = egui::ComboBox::from_id_salt("queue").selected_text("main").show_ui(ui, |ui| {
+                    ui.label("main");
+                });
+                if poke == Poke::OpenDropdown {
+                    egui::Popup::open_id(ui.ctx(), combo.response.id.with("popup"));
+                }
+                let field = ui.text_edit_singleline(&mut text);
+                if poke == Poke::FocusField {
+                    field.request_focus();
+                }
+            });
+        });
+        output.textures_delta.clear();
+        close
+    }
+
+    #[test]
+    fn esc_closes_a_dropdown_or_leaves_a_field_before_it_closes_the_window() {
+        for poke in [Poke::OpenDropdown, Poke::FocusField] {
+            let ctx = egui::Context::default();
+            frame(&ctx, vec![], poke);
+            frame(&ctx, vec![], Poke::None);
+            assert!(!frame(&ctx, escape(), Poke::None), "第一下 Esc 只收起下拉菜单或退出输入框");
+            assert!(frame(&ctx, escape(), Poke::None), "再按一次关窗");
+        }
+        let ctx = egui::Context::default();
+        frame(&ctx, vec![], Poke::None);
+        assert!(frame(&ctx, escape(), Poke::None), "没有下拉菜单和焦点时 Esc 直接关窗");
+    }
 }
 
 #[derive(Default)]
