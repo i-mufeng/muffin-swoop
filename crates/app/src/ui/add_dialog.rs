@@ -21,8 +21,9 @@ pub struct AddDialog {
     browser_note: Option<String>,
     /// 浏览器交来、Swoop 还在探测的链接：桥接令牌 →（原样链接，预览里的键）；探测完之前不能开始下载
     browser_pending: HashMap<u64, (String, String)>,
-    /// 浏览器交来、已探测完的链接，按预览里的键：提交时复用探测结果；关窗或撤下时丢弃应答，浏览器继续下载
-    browser_probed: HashMap<String, BrowserProbe>,
+    /// 浏览器交来、已探测完的链接，按预览里的键：提交时复用探测结果；关窗或撤下时丢弃应答，浏览器继续下载。
+    /// 同一链接可能交来几次（对话框被挡住时用户又点了一次），每次都有自己的应答
+    browser_probed: HashMap<String, Vec<BrowserProbe>>,
     /// 收到浏览器下载的时刻，窗口真正画出来时记一条耗时日志
     shown_since: Option<Instant>,
     /// 点了「开始下载」、正缩进右下角变成下载卡片
@@ -48,6 +49,13 @@ impl BrowserProbe {
     /// 桥接已不再等（超时或浏览器断开），浏览器正在自己下载，不能再建一份
     fn abandoned(&self) -> bool {
         self.reply.as_ref().is_some_and(|reply| !reply.waiting())
+    }
+}
+
+/// 同一链接的几次浏览器交接都由这一个任务接手，浏览器那边的几份下载都取消
+fn accept_all(probes: Vec<BrowserProbe>, id: TaskId) {
+    for reply in probes.into_iter().filter_map(|probe| probe.reply) {
+        reply.accept(id);
     }
 }
 
@@ -128,16 +136,31 @@ impl AddDialog {
         let size = probe.size.map(|s| format!(" · {}", super::format::bytes(s))).unwrap_or_default();
         self.browser_note = Some(swoop_i18n::trf!("来自浏览器：{file_name}{size}"));
         self.browser_names.insert(key.clone(), file_name);
-        self.browser_probed.insert(key, BrowserProbe { token, url, probe, reply });
+        self.browser_probed.entry(key).or_default().push(BrowserProbe { token, url, probe, reply });
+    }
+
+    /// 按令牌取出已探测完的那一次交接，同一链接的其它交接不受影响
+    fn take_probed(&mut self, token: u64) -> Option<(String, BrowserProbe)> {
+        let key = self.browser_probed.iter().find(|(_, probes)| probes.iter().any(|p| p.token == token))?.0.clone();
+        let probes = self.browser_probed.get_mut(&key)?;
+        let probe = probes.remove(probes.iter().position(|p| p.token == token)?);
+        if probes.is_empty() {
+            self.browser_probed.remove(&key);
+        }
+        Some((key, probe))
     }
 
     /// 探测失败、等待超时或浏览器断开，浏览器自己下：撤下这条链接，草稿里没别的链接就关窗。返回是否撤下了
     pub fn withdraw_from_browser(&mut self, token: u64) -> bool {
-        let found = self.browser_pending.remove(&token).or_else(|| {
-            let key = self.browser_probed.iter().find(|(_, probed)| probed.token == token)?.0.clone();
-            self.browser_probed.remove(&key).map(|probed| (probed.url, key))
-        });
+        let found = self
+            .browser_pending
+            .remove(&token)
+            .or_else(|| self.take_probed(token).map(|(key, probe)| (probe.url, key)));
         let Some((url, key)) = found else { return false };
+        // 同一链接还有别的浏览器交接在等，草稿里的这条链接和它的请求头留给那一次
+        if self.browser_pending.values().any(|(_, pending)| *pending == key) || self.browser_probed.contains_key(&key) {
+            return true;
+        }
         self.browser_headers.remove(&key);
         self.browser_names.remove(&key);
         self.text = self.text.lines().filter(|line| line.trim() != url.trim()).collect::<Vec<_>>().join("\n");
@@ -559,8 +582,10 @@ impl SwoopApp {
         let mut retry = Vec::new();
         let mut started = Vec::new();
         for url in urls {
-            let probed = self.add_dialog.browser_probed.remove(&url);
-            if probed.as_ref().is_some_and(BrowserProbe::abandoned) {
+            let mut probed = self.add_dialog.browser_probed.remove(&url).unwrap_or_default();
+            let from_browser = !probed.is_empty();
+            probed.retain(|probe| !probe.abandoned());
+            if from_browser && probed.is_empty() {
                 continue;
             }
             let headers = self.add_dialog.browser_headers.get(&url).cloned().unwrap_or_default();
@@ -571,7 +596,7 @@ impl SwoopApp {
                 self.add_dialog.ftp.prepare(&url).and_then(|(ftp, credentials)| {
                     self.engine.enqueue_ftp(options, self.add_dialog.queue, ftp, credentials).map_err(|e| e.to_string())
                 })
-            } else if let Some(probed) = &probed {
+            } else if let Some(probed) = probed.first() {
                 // 复用桥接刚做的探测：一次性或限次链接经不起再请求一次
                 self.engine.enqueue_probed(options, self.add_dialog.queue, probed.probe.clone()).map_err(|e| e.to_string())
             } else {
@@ -579,14 +604,12 @@ impl SwoopApp {
             };
             match result {
                 Ok(id) => {
-                    if let Some(BrowserProbe { reply: Some(reply), .. }) = probed {
-                        reply.accept(id);
-                    }
+                    accept_all(probed, id);
                     started.push(id)
                 }
                 Err(e) => {
                     // 浏览器那边仍在等，用户可以重试或取消
-                    if let Some(probed) = probed {
+                    if !probed.is_empty() {
                         self.add_dialog.browser_probed.insert(url.clone(), probed);
                     }
                     failed.push(format!("{url}\n  {e}"));
@@ -765,11 +788,8 @@ mod tests {
         assert_eq!(end, Rect::from_min_size(to, super::super::download_card::SIZE));
     }
 
-    #[test]
-    fn browser_downloads_are_handed_back_when_cancelled_withdrawn_or_late() {
-        use crate::bridge::AskReply;
-        use tokio::sync::oneshot::error::TryRecvError;
-        let probe = |name: &str| swoop_core::ProbeInfo {
+    fn probe(name: &str) -> swoop_core::ProbeInfo {
+        swoop_core::ProbeInfo {
             final_url: "https://a.test/x".parse().unwrap(),
             file_name: name.into(),
             size: Some(3),
@@ -777,7 +797,13 @@ mod tests {
             etag: None,
             last_modified: None,
             content_type: None,
-        };
+        }
+    }
+
+    #[test]
+    fn browser_downloads_are_handed_back_when_cancelled_withdrawn_or_late() {
+        use crate::bridge::AskReply;
+        use tokio::sync::oneshot::error::TryRecvError;
         let mut dialog = AddDialog::new(Path::new("."));
         let (reply, mut answer) = AskReply::pair();
         dialog.begin_from_browser(1, "https://a.test/x.zip".into(), vec![]);
@@ -792,7 +818,7 @@ mod tests {
         dialog.begin_from_browser(2, "https://a.test/y.zip".into(), vec![]);
         dialog.finish_from_browser(2, probe("y.zip"), Some(reply));
         drop(answer);
-        assert!(dialog.browser_probed["https://a.test/y.zip"].abandoned());
+        assert!(dialog.browser_probed["https://a.test/y.zip"][0].abandoned());
         assert!(dialog.withdraw_from_browser(2));
         assert!(!dialog.open && dialog.browser_probed.is_empty());
 
@@ -800,6 +826,35 @@ mod tests {
         let (reply, mut answer) = AskReply::pair();
         dialog.finish_from_browser(3, probe("z.zip"), Some(reply));
         assert!(matches!(answer.try_recv(), Err(TryRecvError::Closed)));
+    }
+
+    #[test]
+    fn repeated_browser_handoffs_of_one_link_each_keep_their_reply() {
+        use crate::bridge::AskReply;
+        use tokio::sync::oneshot::error::TryRecvError;
+        let url = "https://a.test/x.zip";
+        let mut dialog = AddDialog::new(Path::new("."));
+        let mut answers = Vec::new();
+        for token in 1..=3 {
+            let (reply, answer) = AskReply::pair();
+            dialog.begin_from_browser(token, url.into(), vec![("Cookie".into(), format!("n={token}"))]);
+            dialog.finish_from_browser(token, probe("x.zip"), Some(reply));
+            answers.push(answer);
+        }
+        assert!(
+            answers.iter_mut().all(|a| matches!(a.try_recv(), Err(TryRecvError::Empty))),
+            "后来的交接不能挤掉先前的应答"
+        );
+
+        // 撤下其中一次：链接和请求头留给另外两次
+        assert!(dialog.withdraw_from_browser(1));
+        assert!(matches!(answers[0].try_recv(), Err(TryRecvError::Closed)));
+        assert!(dialog.open && dialog.text.contains(url) && dialog.browser_headers.contains_key(url));
+        assert_eq!(dialog.browser_probed[url].iter().map(|p| p.token).collect::<Vec<_>>(), [2, 3]);
+
+        // 提交：同一个任务接手剩下的每一次，浏览器那边的下载都取消
+        accept_all(dialog.browser_probed.remove(url).unwrap(), TaskId(9));
+        assert!(answers[1..].iter_mut().all(|a| a.try_recv() == Ok(TaskId(9))));
     }
 
     #[test]
