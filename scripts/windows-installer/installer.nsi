@@ -506,10 +506,14 @@ SectionEnd
       ${IfThen} $PassiveMode != 1 ${|} MessageBox MB_OKCANCEL "$(appRunningOkKill)" IDOK kill IDCANCEL cancel ${|}
       kill:
         ; Swoop: ask the running instance to quit normally (tasks saved, database closed) and
-        ; give it ten seconds; only then end the process.
+        ; give it ten seconds; only then end the process. The installed CLI is the running
+        ; app's own version. Any exit code but 0 means the request never reached it (a version
+        ; without quit, an instance using another account's or data directory), so waiting
+        ; would only stall: end the process right away.
         IfFileExists "$INSTDIR\swoop-cli.exe" 0 force_kill
           nsExec::Exec '"$INSTDIR\swoop-cli.exe" quit'
           Pop $R0
+          StrCmp $R0 "0" 0 force_kill
           StrCpy $R1 0
           wait_quit:
             Sleep 500

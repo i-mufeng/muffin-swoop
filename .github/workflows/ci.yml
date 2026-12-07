@@ -142,9 +142,20 @@ jobs:
           foreach ($name in '.swoop-backup-test-0', '.swoop-new-test-1', '.swoop-rollback-test') {
             Set-Content -LiteralPath (Join-Path $dir $name) -Value 'updater leftover'
           }
+          # A running app the installed CLI cannot reach (a stand-in under the same process name;
+          # no instance owns this account's data directory) is ended right away, not after the
+          # ten-second wait for a quit request that never arrived.
+          $standIn = Join-Path $env:RUNNER_TEMP 'swoop-running'
+          $null = New-Item -ItemType Directory -Force -Path $standIn
+          Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\PING.EXE') -Destination (Join-Path $standIn 'swoop.exe')
+          $running = Start-Process -FilePath (Join-Path $standIn 'swoop.exe') -ArgumentList '-n', '120', '127.0.0.1' -WindowStyle Hidden -PassThru
+          $watch = [Diagnostics.Stopwatch]::StartNew()
           # _?= keeps the uninstaller in place so -Wait covers the whole removal.
           $p = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait -PassThru
+          $watch.Stop()
           if ($p.ExitCode -ne 0) { throw "Uninstaller exited with $($p.ExitCode)" }
+          if (-not $running.WaitForExit(2000)) { Stop-Process -Id $running.Id -Force; throw 'Uninstall left the running app alone' }
+          if ($watch.Elapsed.TotalSeconds -ge 8) { throw "Uninstall took $([int]$watch.Elapsed.TotalSeconds)s waiting for an undeliverable quit request" }
           foreach ($name in 'swoop.exe', 'swoop-cli.exe', 'build-info.txt') {
             if (Test-Path -LiteralPath (Join-Path $dir $name)) { throw "Uninstall left $name behind" }
           }
