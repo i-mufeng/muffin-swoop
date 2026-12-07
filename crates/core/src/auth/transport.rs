@@ -7,6 +7,7 @@ use bytes::Bytes;
 use curl::easy::{Auth, Easy2, Handler, List, WriteError};
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use swoop_i18n::trf;
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
@@ -374,11 +375,11 @@ const AUTH_ERROR: u32 = 94;
 /// Turns a failed transfer into the most specific error available. `proxy` tells whose
 /// challenge was being answered when the handshake stopped.
 fn explain(code: u32, proxy: bool, diagnosis: Option<Diagnosis>) -> Error {
-    let peer = if proxy { "代理" } else { "站点" };
+    let peer = if proxy { swoop_i18n::text("代理", "the proxy") } else { swoop_i18n::text("站点", "the site") };
     let message = match diagnosis {
-        Some(Diagnosis::CertificateRevoked) => format!("{peer}的 TLS 证书已被吊销，已拒绝连接"),
+        Some(Diagnosis::CertificateRevoked) => trf!("{peer}的 TLS 证书已被吊销，已拒绝连接"),
         Some(Diagnosis::RevocationUnknown) => {
-            format!("无法确认{peer}的 TLS 证书是否已被吊销，已拒绝连接；请检查证书吊销服务（CRL/OCSP）是否可达")
+            trf!("无法确认{peer}的 TLS 证书是否已被吊销，已拒绝连接；请检查证书吊销服务（CRL/OCSP）是否可达")
         }
         Some(Diagnosis::Handshake(status)) if code == AUTH_ERROR => handshake_message(peer, status),
         None if code == AUTH_ERROR => handshake_message(peer, None),
@@ -392,23 +393,23 @@ fn explain(code: u32, proxy: bool, diagnosis: Option<Diagnosis>) -> Error {
 fn handshake_message(peer: &str, status: Option<u32>) -> String {
     match status {
         // SEC_E_INVALID_TOKEN
-        Some(0x8009_0308) => format!(
+        Some(0x8009_0308) => trf!(
             "系统拒绝了{peer}的认证质询（SSPI 0x80090308）：质询不完整，常见于未提供 NetBIOS 域名和计算机名的第三方 NTLM 实现，当前 Windows 不再接受。请改用 Negotiate、Digest 或 Basic，或让{peer}管理员更新 NTLM 实现"
         ),
         // SEC_E_UNSUPPORTED_FUNCTION
-        Some(0x8009_0302) => format!(
+        Some(0x8009_0302) => trf!(
             "系统不支持{peer}要求的认证握手（SSPI 0x80090302）：对方可能只接受 NTLMv1，或系统策略已禁用 NTLM。请改用 Negotiate/Kerberos，或联系管理员"
         ),
         // SEC_E_LOGON_DENIED
-        Some(0x8009_030C) => format!("系统未能用该账号向{peer}登录（SSPI 0x8009030C）：请检查用户名、域和密码"),
+        Some(0x8009_030C) => trf!("系统未能用该账号向{peer}登录（SSPI 0x8009030C）：请检查用户名、域和密码"),
         // SEC_E_TARGET_UNKNOWN, SEC_E_NO_CREDENTIALS, SEC_E_NO_AUTHENTICATING_AUTHORITY, SEC_E_WRONG_PRINCIPAL
-        Some(code @ (0x8009_0303 | 0x8009_030E | 0x8009_0311 | 0x8009_0322)) => format!(
+        Some(code @ (0x8009_0303 | 0x8009_030E | 0x8009_0311 | 0x8009_0322)) => trf!(
             "系统无法为{peer}取得登录凭据（SSPI 0x{code:08X}）：没有可用的 Kerberos 票据或无法联系域控制器。请确认已登录域，或改用账号密码"
         ),
-        Some(code) => format!(
+        Some(code) => trf!(
             "系统认证组件拒绝了与{peer}的握手（SSPI 0x{code:08X}）：请检查认证方式和账号格式（域\\用户名）"
         ),
-        None => format!(
+        None => trf!(
             "系统认证组件拒绝了与{peer}的握手（libcurl 错误 {AUTH_ERROR}）：请检查认证方式、账号格式（域\\用户名）和系统登录状态"
         ),
     }
@@ -446,6 +447,26 @@ mod tests {
 
     #[test]
     fn handshake_refusals_name_the_peer_and_the_status() {
+        let _locale = crate::test_locale(swoop_i18n::Language::English);
+        let text = |code, proxy, diagnosis| match explain(code, proxy, diagnosis) {
+            Error::Authentication(message) => message,
+            other => panic!("expected an authentication error, got {other:?}"),
+        };
+        let statuses = [0x8009_0308, 0x8009_0302, 0x8009_030C, 0x8009_0303, 0x8009_0001];
+        let mut messages: Vec<String> =
+            statuses.iter().map(|status| text(94, true, Some(Diagnosis::Handshake(Some(*status))))).collect();
+        messages.push(text(94, false, None));
+        messages.push(text(60, false, Some(Diagnosis::CertificateRevoked)));
+        messages.push(text(60, true, Some(Diagnosis::RevocationUnknown)));
+        for message in &messages {
+            assert!(message.is_ascii() && message.contains("the "), "{message}");
+        }
+        assert!(messages[0].contains("the proxy") && messages[0].contains("0x80090308"), "{}", messages[0]);
+        assert!(messages[4].contains("0x80090001"), "{}", messages[4]);
+        assert!(messages[5].contains("the site") && messages[5].contains("libcurl error 94"), "{}", messages[5]);
+        drop(_locale);
+
+        let _locale = crate::test_locale(swoop_i18n::Language::Chinese);
         let Error::Authentication(message) = explain(94, true, Some(Diagnosis::Handshake(Some(0x8009_0308)))) else {
             panic!("expected an authentication error");
         };

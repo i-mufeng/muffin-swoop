@@ -1065,5 +1065,14 @@
   "无法检查商店更新：{error}": "Could not check Microsoft Store for updates: {error}",
   "此版本由 Microsoft Store 管理更新。": "Updates for this version are managed by Microsoft Store.",
   "前往 Microsoft Store 更新": "Update in Microsoft Store",
-  "打开 Microsoft Store": "Open Microsoft Store"
+  "打开 Microsoft Store": "Open Microsoft Store",
+  "{peer}的 TLS 证书已被吊销，已拒绝连接": "The TLS certificate of {peer} has been revoked, so the connection was refused",
+  "无法确认{peer}的 TLS 证书是否已被吊销，已拒绝连接；请检查证书吊销服务（CRL/OCSP）是否可达": "Could not confirm whether the TLS certificate of {peer} has been revoked, so the connection was refused. Check that the certificate revocation service (CRL/OCSP) is reachable",
+  "系统拒绝了{peer}的认证质询（SSPI 0x80090308）：质询不完整，常见于未提供 NetBIOS 域名和计算机名的第三方 NTLM 实现，当前 Windows 不再接受。请改用 Negotiate、Digest 或 Basic，或让{peer}管理员更新 NTLM 实现": "The system rejected the authentication challenge from {peer} (SSPI 0x80090308): the challenge is incomplete. This is common with third-party NTLM implementations that omit the NetBIOS domain and computer names, which current Windows no longer accepts. Switch to Negotiate, Digest or Basic, or ask the administrator of {peer} to update its NTLM implementation",
+  "系统不支持{peer}要求的认证握手（SSPI 0x80090302）：对方可能只接受 NTLMv1，或系统策略已禁用 NTLM。请改用 Negotiate/Kerberos，或联系管理员": "The system does not support the authentication handshake {peer} requires (SSPI 0x80090302): it may accept only NTLMv1, or system policy has disabled NTLM. Switch to Negotiate/Kerberos, or contact your administrator",
+  "系统未能用该账号向{peer}登录（SSPI 0x8009030C）：请检查用户名、域和密码": "The system could not sign in to {peer} with this account (SSPI 0x8009030C): check the username, domain and password",
+  "系统无法为{peer}取得登录凭据（SSPI 0x{code:08X}）：没有可用的 Kerberos 票据或无法联系域控制器。请确认已登录域，或改用账号密码": "The system could not obtain sign-in credentials for {peer} (SSPI 0x{code:08X}): no Kerberos ticket is available or the domain controller cannot be reached. Make sure you are signed in to the domain, or use a username and password instead",
+  "系统认证组件拒绝了与{peer}的握手（SSPI 0x{code:08X}）：请检查认证方式和账号格式（域\\用户名）": "The system authentication component refused the handshake with {peer} (SSPI 0x{code:08X}): check the authentication method and the account format (domain\\username)",
+  "系统认证组件拒绝了与{peer}的握手（libcurl 错误 {AUTH_ERROR}）：请检查认证方式、账号格式（域\\用户名）和系统登录状态": "The system authentication component refused the handshake with {peer} (libcurl error {AUTH_ERROR}): check the authentication method, the account format (domain\\username) and the system sign-in state",
+  "代理设置在保存期间被其他操作修改，请重试": "The proxy settings were changed by another operation while saving. Try again"
 }

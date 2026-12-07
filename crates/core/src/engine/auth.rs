@@ -150,7 +150,7 @@ impl Engine {
         let committed = {
             let mut current = self.inner.network.lock().unwrap();
             let save = if current.policy.proxy_auth != previous {
-                Err(Error::Authentication("代理设置在保存期间被其他操作修改，请重试".into()))
+                Err(Error::Authentication(swoop_i18n::tr!("代理设置在保存期间被其他操作修改，请重试").into()))
             } else if let Some(store) = &self.inner.store {
                 serde_json::to_string(&replacement.policy)
                     .map_err(Error::from)

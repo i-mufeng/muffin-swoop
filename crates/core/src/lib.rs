@@ -46,3 +46,19 @@ pub use swoop_ftp::{ActiveMode, FtpConfig, FtpCredentials, FtpDataMode, FtpProxy
 pub use target::{TargetLease, TargetRegistry};
 pub use task::{SegmentSnapshot, TaskId, TaskProperties, TaskSnapshot, TaskStatus};
 pub use util::PART_SUFFIX;
+
+/// The interface language is process-wide. A unit test that reads translated text holds this
+/// for as long as it does, so a test in another language cannot change it underneath.
+#[cfg(test)]
+pub(crate) fn test_locale(language: swoop_i18n::Language) -> impl Drop {
+    struct Locale(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    impl Drop for Locale {
+        fn drop(&mut self) {
+            swoop_i18n::set_language(swoop_i18n::Language::default());
+        }
+    }
+    static LOCALE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = Locale(LOCALE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    swoop_i18n::set_language(language);
+    guard
+}

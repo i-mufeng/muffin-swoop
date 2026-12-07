@@ -114,6 +114,7 @@ mod tests {
 
     #[test]
     fn transfer_failures_are_classified_without_raw_library_text() {
+        let _locale = crate::test_locale(swoop_i18n::Language::Chinese);
         let message = |code, status| failure_message(&Error::Transfer { code, status });
         for (code, status, expected) in [
             (67, 530, "用户名或密码"),
