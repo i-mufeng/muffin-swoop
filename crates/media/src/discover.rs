@@ -29,29 +29,23 @@ fn candidates(variable: impl Fn(&str) -> Option<OsString>, program_dir: Option<&
         directories.extend(std::env::split_paths(&path).filter(|entry| entry.is_absolute()));
     }
     if cfg!(windows) {
+        // Any local account can create folders in %ProgramData% and at the
+        // drive root, so a default location there that is not installed would
+        // run another user's program. Only the current user's profile, Program
+        // Files and package-manager roots the environment names are searched;
+        // global installs elsewhere are found through PATH.
         let local = directory("LOCALAPPDATA");
         let profile = directory("USERPROFILE");
-        let data = directory("ProgramData");
         directories.extend(local.as_ref().map(|local| local.join("Microsoft").join("WinGet").join("Links")));
         directories.extend(directory("SCOOP").or(profile.map(|home| home.join("scoop"))).map(|scoop| scoop.join("shims")));
-        directories.extend(
-            directory("SCOOP_GLOBAL")
-                .or(data.as_ref().map(|data| data.join("scoop")))
-                .map(|scoop| scoop.join("shims")),
-        );
-        directories.extend(
-            directory("ChocolateyInstall").or(data.map(|data| data.join("chocolatey"))).map(|root| root.join("bin")),
-        );
         for root in [directory("ProgramFiles"), directory("ProgramFiles(x86)"), local.map(|local| local.join("Programs"))]
             .into_iter()
             .flatten()
         {
             directories.push(root.join("ffmpeg").join("bin"));
         }
-        if let Some(drive) = directory("SystemDrive") {
-            // `C:` alone is drive-relative; the install lives at the drive root.
-            directories.push(PathBuf::from(format!("{}\\", drive.display())).join("ffmpeg").join("bin"));
-        }
+        directories.extend(directory("SCOOP_GLOBAL").map(|scoop| scoop.join("shims")));
+        directories.extend(directory("ChocolateyInstall").map(|root| root.join("bin")));
     } else {
         directories.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/snap/bin"].map(PathBuf::from));
     }
@@ -94,24 +88,37 @@ mod tests {
             ("ProgramFiles(x86)", OsString::from(r"C:\Program Files (x86)")),
             ("SystemDrive", OsString::from("C:")),
         ];
+        // Locations any local account can create (%ProgramData%, the drive
+        // root) are never guessed.
         let found = candidates(lookup(&variables), None);
         assert_eq!(found, [
             r"C:\Users\me\AppData\Local\Microsoft\WinGet\Links\ffmpeg.exe",
             r"C:\Users\me\scoop\shims\ffmpeg.exe",
-            r"C:\ProgramData\scoop\shims\ffmpeg.exe",
-            r"C:\ProgramData\chocolatey\bin\ffmpeg.exe",
             r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
             r"C:\Program Files (x86)\ffmpeg\bin\ffmpeg.exe",
             r"C:\Users\me\AppData\Local\Programs\ffmpeg\bin\ffmpeg.exe",
-            r"C:\ffmpeg\bin\ffmpeg.exe",
         ]
         .map(PathBuf::from));
-        // An explicit Scoop root replaces the default one.
+        // An explicit Scoop root replaces the default one; global package
+        // managers are searched only where the environment names them, after
+        // Program Files.
         let mut relocated = variables.to_vec();
-        relocated.push(("SCOOP", OsString::from(r"D:\scoop")));
+        relocated.extend([
+            ("SCOOP", OsString::from(r"D:\scoop")),
+            ("SCOOP_GLOBAL", OsString::from(r"C:\ProgramData\scoop")),
+            ("ChocolateyInstall", OsString::from(r"C:\ProgramData\chocolatey")),
+        ]);
         let found = candidates(lookup(&relocated), None);
-        assert!(found.contains(&PathBuf::from(r"D:\scoop\shims\ffmpeg.exe")));
-        assert!(!found.contains(&PathBuf::from(r"C:\Users\me\scoop\shims\ffmpeg.exe")));
+        assert_eq!(found, [
+            r"C:\Users\me\AppData\Local\Microsoft\WinGet\Links\ffmpeg.exe",
+            r"D:\scoop\shims\ffmpeg.exe",
+            r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+            r"C:\Program Files (x86)\ffmpeg\bin\ffmpeg.exe",
+            r"C:\Users\me\AppData\Local\Programs\ffmpeg\bin\ffmpeg.exe",
+            r"C:\ProgramData\scoop\shims\ffmpeg.exe",
+            r"C:\ProgramData\chocolatey\bin\ffmpeg.exe",
+        ]
+        .map(PathBuf::from));
         // Nothing is guessed when the environment says nothing.
         assert!(candidates(lookup(&[]), None).is_empty());
     }

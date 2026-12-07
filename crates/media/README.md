@@ -4,7 +4,7 @@
 
 ## 接入
 
-根 workspace 加入 `crates/media`，需要使用的 crate 添加 `swoop-media = { path = "../media" }`。Tokio 运行时需支持进程、文件和异步 IO；本库 manifest 已补 `process` / `net` features。FFmpeg 单独安装，可配置绝对路径；不会运行 shell、安装工具或提升系统权限，也不下载或随应用分发 FFmpeg。`discover_ffmpeg()` 只查找已安装的可执行文件，按顺序检查：程序所在目录及其 `ffmpeg/bin`、`PATH` 中的绝对目录；Windows 再查 WinGet Links、scoop shims（用户与全局）、Chocolatey `bin`、`Program Files\ffmpeg\bin`（含 x86）、`%LOCALAPPDATA%\Programs\ffmpeg\bin`、`%SystemDrive%\ffmpeg\bin`；其他系统再查 `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`/snap/bin`。桌面媒体设置的 FFmpeg 路径留空（或为裸命令名 `ffmpeg`）时使用查找结果并在输入框内显示，也可手动填写或用文件对话框选择；填写了路径就只用该路径，不存在时按原有的能力检查报错。
+根 workspace 加入 `crates/media`，需要使用的 crate 添加 `swoop-media = { path = "../media" }`。Tokio 运行时需支持进程、文件和异步 IO；本库 manifest 已补 `process` / `net` features。FFmpeg 单独安装，可配置绝对路径；不会运行 shell、安装工具或提升系统权限，也不下载或随应用分发 FFmpeg。`discover_ffmpeg()` 只查找已安装的可执行文件，按顺序检查：程序所在目录及其 `ffmpeg/bin`、`PATH` 中的绝对目录；Windows 再查 WinGet Links、用户 scoop shims、`Program Files\ffmpeg\bin`（含 x86）、`%LOCALAPPDATA%\Programs\ffmpeg\bin`，以及环境变量 `SCOOP_GLOBAL` / `ChocolateyInstall` 指明的全局 shims 与 `bin`。任何本地账户都能在 `%ProgramData%` 和盘符根目录下建文件夹，所以不猜这些位置的默认目录（包括 `%SystemDrive%\ffmpeg\bin`），装在那里的全局 FFmpeg 经 `PATH` 找到；其他系统再查 `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`/snap/bin`。桌面媒体设置的 FFmpeg 路径留空（或为裸命令名 `ffmpeg`）时使用查找结果并在输入框内显示，也可手动填写或用文件对话框选择；填写了路径就只用该路径，不存在时按原有的能力检查报错。
 
 ```rust,ignore
 use swoop_media::{MediaConfig, MediaDownloader, MediaRequest, MediaSelection, MediaSource};
@@ -321,4 +321,4 @@ cargo clippy -p swoop-media -p swoop-app -p swoop-core --all-targets --locked --
 - 真实 FFmpeg：`real_media` 17 项和库内分片续传 1 项全部通过。新增的 `converted_ttml_stpp_and_boxed_webvtt_subtitles_match_language_timing_and_container` 用 FFmpeg 生成的音视频配上手工构造的字幕分片，覆盖 DASH 独立 TTML 文档、DASH `stpp`、DASH `wvtt`、HLS fMP4 `wvtt`、HLS fMP4 `stpp` 五种来源，各输出 MP4 与 MKV；FFprobe 检查字幕编码与语言，重新解码核对字幕正文与起止时间，缺少字幕分片（404）时不完成、不留目标文件。
 - 确定性测试：转换结果的转义与条目合并、HLS 时间对齐（含单条 `elst`）、网关以能力地址提供内存中的 WebVTT、直播选择转换字幕被拒绝；MMSH 中转经本地需认证的 HTTP 代理取到不可直连的 `media.invalid` 来源，代理收到账号密码和播放器协商字段，密码错误时录制失败，MMST 配置代理时被拒绝；FFmpeg 候选位置的顺序与去重；代理密码写入凭据库后设置 JSON 只含引用、重启后可用、取消登录后条目删除（应用测试使用内存凭据库）。
 
-未覆盖：真实播出系统产出的 TTML/IMSC 或 `wvtt` 流没有实测，字幕分片均为按规范手工构造；IMSC 的样式、区域与图像档不转换。没有真实 MMS 服务器经真实代理的录制，MMSH 代理只由本地夹具验证；MMST 没有验证。FFmpeg 查找只在本机（WinGet Links 命中）实际运行，scoop、Chocolatey、手动安装目录和程序目录由候选顺序测试覆盖，未在装有这些来源的机器上执行。系统凭据库的保存与读取没有针对真实 Windows 凭据管理器做端到端测试；文件选择对话框没有自动化测试。macOS 未在本批执行。
+未覆盖：真实播出系统产出的 TTML/IMSC 或 `wvtt` 流没有实测，字幕分片均为按规范手工构造；IMSC 的样式、区域与图像档不转换。没有真实 MMS 服务器经真实代理的录制，MMSH 代理只由本地夹具验证；MMST 没有验证。FFmpeg 查找只在本机（WinGet Links 命中）实际运行，scoop、Chocolatey、手动安装目录和程序目录由候选顺序测试覆盖（含不猜 `%ProgramData%` 与盘符根目录），未在装有这些来源的机器上执行。系统凭据库的保存与读取没有针对真实 Windows 凭据管理器做端到端测试；文件选择对话框没有自动化测试。macOS 未在本批执行。
