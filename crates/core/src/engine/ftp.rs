@@ -243,6 +243,11 @@ impl Runtime {
         self.probed.lock().unwrap().modified_unix.map(|modified| format!("ftp-mdtm:{modified}"))
     }
 
+    /// 服务器在本次探测中接受了 `REST`。
+    pub(super) fn rest_supported(&self) -> bool {
+        self.probed.lock().unwrap().rest_supported == Some(true)
+    }
+
     pub(super) fn allow_resume(&self, allowed: bool) -> bool {
         self.resume.store(allowed, Ordering::Relaxed);
         allowed
@@ -273,7 +278,8 @@ impl Runtime {
                             &file_name_from_url(&self.url).unwrap_or_else(|| "download".into()),
                         ),
                         size: info.size,
-                        // 引擎的多连接 Range 续传不适用于 FTP；断点续传由 download 自行校验。
+                        // 引擎的多连接 Range 续传不适用于 FTP；断点续传由 download 自行校验，
+                        // 任务快照里的 resumable 另按 rest_supported 填写。
                         resumable: false,
                         // SIZE/MDTM 均不是强内容身份，不能让同步快捷分支跳过实际下载。
                         etag: None,

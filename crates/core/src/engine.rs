@@ -1412,7 +1412,12 @@ async fn run_task(
         EntityValidators { etag: info.etag.clone(), last_modified: info.last_modified.clone() };
     shared.source_changed.store(false, Ordering::Relaxed);
     shared.total.store(info.size.unwrap_or(0), Ordering::Relaxed);
-    shared.resumable.store(info.resumable, Ordering::Relaxed);
+    // FTP 不走多连接 Range（info.resumable 恒为 false）；对外报告的是这次运行能否用 REST 续传。
+    let resumable = match &network.ftp {
+        Some(ftp) => ftp_resume && ftp.rest_supported(),
+        None => info.resumable,
+    };
+    shared.resumable.store(resumable, Ordering::Relaxed);
 
     {
         let mut map = shared.segments.lock().unwrap();

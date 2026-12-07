@@ -167,7 +167,8 @@ fn anonymous_and_empty_downloads_require_full_ftp_finish_and_are_single_connecti
         let id = engine.add(server.add(dir.path(), name)).unwrap();
         completed(&engine, id);
         let snapshot = engine.snapshot_one(id).unwrap();
-        assert!(!snapshot.resumable);
+        // 单连接，但服务器接受 REST：对用户而言可以断点续传。
+        assert!(snapshot.resumable);
         assert_eq!(snapshot.segments.len(), 1);
         assert_eq!(
             std::fs::read(snapshot.path).unwrap(),
@@ -872,6 +873,8 @@ fn servers_without_rest_download_and_restart_from_zero() {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine(&rt);
         let id = paused_at(&engine, &server, dir.path(), 256 * 1024);
+        // 快照如实报告探测到的 REST 能力，界面据此显示是否支持断点续传。
+        assert_eq!(engine.snapshot_one(id).unwrap().resumable, mode != "no-rest", "{mode}");
         engine.resume(id).unwrap();
         completed(&engine, id);
         assert_eq!(
