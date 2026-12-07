@@ -24,7 +24,7 @@
 | WO-15/16 | 🟡 分支 `wo-15-16-design` | 设计稿待评审 |
 | WO-17 | ✅ | `PRAGMA user_version` = 1，更高版本的库拒绝打开且不改写；迁移框架就位（暂无迁移步骤） |
 | WO-18 | 暂缓 | 实测 5,000 个任务时 `snapshot()` 每次 0.47 ms，不构成瓶颈 |
-| WO-19 | 未开始 | |
+| WO-19 | 推迟到 0.9.0 之后 | `wo-19-platform` 基于旧 main，远端这一轮在托盘、通知、后台启动、商店开机启动等平台代码上改动很大；纯重构无用户可见收益，Windows 行为本机无法验证，不随 0.9.0 发布 |
 
 另：`HEAD` 上 `crates/app/src/browsers.rs:3` 的 `Path` 在 macOS 未使用，严格 Clippy 失败；WO-06 的未提交改动已修正。`HEAD` 有多个文件不符合当前 rustfmt，`cargo fmt` 会改动无关文件。
 
