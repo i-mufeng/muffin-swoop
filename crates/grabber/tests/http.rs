@@ -1404,6 +1404,36 @@ async fn sitemaps_discover_unlinked_pages_within_scope_and_rules() {
 }
 
 #[tokio::test]
+async fn guessed_sitemaps_answered_with_a_page_are_skipped() {
+    let shell = Reply::html("<!DOCTYPE html><div id=app></div>");
+    for (case, sitemap) in [("app shell", shell), ("redirect home", Reply::redirect("/".into()))] {
+        let server = serve(HashMap::from([
+            ("/".into(), Reply::html("<!DOCTYPE html><p>home")),
+            ("/sitemap.xml".into(), sitemap),
+        ]))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = config(&server, root.path());
+        cfg.capture.sitemaps = true;
+        let mut project = Grabber::create(cfg.clone()).unwrap();
+        let result = project.run(CancellationToken::new()).await.unwrap();
+        assert_eq!(result.failed(), 0, "{case}: {:?}", result.pages);
+        assert!(matches!(page(&result, "/sitemap.xml").state, PageState::Skipped(_)), "{case}");
+
+        // Such a page is not handed to the browser either: rendering every
+        // page with a browser that cannot start fails the home page only.
+        let browser = tempfile::NamedTempFile::new().unwrap();
+        cfg.render.enabled = true;
+        cfg.render.every_html_page = true;
+        cfg.render.executable = browser.path().to_path_buf();
+        project.update_config(cfg).unwrap();
+        let result = project.run(CancellationToken::new()).await.unwrap();
+        assert!(matches!(result.pages[0].state, PageState::Failed(_)), "{case}: {:?}", result.pages[0]);
+        assert!(matches!(page(&result, "/sitemap.xml").state, PageState::Skipped(_)), "{case}");
+    }
+}
+
+#[tokio::test]
 async fn sitemap_pages_leave_room_for_the_start_page_resources() {
     let listed = (0..300).map(|number| format!("<url><loc>/listed/{number}</loc></url>")).collect::<String>();
     let home = format!(

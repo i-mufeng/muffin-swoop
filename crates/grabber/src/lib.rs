@@ -683,7 +683,8 @@ impl Grabber {
                 in_flight.insert(index, rank);
                 let ctx = context.clone();
                 let url = self.state.pages[index].url.clone();
-                jobs.spawn(async move { (index, fetch(&ctx, &url).await) });
+                let sitemap = self.state.pages[index].sitemap;
+                jobs.spawn(async move { (index, fetch(&ctx, &url, sitemap).await) });
             }
             let Some(result) = jobs.join_next().await else {
                 break;
@@ -1361,7 +1362,7 @@ enum FetchError {
     Cancelled,
     Denied(String),
     Failed(String),
-    /// HTTP 404/410: an entry the site does not have.
+    /// An entry the site does not have: HTTP 404/410, or a page where a sitemap was expected.
     Missing(String),
 }
 struct Fetched {
@@ -1515,7 +1516,8 @@ async fn pace(context: &Context, url: &Url, delay: Duration) -> std::result::Res
     }
     tokio::select! { biased; _ = context.stop.cancelled() => Err(FetchError::Cancelled), _ = tokio::time::sleep(wait) => Ok(()) }
 }
-async fn fetch(context: &Arc<Context>, raw: &str) -> std::result::Result<Fetched, FetchError> {
+/// `sitemap`: the entry is a sitemap, so a page in its place means the site has none.
+async fn fetch(context: &Arc<Context>, raw: &str, sitemap: bool) -> std::result::Result<Fetched, FetchError> {
     let mut url = canonical(raw).map_err(FetchError::Failed)?;
     for _ in 0..=context.config.max_redirects {
         if !allowed(context, &url) {
@@ -1548,6 +1550,11 @@ async fn fetch(context: &Arc<Context>, raw: &str) -> std::result::Result<Fetched
             .unwrap_or("application/octet-stream");
         let charset = text_encoding::header_charset(raw_type);
         let content_type = raw_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        // Sites without the sitemap often answer with a page instead of a 404:
+        // an app shell, or a redirect to the home page.
+        if sitemap && is_html(&content_type) {
+            return Err(FetchError::Missing("返回的是 HTML 页面".into()));
+        }
         if context.config.render.enabled
             && is_html(&content_type)
             && (context.config.render.every_html_page || raw == context.config.start_url)
