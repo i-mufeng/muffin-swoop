@@ -40,6 +40,11 @@ pub fn system_language() -> Language {
     system_tag().map_or_else(Language::default, |tag| language_for(&tag))
 }
 
+/// SWOOP_LANG 指定的界面语言：只影响本次运行，不写回设置
+pub fn env_language() -> Option<Language> {
+    std::env::var("SWOOP_LANG").ok().and_then(|value| Language::parse(&value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

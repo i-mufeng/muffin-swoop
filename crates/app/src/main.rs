@@ -102,8 +102,8 @@ fn main() -> eframe::Result {
         )
         .init();
 
-    // 界面语言存在数据库里；打开数据库之前的失败提示先按 SWOOP_LANG / 系统语言显示。
-    swoop_i18n::set_language(cli::preferred_language());
+    // 界面语言存在数据库里；打开数据库之前的失败提示先按 SWOOP_LANG / 系统语言显示，系统语言与新装时的判断一致。
+    swoop_i18n::set_language(locale::env_language().unwrap_or_else(locale::system_language));
     let data = instance::data_dir();
     let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build() {
         Ok(rt) => rt,
@@ -171,7 +171,7 @@ fn main() -> eframe::Result {
         swoop_i18n::set_language(language);
     }
     // 环境变量只影响本次运行，不写回设置；要在新装播种默认分类之前应用
-    if let Some(lang) = std::env::var("SWOOP_LANG").ok().and_then(|value| swoop_i18n::Language::parse(&value)) {
+    if let Some(lang) = locale::env_language() {
         swoop_i18n::set_language(lang);
     }
     if fresh_install {
