@@ -1021,8 +1021,9 @@ impl Grabber {
     }
 }
 
-/// Mirror output depends on these entry fields and the capture options only
-/// (plus the format version, bumped when mirroring itself changes).
+/// Mirror output depends on these entry fields and the capture options that
+/// rewriting reads only (plus the format version, bumped when mirroring itself
+/// changes). Options that only steer discovery act through the entries.
 fn mirror_source(completed: &[&PageRecord], config: &GrabberConfig) -> String {
     const FORMAT: u32 = 1;
     let mut digest = Sha256::new();
@@ -1032,7 +1033,13 @@ fn mirror_source(completed: &[&PageRecord], config: &GrabberConfig) -> String {
     };
     field(&FORMAT.to_string());
     field(&config.start_url);
-    field(&serde_json::to_string(&config.capture).expect("capture options serialize"));
+    // Discovery options are hashed at their defaults, so projects that kept
+    // those defaults keep the digests of mirrors written before.
+    let mirrored = CaptureOptions {
+        strip_scripts_from_mirror: config.capture.strip_scripts_from_mirror,
+        ..CaptureOptions::default()
+    };
+    field(&serde_json::to_string(&mirrored).expect("capture options serialize"));
     for page in completed {
         for value in [
             Some(page.url.as_str()),

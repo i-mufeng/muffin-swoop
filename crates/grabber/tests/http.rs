@@ -743,8 +743,18 @@ async fn mirror_names_follow_content_type_and_unchanged_runs_keep_the_mirror() {
     assert!(third.entry_path.unwrap().is_file());
     assert_eq!(mirror_dirs(dir.path()), 1);
 
-    // Changed mirror options produce a new generation.
+    // Options that only steer discovery keep the mirror when no entry changes.
     let mut options = Grabber::open(dir.path()).unwrap();
+    let mut changed = options.snapshot().config;
+    changed.capture.sitemaps = true;
+    changed.capture.lazy_images = false;
+    options.update_config(changed).unwrap();
+    let kept =options.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(kept.downloaded(), 5);
+    assert_eq!(kept.mirror_dir.as_ref(), Some(&regenerated));
+    assert_eq!(mirror_dirs(dir.path()), 1);
+
+    // Changed mirror options produce a new generation.
     let mut changed = options.snapshot().config;
     changed.capture.strip_scripts_from_mirror = true;
     options.update_config(changed).unwrap();
