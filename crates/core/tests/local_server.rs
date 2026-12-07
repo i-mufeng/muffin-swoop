@@ -301,6 +301,60 @@ fn sha256_is_verified_after_download_and_survives_restart() {
 }
 
 #[test]
+fn overwrite_checks_sha256_before_replacing_original() {
+    use sha2::{Digest, Sha256};
+    use swoop_core::{Event, FileConflictPolicy, TaskProperties};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let body = Arc::new(make_body(128 * 1024));
+    let server = start_server(body.clone(), true, "checked.bin");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("checked.bin");
+    let original = b"original file";
+    std::fs::write(&path, original).unwrap();
+    let previous = dir.path().join("checked.bin.sha256-mismatch");
+    std::fs::write(&previous, b"earlier copy").unwrap();
+    let engine = Engine::new(rt.handle().clone(), Config::default());
+    engine.set_file_conflict_policy(FileConflictPolicy::Overwrite).unwrap();
+    let mut events = engine.subscribe();
+    let id = engine
+        .add(AddOptions {
+            url: server.url,
+            dir: dir.path().into(),
+            sha256: Some(format!("{:x}", Sha256::digest(original))),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let status = wait_done(&engine, id, Duration::from_secs(10));
+    let TaskStatus::Failed(message) = &status else { panic!("校验不符应失败，实际为 {status:?}") };
+    let actual = format!("{:x}", Sha256::digest(body.as_slice()));
+    assert_eq!(message, &format!("SHA-256 校验不符：实际为 {actual}，文件已保留"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read(previous).unwrap(), b"earlier copy");
+    let saved = dir.path().join("checked.bin (1).sha256-mismatch").canonicalize().unwrap();
+    assert_eq!(std::fs::read(&saved).unwrap(), *body);
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Event::Failed(task, reason) = events.recv().await.unwrap() {
+                    assert_eq!(task, id);
+                    assert!(reason.contains(saved.to_str().unwrap()), "{reason}");
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    });
+
+    engine.set_task_properties(id, TaskProperties { sha256: Some(actual), ..Default::default() }).unwrap();
+    engine.resume(id).unwrap();
+    assert_eq!(wait_done(&engine, id, Duration::from_secs(10)), TaskStatus::Completed);
+    assert_eq!(std::fs::read(path).unwrap(), *body);
+}
+
+#[test]
 fn falls_back_to_single_connection_without_range() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let body = Arc::new(make_body(512 * 1024 + 13));

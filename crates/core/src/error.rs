@@ -40,6 +40,12 @@ pub enum Error {
     InvalidChecksum,
     #[error("SHA-256 校验不符：实际为 {actual}，文件已保留")]
     ChecksumMismatch { expected: String, actual: String },
+    #[error("{mismatch}于 {}", path.display())]
+    RetainedDownload {
+        #[source]
+        mismatch: Box<Error>,
+        path: std::path::PathBuf,
+    },
     #[error("服务器提前关闭了连接")]
     ShortRead,
     #[error("下载未完成")]

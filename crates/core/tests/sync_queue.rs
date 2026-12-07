@@ -263,6 +263,32 @@ async fn unchanged_does_not_download_or_repeat_completed_event_and_change_replac
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_checks_current_sha256_even_when_content_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let engine = engine(None, clock());
+    let id = downloaded(&engine, &server, dir.path()).await;
+    let path = engine.snapshot_one(id).unwrap().path;
+    engine
+        .set_task_properties(id, swoop_core::TaskProperties { sha256: Some("0".repeat(64)), ..Default::default() })
+        .unwrap();
+    let before = server.downloads.load(Ordering::SeqCst);
+    engine.sync_queue(MAIN_QUEUE_ID).unwrap();
+    let status = idle(&engine, id).await;
+    assert!(matches!(status, TaskStatus::Failed(ref e) if e.contains("SHA-256 校验不符")), "{status:?}");
+    assert_eq!(server.downloads.load(Ordering::SeqCst), before);
+
+    let mut response = Response::version(1);
+    response.etag = None;
+    server.set(response);
+    engine.resume(id).unwrap();
+    let status = idle(&engine, id).await;
+    assert!(matches!(status, TaskStatus::Failed(ref e) if e.contains("SHA-256 校验不符")), "{status:?}");
+    assert_eq!(server.downloads.load(Ordering::SeqCst), before + 1);
+    assert_eq!(std::fs::read(path).unwrap(), vec![1; 65536]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disconnect_and_retry_keep_old_file_until_verified_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start();
