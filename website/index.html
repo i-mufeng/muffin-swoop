@@ -3,9 +3,67 @@
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="/icon.png" />
+    <link rel="apple-touch-icon" href="/icon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="Swoop — Rust 编写的轻量多线程下载管理器。分段加速、断点续传、流媒体录制、整站镜像。" />
-    <title>Swoop · 轻量、快速的下载管理器</title>
+    <title>Swoop · 轻量快速的下载管理器 — Rust 多线程下载 / 流媒体录制 / 整站镜像</title>
+    <meta name="description" content="Swoop 是用 Rust 编写的免费下载管理器：多线程分段加速（最高 32 连接）、断点续传、浏览器下载接管、HLS/DASH 流媒体录制与整站镜像。支持 Windows 与 macOS，单文件免安装依赖。" />
+    <meta name="keywords" content="下载管理器,下载工具,Rust,IDM 替代,多线程下载,断点续传,流媒体录制,HLS 下载,整站镜像,网站克隆,Windows 下载工具,macOS 下载工具" />
+    <meta name="author" content="i-mufeng" />
+    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <meta name="theme-color" content="#0a0a0b" />
+    <link rel="canonical" href="https://swoop.muffin.xin/" />
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://swoop.muffin.xin/" />
+    <meta property="og:site_name" content="Swoop" />
+    <meta property="og:title" content="Swoop · 轻量快速的下载管理器" />
+    <meta property="og:description" content="Rust 编写的免费下载管理器：多线程分段加速、断点续传、流媒体录制、整站镜像。支持 Windows 与 macOS。" />
+    <meta property="og:image" content="https://swoop.muffin.xin/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Swoop 下载管理器主界面" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:locale:alternate" content="en_US" />
+    <!-- Twitter -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Swoop · 轻量快速的下载管理器" />
+    <meta name="twitter:description" content="Rust 编写的免费下载管理器：多线程分段加速、断点续传、流媒体录制、整站镜像。支持 Windows 与 macOS。" />
+    <meta name="twitter:image" content="https://swoop.muffin.xin/og-image.png" />
+    <!-- 结构化数据 -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "SoftwareApplication",
+          "name": "Swoop",
+          "url": "https://swoop.muffin.xin/",
+          "applicationCategory": "UtilitiesApplication",
+          "operatingSystem": "Windows, macOS",
+          "description": "Rust 编写的免费下载管理器：多线程分段加速、断点续传、浏览器下载接管、HLS/DASH 流媒体录制与整站镜像。",
+          "image": "https://swoop.muffin.xin/og-image.png",
+          "icon": "https://swoop.muffin.xin/icon.png",
+          "softwareVersion": "latest",
+          "license": "https://github.com/i-mufeng/muffin-swoop/blob/main/LICENSE",
+          "downloadUrl": "https://github.com/i-mufeng/muffin-swoop/releases/latest",
+          "installUrl": "https://apps.microsoft.com/detail/9P9FNXJXK17N",
+          "offers": { "@type": "Offer", "price": "0", "priceCurrency": "CNY" },
+          "author": { "@type": "Organization", "name": "i-mufeng", "url": "https://github.com/i-mufeng" },
+          "sameAs": [
+            "https://github.com/i-mufeng/muffin-swoop",
+            "https://apps.microsoft.com/detail/9P9FNXJXK17N",
+            "https://microsoftedge.microsoft.com/addons/detail/swoop/ecoapkmgaijhekboiplkojnpefddffkh"
+          ]
+        },
+        {
+          "@type": "WebSite",
+          "name": "Swoop",
+          "url": "https://swoop.muffin.xin/",
+          "inLanguage": "zh-CN"
+        }
+      ]
+    }
+    </script>
     <style>
       /* 开屏加载动画：在 Vue 挂载前即刻显示 */
       #splash {
@@ -40,7 +98,14 @@
     <div id="splash" aria-hidden="true">
       <div class="dots"><i></i><i></i><i></i><i></i><i></i></div>
     </div>
-    <div id="app"></div>
+    <div id="app">
+      <!-- 无 JS 时的兜底内容：Vue 挂载后会被替换 -->
+      <noscript>
+        <h1>Swoop · 轻量、快速的下载管理器</h1>
+        <p>Swoop 是用 Rust 编写的免费下载管理器：多线程分段加速（默认 8 连接、最高 32）、字节级断点续传、浏览器下载接管与网页音视频嗅探、HLS / DASH / MMS 流媒体录制、整站镜像抓取。支持 Windows（x64 / ARM64）与 macOS（Apple Silicon），并提供 Microsoft Store 版与 Chromium / Firefox 浏览器扩展。</p>
+        <p>下载：<a href="https://github.com/i-mufeng/muffin-swoop/releases/latest">GitHub Releases</a> · <a href="https://apps.microsoft.com/detail/9P9FNXJXK17N">Microsoft Store</a> · <a href="https://github.com/i-mufeng/muffin-swoop">GitHub 仓库</a></p>
+      </noscript>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
