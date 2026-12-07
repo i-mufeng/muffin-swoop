@@ -42,7 +42,7 @@ swoop-cli --data-dir '/path/to/isolated data' status
 
 `add` 可附加 HTTP 请求头：`--header 'Name: Value'` 可重复；`--header-file FILE` 读取 UTF-8 文本（最多 64 KiB，允许 BOM，每行一个 `Name: Value`，空行忽略）；`--cookie`、`--referer`、`--user-agent` 分别对应 Cookie、Referer、User-Agent。请求头按出现顺序传给引擎，与浏览器桥走同一条 `build_headers` 校验：名称或值非法、值为空或超过 8 KiB、超过 32 个、`Range`/`Host`/`Proxy-Authorization` 等由引擎管理的头、`X-Swoop-*` 内部头、Cookie/Referer/User-Agent/Authorization 重复，以及 FTP(S) 链接带请求头，都在发送前以 usage 错误拒绝；错误信息只给出请求头名称，不回显值。请求头随任务保存并用于续传，`status` 和任何控制响应都不输出它们，也不写日志。命令行参数对同一用户的其他进程可见，Cookie、令牌等机密优先用 `--header-file`。媒体命令仍不接受请求头。
 
-`exit`（别名 `quit`）让桌面应用按托盘菜单「退出」的同一路径退出：取消“全部完成后”倒计时和更新，停止媒体、抓取与浏览器桥，等后台工作收尾后关闭窗口并释放实例锁。成功响应为 `{"ok":true,"data":{"accepted":true}}`，只表示退出请求已被接受；需要确认进程已结束时，轮询 `status` 直到返回 3。Windows 安装包与卸载程序先用它请求退出，十秒后仍在运行才结束进程。
+`exit`（别名 `quit`）让桌面应用按托盘菜单「退出」的同一路径退出：取消“全部完成后”倒计时和更新，停止媒体、抓取与浏览器桥，等后台工作收尾后关闭窗口并释放实例锁。成功响应为 `{"ok":true,"data":{"accepted":true}}`，只表示退出请求已被接受；需要确认进程已结束时，轮询 `status` 直到返回 3。Windows 安装包与卸载程序先用它请求退出，十秒后仍在运行才结束进程；退出码不是 0（请求没有送达）时立即结束。
 
 ## 输出与退出码
 
@@ -69,7 +69,7 @@ Windows 上输出到控制台时按 UTF-16 写入，任何代码页都能正确�
 
 浏览器桥的 `GET /ping` 和 `POST /tasks` 保持原协议，见 `browser-extension.md`。CLI 不使用浏览器桥，不因关闭浏览器集成或修改其端口而失效。
 
-实例另外绑定 `127.0.0.1` 的随机端口，将 `{protocol:1,port,token}` 写入数据目录下 `.swoop-control/locator.json`。该文件不用于判断所有权；客户端先检查 `.swoop-control/instance.lock` 的操作系统文件锁。正常退出清除 locator；启动持有锁后先清理崩溃留下的 locator。锁文件不删除，避免多个 inode 产生双实例。
+实例另外绑定 `127.0.0.1` 的随机端口，将 `{protocol:1,port,token}` 写入数据目录下 `.swoop-control/locator.json`。该文件不用于判断所有权；客户端先检查 `.swoop-control/instance.lock` 的操作系统文件锁。正常退出清除 locator；启动持有锁后先清理崩溃留下的 locator。锁文件不删除，避免多个 inode 产生双实例。Windows 上旧版以管理员身份启动时建的控制目录归 Administrators 组所有，同一账户的普通令牌连权限都改不了；启动时把它移到同级的 `.swoop-control.unusable-*` 再重建。目录里有文件仍被打开（例如提权运行的实例持有锁）时系统拒绝移动，启动照常报错。
 
 控制请求是 `POST /v1/control`，要求精确的 loopback Host、`Content-Type: application/json` 及 `Authorization: Bearer TOKEN`。所有 `Origin`（包括浏览器扩展）以及 `Sec-Fetch-Site` 请求均拒绝，不提供 CORS。请求体上限 64 KiB，连接限时 5 秒，同时最多 16 条连接。客户端禁用代理和重定向，令牌只发到指定 loopback 端口，不写日志。
 
