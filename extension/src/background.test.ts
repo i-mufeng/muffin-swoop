@@ -324,14 +324,18 @@ describe("浏览器下载接管", () => {
     expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url: taskUrl });
     expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url: taskUrl, partitionKey: { topLevelSite: "https://example.com" } });
   });
-  it("询问模式在 Swoop 里取消时浏览器继续下载；旧桌面不等用户", async () => {
+  it("询问模式在 Swoop 里取消时浏览器继续下载且不显示失败；旧桌面不等用户", async () => {
     vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
       ? Response.json(protocol.ping) : Response.json(protocol.responses.declined.body, { status: protocol.responses.declined.status }));
     const declined = vi.fn();
     determining(download, declined);
     await vi.waitFor(() => expect(declined).toHaveBeenCalledTimes(1));
     expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
-    expect(session.lastResult).toMatchObject({ ok: false, error: protocol.responses.declined.body.error });
+    // 用户自己取消的：不记成交接失败，徽标不出现红色 !（放行前已记录完毕）
+    expect(session).toMatchObject({ connected: true });
+    expect(session.lastResult).toBeUndefined();
+    expect(session.unseenFailure).toBeUndefined();
+    expect(chromeMock.action.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
     vi.mocked(fetch).mockClear();
     vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
       ? Response.json({ app: "swoop" }) : Response.json(protocol.responses.handed_to_dialog.body));

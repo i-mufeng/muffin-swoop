@@ -136,6 +136,12 @@ async function buildTask(url: string, referrer: string | undefined, cookies: Coo
 }
 
 async function record(url: string, result: HandoffResult, fellBack: boolean): Promise<void> {
+  // 用户在 Swoop 里取消或没有确认：浏览器照常下载是用户的选择，不记成交接失败
+  if (!result.ok && result.handedBack) {
+    await saveState({ connected: true });
+    await refreshBadge();
+    return;
+  }
   // 被拒绝的手动 FTP 凭据链接也不能留在扩展会话记录中。
   if (/^ftps?:/i.test(url.trimStart())) {
     try { const safe = new URL(url); safe.username = ""; safe.password = ""; url = safe.href; } catch { url = ""; }

@@ -24,8 +24,13 @@ describe("桥接响应", () => {
     const body = { url: "https://x/a", headers: [] };
     expect(await sendTask(51230, body)).toEqual({ ok: true, fileName: accepted.body.file_name, size: accepted.body.size });
     expect(await sendTask(51230, body)).toEqual({ ok: true, fileName: handed_to_dialog.body.file_name, size: null });
-    expect(await sendTask(51230, body)).toEqual({ ok: false, error: declined.body.error });
-    expect(await sendTask(51230, body)).toEqual({ ok: false, error: rejected.body.error });
+    expect(await sendTask(51230, { ...body, await_user: true })).toEqual({ ok: false, error: declined.body.error, handedBack: true });
+    expect(await sendTask(51230, { ...body, await_user: true })).toEqual({ ok: false, error: rejected.body.error });
+  });
+  it("没有等待确认的请求收到 409 仍按失败处理", async () => {
+    const { declined } = protocol.responses;
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(declined.body, { status: declined.status })));
+    expect(await sendTask(51230, { url: "https://x/a", headers: [] })).toEqual({ ok: false, error: declined.body.error });
   });
   it("按 /ping 能力决定等待时长，旧桌面与异常值按不支持处理", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json(protocol.ping))

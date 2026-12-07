@@ -28,7 +28,9 @@ export interface TaskBody {
   await_user?: boolean;
 }
 
-export type HandoffResult = { ok: true; fileName: string; size: number | null } | { ok: false; error: string };
+export type HandoffResult = { ok: true; fileName: string; size: number | null }
+  /** handedBack：询问模式下用户在 Swoop 里取消或没有确认，下载按用户的选择留给浏览器，不算失败 */
+  | { ok: false; error: string; handedBack?: true };
 
 /** /ping 声明的能力；旧桌面缺的字段按不支持处理。 */
 export interface DesktopInfo {
@@ -99,7 +101,9 @@ export async function sendTask(port: number, body: TaskBody, ms = PROBE_BUDGET_M
       }
       return { ok: true, fileName: json.file_name, size: json.size ?? null };
     }
-    return { ok: false, error: json.error ?? `Swoop 返回 HTTP ${resp.status}` };
+    const error = json.error ?? `Swoop 返回 HTTP ${resp.status}`;
+    // 409 只用于等待确认的交接：用户取消或等待超时，交回浏览器
+    return body.await_user && resp.status === 409 ? { ok: false, error, handedBack: true } : { ok: false, error };
   } catch (e) {
     return { ok: false, error: e instanceof DOMException && e.name === "AbortError" ? "Swoop 响应超时，请先检查任务列表再重试" : "无法连接 Swoop" };
   }
