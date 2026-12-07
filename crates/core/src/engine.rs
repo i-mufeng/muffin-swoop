@@ -1586,17 +1586,15 @@ async fn download_segment(
         return ftp::download(inner, shared, file, idx, cancel, ftp).await;
     }
     let resumable = shared.resumable.load(Ordering::Relaxed);
-    let (start, end, whole_file) = {
+    let (start, end) = {
         let mut map = shared.segments.lock().unwrap();
-        let only_segment = map.segments.len() == 1;
         let s = &mut map.segments[idx];
         if !resumable && s.pos > 0 {
             // 非 Range 重试得到的是完整响应，不能接到上次失败位置后面。
             s.pos = 0;
             shared.downloaded.store(0, Ordering::Relaxed);
         }
-        // 这一个响应从第 0 字节起提供整个文件，文件里没有别的响应写入的数据。
-        (s.start + s.pos, s.end, only_segment && s.start == 0 && s.pos == 0)
+        (s.start + s.pos, s.end)
     };
     if end != u64::MAX && start >= end {
         shared.segments.lock().unwrap().segments[idx].state = SegmentState::Done;
@@ -1643,7 +1641,7 @@ async fn download_segment(
         return Err(Error::RangeNotSupported);
     }
     if !sync_pending {
-        check_segment_response(shared, &resp, start, resumable, whole_file)?;
+        check_segment_response(shared, &resp, start, resumable)?;
     }
 
     let mut pos = start;
@@ -1688,7 +1686,6 @@ fn check_segment_response(
     response: &crate::network::NetworkResponse,
     start: u64,
     ranged: bool,
-    whole_file: bool,
 ) -> Result<()> {
     let headers = response.headers();
     let partial = response.status() == StatusCode::PARTIAL_CONTENT;
@@ -1715,6 +1712,10 @@ fn check_segment_response(
     let actual = EntityValidators::of(headers);
     let mut entity = shared.entity.lock().unwrap();
     if entity.differs_from(&actual) {
+        // 这一个响应从第 0 字节起提供整个文件，文件里没有别的响应写入的数据。发请求之后区段
+        // 可能已被别的连接切走一半，所以在这里（持有 entity 锁）才判断：切分发生在对方发请求之前，
+        // 对方的响应要么已经让区段表多出一段，要么稍后拿这里采纳的验证器来比对。
+        let whole_file = start == 0 && shared.segments.lock().unwrap().segments.len() == 1;
         if !whole_file {
             return Err(changed());
         }

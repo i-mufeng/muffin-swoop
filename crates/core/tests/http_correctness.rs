@@ -238,6 +238,46 @@ fn segments_from_another_version_never_complete_and_the_retry_is_one_consistent_
     }
 }
 
+/// 单区段、尚无进度的任务调高连接数后继续：第 0 段的请求发出后，后半段被别的连接切走并写入旧版本。
+/// 迟到的第 0 段响应来自新版本，它已经不是“整个文件只来自这一个响应”，不能被采纳。
+#[test]
+fn a_segment_split_after_its_request_was_sent_cannot_adopt_another_version() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let len = 512 * 1024;
+    let (old, new) = (Arc::new(body(len, 15)), Arc::new(body(len, 16)));
+    let resumed = Arc::new(AtomicBool::new(false));
+    let (v1, v2, second_run) = (old.clone(), new.clone(), resumed.clone());
+    let server = serve(move |range, _| match range {
+        Some((0, Some(end))) if end > 0 => {
+            // 第一次运行里这个请求一直不应答，任务在没有任何进度时被暂停。
+            let start = Instant::now();
+            while !second_run.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            honest(&v2, range).header("ETag: \"v2\"")
+        }
+        _ => honest(&v1, range).header("ETag: \"v1\""),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&rt, 1);
+    let id = add(&engine, &server, dir.path());
+    wait_until("第 0 段的请求发出", || server.requests.lock().unwrap().len() == 2);
+    engine.pause(id).unwrap();
+    assert_eq!(settled(&engine, id), TaskStatus::Paused);
+    let task = engine.snapshot_one(id).unwrap();
+    assert_eq!((task.segments.len(), task.downloaded), (1, 0));
+
+    engine.set_connections(4);
+    resumed.store(true, Ordering::SeqCst);
+    engine.resume(id).unwrap();
+    let status = settled(&engine, id);
+    assert!(matches!(&status, TaskStatus::Failed(error) if error.contains("远端文件发生了变化")), "{status:?}");
+    let task = engine.snapshot_one(id).unwrap();
+    assert!(task.segments.len() > 1, "后半段确实被别的连接切走");
+    assert!(!task.path.exists(), "拼接出的文件不能发布");
+}
+
 #[test]
 fn a_total_size_that_changes_between_segments_is_treated_as_another_version() {
     let rt = tokio::runtime::Runtime::new().unwrap();
