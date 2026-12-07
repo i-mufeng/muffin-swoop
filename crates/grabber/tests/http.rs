@@ -1431,6 +1431,60 @@ async fn rendered_snapshots_cannot_replace_sitemaps() {
     assert_eq!(page(&result, "/listed").state, PageState::Downloaded);
 }
 
+#[tokio::test]
+async fn saved_entries_that_no_longer_read_fail_without_ending_the_run() {
+    // A gzip sitemap that inflates past a file limit lowered after it was saved.
+    let padded = format!("<urlset><url><loc>/listed</loc></url>{}</urlset>", " ".repeat(4000));
+    let server = serve(HashMap::from([
+        ("/".into(), Reply::html("<p>home")),
+        ("/sitemap.xml".into(), Reply::data("application/gzip", &gzip(padded.as_bytes()))),
+        ("/listed".into(), Reply::html("<p>listed")),
+    ]))
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(&server, root.path());
+    cfg.capture.sitemaps = true;
+    let mut project = Grabber::create(cfg.clone()).unwrap();
+    let result = project.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(page(&result, "/sitemap.xml").state, PageState::Downloaded);
+    cfg.max_file_bytes = 1000;
+    project.update_config(cfg).unwrap();
+    for _ in 0..2 {
+        let result = project.run(CancellationToken::new()).await.unwrap();
+        assert_eq!(result.status, ProjectStatus::Complete);
+        let PageState::Failed(error) = &page(&result, "/sitemap.xml").state else {
+            panic!("{:?}", result.pages)
+        };
+        assert!(error.contains("单文件字节上限"), "{error}");
+        assert_eq!(page(&result, "/listed").state, PageState::Downloaded);
+    }
+
+    // A saved HTML page that robots.txt later declares a sitemap.
+    let server = serve_with(|base| {
+        HashMap::from([
+            ("/".into(), Reply::html(r#"<a href="/page">page</a>"#)),
+            ("/page".into(), Reply::html("<!DOCTYPE html><p>page")),
+            (
+                "/robots.txt".into(),
+                Reply::data("text/plain", format!("User-agent: *\nSitemap: {base}/page\n").as_bytes()),
+            ),
+        ])
+    })
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(&server, root.path());
+    let mut project = Grabber::create(cfg.clone()).unwrap();
+    let result = project.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(page(&result, "/page").state, PageState::Downloaded);
+    cfg.capture.sitemaps = true;
+    project.update_config(cfg).unwrap();
+    for _ in 0..2 {
+        let result = project.run(CancellationToken::new()).await.unwrap();
+        assert_eq!(result.status, ProjectStatus::Complete);
+        assert_eq!(result.pages[0].state, PageState::Downloaded);
+    }
+}
+
 fn state_files(root: &std::path::Path) -> Vec<String> {
     std::fs::read_dir(root.join(".swoop-grabber"))
         .unwrap()

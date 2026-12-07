@@ -641,30 +641,17 @@ impl Grabber {
         self.state.skipped_links = 0;
         self.state.page_limit_reached = false;
         // 从已完成 HTML/CSS 重建链接，以便提高预算后继续，无需重复下载。
-        let completed = self
-            .state
-            .pages
-            .iter()
-            .filter(|page| page.state == PageState::Downloaded && is_text_resource(page))
-            .cloned()
+        let completed = (0..self.state.pages.len())
+            .filter(|&index| {
+                let page = &self.state.pages[index];
+                page.state == PageState::Downloaded && is_text_resource(page)
+            })
             .collect::<Vec<_>>();
-        for page in completed {
+        for index in completed {
             if cancel.is_cancelled() {
                 break;
             }
-            let bytes = verified_object(&self.private(), &page)?;
-            let kind = text_kind(&page).expect("filtered text resource");
-            let (text, encoding) =
-                resource_text(kind, &bytes, page.encoding.as_deref(), None, context.config.max_file_bytes)
-                    .map_err(Error::Project)?;
-            self.discover(
-                &text,
-                &canonical(page.final_url.as_deref().unwrap_or(&page.url)).map_err(Error::Project)?,
-                page.depth,
-                kind,
-                &encoding,
-                &context,
-            )?;
+            self.read_saved(index, &context)?;
         }
         if context.config.capture.sitemaps && !cancel.is_cancelled() {
             self.seed_sitemaps(&context).await;
@@ -763,6 +750,30 @@ impl Grabber {
             if let Err(error) = self.discover(&text, &fetched.url, depth, kind, &encoding, context) {
                 self.state.pages[index].state = PageState::Failed(error.to_string());
             }
+        }
+        Ok(())
+    }
+
+    /// Reads the links of a saved text entry again. An entry that no longer reads
+    /// as its kind (a lower file limit, or a URL since declared a sitemap or
+    /// manifest) fails as a fresh download would, without ending the run.
+    fn read_saved(&mut self, index: usize, context: &Context) -> Result<()> {
+        let page = &self.state.pages[index];
+        let Some(kind) = text_kind(page) else {
+            return Ok(());
+        };
+        let bytes = verified_object(&self.private(), page)?;
+        let url = canonical(page.final_url.as_deref().unwrap_or(&page.url)).map_err(Error::Project)?;
+        let depth = page.depth;
+        let failure =
+            match resource_text(kind, &bytes, page.encoding.as_deref(), None, context.config.max_file_bytes) {
+                Ok((text, encoding)) => {
+                    self.discover(&text, &url, depth, kind, &encoding, context).err().map(|error| error.to_string())
+                }
+                Err(error) => Some(error),
+            };
+        if let Some(error) = failure {
+            self.state.pages[index].state = PageState::Failed(error);
         }
         Ok(())
     }
