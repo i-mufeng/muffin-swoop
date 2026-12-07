@@ -46,7 +46,7 @@
 
 每次渲染在系统临时目录下该项目专属的 `swoop-render-<项目路径摘要>` 中创建新的临时用户目录，渲染结束即删除；被中断运行遗留的目录由该项目下一次运行清除。保留 Chromium sandbox，关闭扩展/同步和常见后台联网；不读取现有浏览器 profile，不传入应用登录凭据或 Cookie。页面 JavaScript 会执行。一次运行最多同时渲染 2 个页面。需要渲染的页面只读取静态响应的状态和类型，不读取正文；渲染完成后抓取的是实际输出 DOM 中的资源，只有 DOM 入账项目字节预算；成功浏览器快照可恢复复用，修改渲染配置后重新渲染所选范围。
 
-浏览器通过绑定 127.0.0.1 随机端口的有界代理访问网络，关闭代理回退、QUIC 和非代理 WebRTC UDP，并阻止直接 DNS。代理最多 32 条连接，只接纳配置允许的 origin/额外域。HTTP 只允许 GET/HEAD，继续检查 URL 排除和 robots，且不传 Cookie/Authorization。HTTPS 使用 CONNECT 加密隧道，仅能检查目标 origin，**无法检查隧道内路径、方法、Cookie、robots 和排除规则**；新 profile 仍可接收当前页面产生的匿名会话 Cookie。浏览器流量和 robots 等抓取流量分别计数，不声称捕获器预算是网卡流量精确上限，也不将这些 Chromium 开关视为操作系统网络沙箱。
+浏览器通过绑定 127.0.0.1 随机端口的有界代理访问网络，关闭代理回退、QUIC 和非代理 WebRTC UDP，并阻止直接 DNS。代理最多 32 条连接，只接纳配置允许的 origin/额外域。HTTP 只允许 GET/HEAD，继续检查 URL 排除和 robots（与抓取共用同一 origin 的 Crawl-delay 间隔），且不传 Cookie/Authorization。HTTPS 使用 CONNECT 加密隧道，仅能检查目标 origin，**无法检查隧道内路径、方法、Cookie、robots（含 Crawl-delay）和排除规则**；新 profile 仍可接收当前页面产生的匿名会话 Cookie。浏览器流量和 robots 等抓取流量分别计数，不声称捕获器预算是网卡流量精确上限，也不将这些 Chromium 开关视为操作系统网络沙箱。
 
 抓取请求和渲染的 HTTPS 隧道使用同一上游代理，来自应用网络设置：手动代理（含排除列表）、系统/环境代理或直连。隧道对 HTTP 代理发送 CONNECT（代理 URL 中的账号以 Basic 认证发送），对 socks5/socks5h 代理使用 SOCKS5 CONNECT；`https://` 上游代理不支持，相应隧道失败而不是绕过代理直连。保存在系统凭据库中的代理密码不会传给抓取器，要求认证的代理会以 407 拒绝请求并记为失败。
 

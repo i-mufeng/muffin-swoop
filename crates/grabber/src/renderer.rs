@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 
-use crate::{Context, FetchError, allowed, canonical, robots_allowed};
+use crate::{Context, FetchError, allowed, canonical, pace, robots_allowed};
 
 /// Browsers rendering at once in one run; each is a whole Chromium process tree.
 pub(super) const MAX_RENDERS: usize = 2;
@@ -417,8 +417,17 @@ async fn handle(mut socket: TcpStream, context: &Context, stop: &CancellationTok
     let Ok(url) = canonical(target) else {
         return deny(&mut socket).await;
     };
-    if url.scheme() != "http" || !allowed(context, &url) || robots_allowed(context, &url).await.is_err() {
+    if url.scheme() != "http" || !allowed(context, &url) {
         return deny(&mut socket).await;
+    }
+    let Ok(delay) = robots_allowed(context, &url).await else {
+        return deny(&mut socket).await;
+    };
+    // The browser's requests share the origin's Crawl-delay schedule with the crawl.
+    if let Some(delay) = delay
+        && pace(context, &url, delay).await.is_err()
+    {
+        return Ok(());
     }
     // Browser cookies/auth are not forwarded over HTTP. HTTPS runs only in the
     // independent profile; CONNECT can constrain origin but not encrypted paths.
@@ -641,6 +650,65 @@ mod tests {
         let mut stream = connect_upstream(Some(&matcher), "site.test:8443").await.unwrap();
         ping(&mut stream).await;
         assert_eq!(seen.await.unwrap(), "site.test:8443");
+    }
+
+    #[tokio::test]
+    async fn browser_requests_keep_the_crawl_delay() {
+        // Origin with a 300 ms Crawl-delay that records when each page request arrives.
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", origin.local_addr().unwrap());
+        let arrivals = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = arrivals.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = origin.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let head = read_head(&mut socket).await.unwrap().unwrap();
+                    let body = if head.starts_with("GET /robots.txt ") {
+                        "User-agent: *\nCrawl-delay: 0.3\n"
+                    } else {
+                        seen.lock().unwrap().push(std::time::Instant::now());
+                        "ok"
+                    };
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = socket.write_all(format!("{head}{body}").as_bytes()).await;
+                });
+            }
+        });
+        let start = Url::parse(&format!("{base}/")).unwrap();
+        let config = crate::GrabberConfig { start_url: start.to_string(), ..Default::default() };
+        let context = Arc::new(Context {
+            config,
+            start,
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            stop: CancellationToken::new(),
+            used: Default::default(),
+            rendered_used: Default::default(),
+            limited: Default::default(),
+            robots: Default::default(),
+            pace: Default::default(),
+            renders: tokio::sync::Semaphore::new(MAX_RENDERS),
+            profiles: std::env::temp_dir(),
+            tunnel: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let _stop = stop.clone().drop_guard();
+        tokio::spawn(serve_proxy(listener, context, stop));
+        for path in ["/", "/style.css", "/image.png"] {
+            let mut browser = TcpStream::connect(proxy).await.unwrap();
+            browser.write_all(format!("GET {base}{path} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+            let mut response = String::new();
+            browser.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        }
+        let arrivals = arrivals.lock().unwrap().clone();
+        assert_eq!(arrivals.len(), 3);
+        for pair in arrivals.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(gap >= Duration::from_millis(280), "requests {gap:?} apart");
+        }
     }
 
     #[tokio::test]
