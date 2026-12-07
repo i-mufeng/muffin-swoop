@@ -37,11 +37,13 @@ Grab the latest build from [GitHub Releases](https://github.com/i-mufeng/muffin-
 
 | Platform | Package |
 | --- | --- |
-| macOS (Apple Silicon) | `.dmg` / signed update `.zip` |
-| Windows (x64 / ARM64) | per-user NSIS installer |
+| macOS (Apple Silicon) | `macos-arm64` DMG and ZIP |
+| Windows x64 | `windows-x86_64` NSIS installer and ZIP |
+| Windows ARM64 | `windows-arm64` NSIS installer and ZIP |
 | Microsoft Store (x64 / ARM64) | MSIX (`scripts/package-msstore.ps1`) |
 
 - Installs per user by default — no system directories required; a single UAC prompt is only used for system-level steps such as registering the browser extension.
+- Every installer and ZIP on the release page has a matching `.sha256` checksum file.
 - Windows packages are built natively on Windows and published with the release; they are not Authenticode-signed yet, so SmartScreen may warn on first run. Interactive desktop validation items remain open; see [desktop validation](docs/desktop-validation.md).
 - **Signed auto-update** (Ed25519) from the built-in official feed and public key; the only setting is the automatic check (off by default). Per-machine installs under Program Files are updated with the installer instead. See [updates](docs/updates.md).
 - **FFmpeg is only needed for media downloads** (HLS/DASH/MMS) and is not bundled; an installed copy is found automatically (next to Swoop, `PATH`, WinGet, scoop, Chocolatey, common install folders) or can be picked by hand. Ordinary file downloads run entirely on Swoop's own engine.

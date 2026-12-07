@@ -55,7 +55,7 @@ try {
     if ($target -notmatch '^(x86_64|aarch64)-pc-windows-msvc$') {
         throw "Unsupported native target: $target. Use the x64 or ARM64 MSVC toolchain."
     }
-    $arch = $target.Split('-')[0]
+    $arch = if ($target.StartsWith('aarch64-')) { 'arm64' } else { 'x86_64' }
 
     # A static CRT avoids requiring an administrator-installed VC redistributable.
     # An explicit target keeps these flags off host build scripts/proc macros.
