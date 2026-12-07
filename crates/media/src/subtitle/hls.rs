@@ -13,7 +13,11 @@ fn byte_range(raw: &str, previous: u64) -> Result<(u64, u64), MediaError> {
     if count == 0 { return Err(MediaError::InvalidSubtitle); }
     Ok((offset, offset.checked_add(count - 1).ok_or(MediaError::SubtitleLimit)?))
 }
-fn playlist(text: &str, base: &Url) -> Result<Playlist, MediaError> {
+/// Parses a media playlist after EXT-X-DEFINE substitution: `imports` are the
+/// multivariant playlist's variables and QUERYPARAM reads `base`.
+fn playlist(text: &str, base: &Url, imports: &manifest::Variables, limit: usize) -> Result<Playlist, MediaError> {
+    let (text, _) = manifest::substitute_variables(text, base, imports, limit)?;
+    let text = text.as_str();
     manifest::parse_hls(text, base)?;
     let mut segments = vec![];
     let mut init = None;
@@ -58,9 +62,9 @@ fn ts_timestamp(bytes: &[u8]) -> Result<f64, MediaError> {
 }
 /// First presentation time of the selected video playlist: FFmpeg rebases that
 /// input to zero, so cue times are made relative to it.
-pub(super) async fn anchor(fetcher: &mut Fetcher<'_>, video: &str) -> Result<f64, MediaError> {
+pub(super) async fn anchor(fetcher: &mut Fetcher<'_>, video: &str, imports: &manifest::Variables) -> Result<f64, MediaError> {
     let (bytes, base) = fetcher.get(network_url(video)?, None).await?;
-    let list = playlist(std::str::from_utf8(&bytes).map_err(|_| MediaError::InvalidSubtitle)?, &base)?;
+    let list = playlist(std::str::from_utf8(&bytes).map_err(|_| MediaError::InvalidSubtitle)?, &base, imports, fetcher.config.max_resource_bytes)?;
     // Without an end the first listed segment is not where recording starts.
     if !list.ended { return Err(MediaError::LiveSubtitlesUnsupported); }
     let first = list.segments.first().ok_or(MediaError::InvalidSubtitle)?;
@@ -109,9 +113,9 @@ fn webvtt(bytes: &[u8], anchor: f64) -> Result<Vec<Cue>, MediaError> {
     }
     Ok(cues)
 }
-pub(super) async fn collect(fetcher: &mut Fetcher<'_>, uri: &str, anchor: f64) -> Result<(Vec<Cue>, Option<String>), MediaError> {
+pub(super) async fn collect(fetcher: &mut Fetcher<'_>, uri: &str, anchor: f64, imports: &manifest::Variables) -> Result<(Vec<Cue>, Option<String>), MediaError> {
     let (bytes, base) = fetcher.get(network_url(uri)?, None).await?;
-    let list = playlist(std::str::from_utf8(&bytes).map_err(|_| MediaError::InvalidSubtitle)?, &base)?;
+    let list = playlist(std::str::from_utf8(&bytes).map_err(|_| MediaError::InvalidSubtitle)?, &base, imports, fetcher.config.max_resource_bytes)?;
     if !list.ended { return Err(MediaError::LiveSubtitlesUnsupported); }
     if list.segments.len() > fetcher.config.max_segments { return Err(MediaError::SubtitleLimit); }
     let track = if let Some(init) = list.init {

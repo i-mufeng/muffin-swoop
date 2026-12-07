@@ -116,18 +116,21 @@ pub(super) fn escape_plain(cues: &mut [Cue]) {
 pub(crate) struct Converted { pub text: String, pub language: Option<String> }
 /// Collects a point-in-time track. `source` is the DASH manifest; `video` is
 /// the selected HLS video playlist, whose first segment fixes the time origin.
+/// `imports` are the multivariant playlist's EXT-X-DEFINE variables, which
+/// the HLS media playlists may import.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn collect(
     transport: &NetworkTransport, headers: &HeaderMap, auth: &MediaSessionAuth, config: &SubtitleConfig,
-    track: &SubtitleTrack, source: &str, video: &str, duration: Option<Duration>, cancel: &CancellationToken,
+    track: &SubtitleTrack, source: &str, video: &str, imports: &crate::manifest::Variables, duration: Option<Duration>,
+    cancel: &CancellationToken,
 ) -> Result<Converted, MediaError> {
     if !config.convert_text { return Err(MediaError::UnsupportedSubtitle); }
     let mut fetcher = Fetcher { transport, headers, auth, cancel, config, total: 0, resources: 0 };
     let (cues, language) = match &track.locator {
         SubtitleLocator::Dash(id) => dash::collect(&mut fetcher, source, id, duration).await?,
         SubtitleLocator::Hls { uri, .. } => {
-            let anchor = hls::anchor(&mut fetcher, video).await?;
-            hls::collect(&mut fetcher, uri, anchor).await?
+            let anchor = hls::anchor(&mut fetcher, video, imports).await?;
+            hls::collect(&mut fetcher, uri, anchor, imports).await?
         }
     };
     let sorted: BTreeSet<_> = cues.into_iter().filter(|cue| cue.end_ms > cue.start_ms).collect();

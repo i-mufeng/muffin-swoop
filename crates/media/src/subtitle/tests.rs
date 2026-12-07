@@ -51,6 +51,15 @@ async fn convert(
     source: &str,
     video: &str,
 ) -> Result<Converted, MediaError> {
+    convert_importing(config, track, source, video, &Default::default()).await
+}
+async fn convert_importing(
+    config: &SubtitleConfig,
+    track: &SubtitleTrack,
+    source: &str,
+    video: &str,
+    imports: &crate::manifest::Variables,
+) -> Result<Converted, MediaError> {
     collect(
         &transport(),
         &HeaderMap::new(),
@@ -59,6 +68,7 @@ async fn convert(
         track,
         source,
         video,
+        imports,
         None,
         &CancellationToken::new(),
     )
@@ -218,6 +228,53 @@ async fn hls_boxed_webvtt_is_rebased_to_the_video_start_and_split_cues_are_joine
             Err(MediaError::LiveSubtitlesUnsupported)
         ));
     }
+}
+
+#[tokio::test]
+async fn hls_variables_are_substituted_in_the_video_and_subtitle_playlists() {
+    let [first, second] = boxed_cues(10_000);
+    let base = origin(vec![
+        (
+            "video.m3u8",
+            concat!(
+                "#EXTM3U\n#EXT-X-VERSION:11\n#EXT-X-TARGETDURATION:2\n#EXT-X-DEFINE:IMPORT=\"video\"\n",
+                "#EXT-X-MAP:URI=\"{$video}-init.mp4\"\n#EXTINF:1.5,\n{$video}-1.m4s\n#EXT-X-ENDLIST\n"
+            )
+            .into(),
+        ),
+        ("video-init.mp4", fixture::init(b"avc1", 1000, "und")),
+        ("video-1.m4s", fixture::fragment(10_000, &[(1500, vec![0; 4])])),
+        (
+            "subs.m3u8",
+            concat!(
+                "#EXTM3U\n#EXT-X-VERSION:11\n#EXT-X-TARGETDURATION:2\n#EXT-X-DEFINE:IMPORT=\"subs\"\n",
+                "#EXT-X-DEFINE:QUERYPARAM=\"token\"\n#EXT-X-MAP:URI=\"{$subs}-init.mp4?token={$token}\"\n",
+                "#EXTINF:1.5,\n{$subs}-1.m4s?token={$token}\n#EXTINF:1.5,\n{$subs}-2.m4s?token={$token}\n#EXT-X-ENDLIST\n"
+            )
+            .into(),
+        ),
+        ("subs-init.mp4", fixture::init(b"wvtt", 1000, "zho")),
+        ("subs-1.m4s", first),
+        ("subs-2.m4s", second),
+    ])
+    .await;
+    let track = track(
+        SubtitleFormat::Mp4WebVtt,
+        SubtitleLocator::Hls {
+            master: format!("{base}/master.m3u8"),
+            name: "Chinese".into(),
+            uri: format!("{base}/subs.m3u8?token=private"),
+        },
+    );
+    let video = format!("{base}/video.m3u8");
+    let imports = crate::manifest::Variables::from([("video".into(), "video".into()), ("subs".into(), "subs".into())]);
+    let converted = convert_importing(&Default::default(), &track, &video, &video, &imports).await.unwrap();
+    assert_eq!(converted.text, EXPECTED);
+    // IMPORT needs the multivariant playlist's definition.
+    assert!(matches!(
+        convert(&Default::default(), &track, &video, &video).await,
+        Err(MediaError::InvalidManifest)
+    ));
 }
 
 #[tokio::test]

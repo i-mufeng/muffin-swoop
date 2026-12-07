@@ -508,6 +508,7 @@ impl MediaDownloader {
                     &track,
                     &request.source.url,
                     &plan.inputs[0],
+                    &imports,
                     request.duration_limit,
                     &cancel,
                 )
