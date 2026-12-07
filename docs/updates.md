@@ -8,7 +8,8 @@
 
 ## 安装与恢复
 
-- macOS 安装目标是完整 `Swoop.app`，若同级有 `swoop-cli` 则一并更新；Windows 安装目标是 `swoop.exe`、`swoop-cli.exe`、`build-info.txt`，安装目录和新更新包都带浏览器扩展负载（`swoop-extension.crx`、`.xpi`、`swoop-extension-info.json`）时三者作为一组一起替换，只有一部分时不新增也不替换零散文件。其他同级用户文件保留。
+- macOS 安装目标是完整 `Swoop.app`，若同级有 `swoop-cli` 则一并更新；Windows 安装目标是 `swoop.exe`、`swoop-cli.exe`、`build-info.txt`，安装目录和新更新包都带浏览器扩展负载（`swoop-extension.crx`、`.xpi`、`swoop-extension-info.json`）时三者作为一组一起替换，只有一部分时不新增也不替换零散文件；安装目录和更新包都带 `uninstall.exe` 时另行替换（排在最后），便携目录或旧式布局里没有它时不新增。其他同级用户文件保留。
+- Windows zip 根目录的 `uninstall.exe` 由 `scripts/package-windows.ps1` 在 NSIS 编译时（`!uninstfinalize`，排在签名之后）复制出来，与安装包写入安装目录的卸载程序逐字节相同，新版卸载程序的清理逻辑因此能随应用内更新生效。替换清单由正在运行的旧版计算，所以从不认识这个目标的版本升级时这一次不替换，下一次更新起生效。卸载程序只处理与登记的 `InstallLocation` 相同的目录，在便携目录运行会提示并退出，不动已登记安装的卸载项。
 - 计划、助手和重启使用普通盘符路径（Windows `canonicalize` 的 `\\?\` 前缀只在去掉后仍指向同一文件时去掉），重启的应用与 `--background`、启动项和通知图标看到的路径一致。
 - 准备阶段记录所有目标内容/目录结构指纹；安装前及实际移出原件后再次核对。CLI 或应用资源被其他程序修改也会阻止安装。
 - GUI 使用 `run_helper_ready(plan_path, token, ready_path)`：助手先校验授权、计划形状、签名、更新包、原件及实例锁可用性，再以 `create_new` 写入计划同目录的固定文件 `helper-ready.json`，内容为 `{"token":"本次授权 token"}`。初检失败不发布就绪；已有记录不覆盖。GUI 只接受完整 JSON 和本次 token，并在此之前保持实例锁；取消或等待超时时应先结束自己启动的助手，再回收状态。助手拿到锁后仍重新校验更新包和原件，避免等待期间的外部改动。

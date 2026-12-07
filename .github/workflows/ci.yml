@@ -125,7 +125,8 @@ jobs:
           foreach ($name in 'swoop.exe', 'swoop-cli.exe', 'build-info.txt', 'FONT-NOTICE.md', 'uninstall.exe') {
             if (-not (Test-Path -LiteralPath (Join-Path $dir $name) -PathType Leaf)) { throw "Installed file missing: $name" }
           }
-          foreach ($name in 'swoop.exe', 'swoop-cli.exe', 'build-info.txt') {
+          # In-app updates replace uninstall.exe from the zip, so it must be the installer's own copy.
+          foreach ($name in 'swoop.exe', 'swoop-cli.exe', 'build-info.txt', 'uninstall.exe') {
             $installed = (Get-FileHash -LiteralPath (Join-Path $dir $name)).Hash
             $packaged = (Get-FileHash -LiteralPath (Join-Path $packages[0].FullName $name)).Hash
             if ($installed -ne $packaged) { throw "Installed $name differs from the zip package" }
@@ -135,6 +136,13 @@ jobs:
           $version = & (Join-Path $dir 'swoop-cli.exe') --json --version
           if ($LASTEXITCODE -ne 0) { throw "Installed CLI failed: $LASTEXITCODE" }
           Write-Output "Installed CLI: $version"
+          # The zip's uninstall.exe run from a portable folder must refuse and leave the registered
+          # installation's entry and the folder alone.
+          $portable = $packages[0].FullName
+          $p = Start-Process -FilePath (Join-Path $portable 'uninstall.exe') -ArgumentList '/S', "_?=$portable" -Wait -PassThru
+          if ($p.ExitCode -eq 0) { throw 'Uninstaller accepted a folder that is not the registered installation' }
+          if (-not (Test-Path -LiteralPath $key)) { throw 'Portable uninstaller removed the registered uninstall entry' }
+          if (-not (Test-Path -LiteralPath (Join-Path $portable 'swoop.exe'))) { throw 'Portable uninstaller deleted files' }
           # The app's own login-startup value (startup.rs) and in-app update leftovers (crates/updater)
           # belong to this installation, so the uninstaller must remove them.
           $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'

@@ -26,6 +26,7 @@ if ($env:OS -ne 'Windows_NT') {
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $previousRustFlags = $env:RUSTFLAGS
+$previousUninstallerOut = $env:SWOOP_UNINSTALLER_OUT
 # Cargo prints UTF-8, but PowerShell decodes native output with the console code page
 # (GBK on Chinese Windows), which garbles crate descriptions and breaks the metadata JSON.
 $previousOutputEncoding = [Console]::OutputEncoding
@@ -234,8 +235,15 @@ authenticode_signature=none
     $packagerConfigPath = Join-Path $packagerDir 'packager.json'
     # cargo-packager rejects a UTF-8 BOM, which Windows PowerShell's Set-Content -Encoding UTF8 writes.
     [System.IO.File]::WriteAllText($packagerConfigPath, ($packagerConfig | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding $false))
+    # The installer template copies its (signed) uninstaller here at compile time, so the zip that
+    # in-app updates install from carries the same uninstall.exe the installer writes.
+    $stagedUninstaller = Join-Path $stagedPackage 'uninstall.exe'
+    $env:SWOOP_UNINSTALLER_OUT = $stagedUninstaller
     & cargo packager --config $packagerConfigPath --formats nsis
     if ($LASTEXITCODE -ne 0) { throw "cargo packager failed: $LASTEXITCODE" }
+    if (-not (Test-Path -LiteralPath $stagedUninstaller -PathType Leaf)) {
+        throw "NSIS did not stage the uninstaller: $stagedUninstaller"
+    }
     $setups = @(Get-ChildItem -LiteralPath $packagerOut -Filter '*-setup.exe' -File)
     if ($setups.Count -ne 1) { throw "Expected exactly one NSIS installer in $packagerOut" }
     $stagedInstaller = Join-Path $stageDir "$packageName-setup.exe"
@@ -284,6 +292,7 @@ authenticode_signature=none
 }
 finally {
     $env:RUSTFLAGS = $previousRustFlags
+    $env:SWOOP_UNINSTALLER_OUT = $previousUninstallerOut
     [Console]::OutputEncoding = $previousOutputEncoding
     if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
         # This directory is created by this invocation and contains no user data.
