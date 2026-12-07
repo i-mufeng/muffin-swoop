@@ -179,8 +179,9 @@ fn validate_shape(plan: &InstallPlan) -> Result<()> {
     {
         return Err("更新计划路径或授权无效".into());
     }
+    let planned = |name: &str| plan.targets.iter().any(|target| target.name == name);
     let destinations =
-        expected_destinations(&plan.executable, plan.targets.iter().any(|target| target.name == OPTIONAL_TARGET))?;
+        expected_destinations(&plan.executable, planned(OPTIONAL_TARGET), cfg!(windows) && planned(UNINSTALLER))?;
     if destinations.len() != plan.targets.len() {
         return Err("更新目标清单无效".into());
     }
@@ -224,6 +225,10 @@ const OPTIONAL_TARGET: &str = "swoop-cli";
 const OPTIONAL_TARGET: &str = EXTENSION_PAYLOAD[0];
 #[cfg(windows)]
 const EXTENSION_PAYLOAD: [&str; 3] = ["swoop-extension.crx", "swoop-extension.xpi", "swoop-extension-info.json"];
+/// The NSIS uninstaller the Windows installer writes and the zip ships beside the executables.
+/// Replaced only when this installation already has one and the new package ships one, so a
+/// copy is never added to a directory the installer did not set up.
+const UNINSTALLER: &str = "uninstall.exe";
 
 /// `package` is the downloaded archive; without it only the always-present targets are listed.
 fn install_destinations(executable: &Path, package: Option<(&Path, &Candidate)>) -> Result<Vec<(String, PathBuf)>> {
@@ -237,26 +242,31 @@ fn install_destinations(executable: &Path, package: Option<(&Path, &Candidate)>)
             .and_then(Path::parent)
             .is_some_and(|parent| parent.join("swoop-cli").is_file())
     };
+    #[cfg(not(windows))]
+    let uninstaller = false;
     // The extension payload is replaced only as a whole, and only when this installation
-    // already has one and the new package ships one.
+    // already has one and the new package ships one; the uninstaller likewise.
     #[cfg(windows)]
-    let optional = match (executable.parent(), package) {
-        (Some(parent), Some((archive, candidate)))
-            if EXTENSION_PAYLOAD.iter().all(|name| parent.join(name).is_file()) =>
-        {
-            if file_hash(archive)? != candidate.artifact.sha256.to_ascii_lowercase() {
+    let (optional, uninstaller) = match (executable.parent(), package) {
+        (Some(parent), Some((archive, candidate))) => {
+            let payload = EXTENSION_PAYLOAD.iter().all(|name| parent.join(name).is_file());
+            let uninstaller = parent.join(UNINSTALLER).is_file();
+            if (payload || uninstaller) && file_hash(archive)? != candidate.artifact.sha256.to_ascii_lowercase() {
                 return Err("待安装更新包已改变".into());
             }
-            archive_has_root_files(archive, &EXTENSION_PAYLOAD)?
+            (
+                payload && archive_has_root_files(archive, &EXTENSION_PAYLOAD)?,
+                uninstaller && archive_has_root_files(archive, &[UNINSTALLER])?,
+            )
         }
-        _ => false,
+        _ => (false, false),
     };
     #[cfg(not(any(target_os = "macos", windows)))]
     let optional = {
         let _ = package;
         false
     };
-    let targets = expected_destinations(executable, optional)?;
+    let targets = expected_destinations(executable, optional, uninstaller)?;
     #[cfg(target_os = "macos")]
     if !targets[0].1.join("Contents/Info.plist").is_file() {
         return Err("请从完整 Swoop.app 安装包中更新".into());
@@ -277,7 +287,9 @@ fn archive_has_root_files(archive: &Path, names: &[&str]) -> Result<bool> {
         })
     }))
 }
-fn expected_destinations(executable: &Path, optional: bool) -> Result<Vec<(String, PathBuf)>> {
+/// `optional` adds the platform's optional group (see [`OPTIONAL_TARGET`]); `uninstaller` adds
+/// the Windows uninstaller after it and is ignored elsewhere.
+fn expected_destinations(executable: &Path, optional: bool, uninstaller: bool) -> Result<Vec<(String, PathBuf)>> {
     if !executable.is_absolute()
         || executable.components().any(|part| matches!(part, Component::ParentDir | Component::CurDir))
     {
@@ -285,6 +297,7 @@ fn expected_destinations(executable: &Path, optional: bool) -> Result<Vec<(Strin
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = uninstaller;
         let macos = executable.parent().ok_or("应用路径无效")?;
         let contents = macos.parent().ok_or("应用路径无效")?;
         let bundle = contents.parent().ok_or("应用路径无效")?;
@@ -315,11 +328,14 @@ fn expected_destinations(executable: &Path, optional: bool) -> Result<Vec<(Strin
         if optional {
             targets.extend(EXTENSION_PAYLOAD.iter().map(|name| (name.to_string(), parent.join(name))));
         }
+        if uninstaller {
+            targets.push((UNINSTALLER.to_owned(), parent.join(UNINSTALLER)));
+        }
         Ok(targets)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = optional;
+        let _ = (optional, uninstaller);
         Err("此平台尚未提供安装器".into())
     }
 }

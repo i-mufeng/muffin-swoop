@@ -68,6 +68,15 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !uninstfinalize '${UNINSTALLERSIGNCOMMAND}'
 !endif
 
+; Swoop: 应用内更新用 zip 替换安装目录里的文件，zip 根目录要带与安装时完全相同的卸载程序。
+; scripts/package-windows.ps1 用 SWOOP_UNINSTALLER_OUT 给出暂存路径；!uninstfinalize 按声明顺序
+; 执行，复制排在签名之后。未设置该变量时 makensis 会原样保留 $%...% 字面量，所以先显式报错。
+!searchparse /noerrors "$%SWOOP_UNINSTALLER_OUT%" "$%SWOOP_UNINSTALLER_OUT" SWOOP_UNINSTALLER_OUT_UNSET
+!ifdef SWOOP_UNINSTALLER_OUT_UNSET
+  !error "SWOOP_UNINSTALLER_OUT is not set; build the installer with scripts/package-windows.ps1"
+!endif
+!uninstfinalize 'cmd /c copy /b /y "%1" "$%SWOOP_UNINSTALLER_OUT%" >nul' = 0
+
 ; Handle install mode, `perUser`, `perMachine` or `both`
 !if "${INSTALLMODE}" == "perMachine"
   RequestExecutionLevel highest
@@ -400,6 +409,7 @@ FunctionEnd
   LangString swoopWelcomeText ${LANG_SIMPCHINESE} "${PRODUCTNAME} ${VERSION} 是一款多连接分段下载器，支持断点续传、浏览器接管、FTP 与流媒体下载。$\r$\n$\r$\n默认只为当前用户安装。若你是管理员，启动时会收到一次 UAC 授权请求，用于把浏览器扩展登记到系统中。$\r$\n$\r$\n点击“下一步”继续。"
   LangString swoopFinishTitle ${LANG_SIMPCHINESE} "${PRODUCTNAME} 已安装完成"
   LangString swoopFinishText ${LANG_SIMPCHINESE} "${PRODUCTNAME} 已安装到这台电脑。$\r$\n$\r$\n点击“完成”退出安装程序。"
+  LangString swoopNotRegistered ${LANG_SIMPCHINESE} "$INSTDIR 不是已登记的 ${PRODUCTNAME} 安装目录，卸载程序不会处理它。$\r$\n$\r$\n便携版直接删除这个文件夹即可；已安装的 ${PRODUCTNAME} 请在 Windows 设置的“应用”中卸载。"
 !endif
 !ifdef LANG_ENGLISH
   SetFont /LANG=${LANG_ENGLISH} "Segoe UI" 9
@@ -407,6 +417,7 @@ FunctionEnd
   LangString swoopWelcomeText ${LANG_ENGLISH} "${PRODUCTNAME} ${VERSION} is a multi-connection download manager with resumable downloads, browser integration, FTP and streaming media support.$\r$\n$\r$\nInstalls for the current user by default. Administrators will see one UAC prompt at startup so the browser extension can be registered.$\r$\n$\r$\nClick Next to continue."
   LangString swoopFinishTitle ${LANG_ENGLISH} "${PRODUCTNAME} is ready"
   LangString swoopFinishText ${LANG_ENGLISH} "${PRODUCTNAME} has been installed on this computer.$\r$\n$\r$\nClick Finish to close Setup."
+  LangString swoopNotRegistered ${LANG_ENGLISH} "$INSTDIR is not a registered ${PRODUCTNAME} installation, so the uninstaller will leave it alone.$\r$\n$\r$\nTo remove a portable copy, delete this folder. To remove an installed ${PRODUCTNAME}, use Apps in Windows Settings."
 !endif
 
 !macro SetContext
@@ -666,6 +677,30 @@ Function un.onInit
   !endif
 
   !insertmacro MUI_UNGETLANGUAGE
+
+  ; Swoop: 便携 zip 也带 uninstall.exe（供应用内更新替换）。只处理登记过的安装目录，避免在便携
+  ; 目录里运行时删掉另一份已登记安装的卸载项、启动项和浏览器扩展登记。
+  ReadRegStr $R0 SHCTX "${UNINSTKEY}" "InstallLocation"
+  StrCpy $R1 $R0 1
+  ${If} $R1 == '"'
+    StrCpy $R0 $R0 -1 1
+  ${EndIf}
+  StrCpy $R1 $R0 "" -1
+  ${If} $R1 == "\"
+    StrCpy $R0 $R0 -1
+  ${EndIf}
+  ; 统一成长文件名再比较（StrCmp 不区分大小写）；路径不存在时保留原值。
+  System::Call 'kernel32::GetLongPathName(t R0, t .R2, i ${NSIS_MAX_STRLEN}) i .R3'
+  ${IfThen} $R3 > 0 ${|} StrCpy $R0 $R2 ${|}
+  System::Call 'kernel32::GetLongPathName(t "$INSTDIR", t .R2, i ${NSIS_MAX_STRLEN}) i .R3'
+  StrCpy $R4 $INSTDIR
+  ${IfThen} $R3 > 0 ${|} StrCpy $R4 $R2 ${|}
+  ${If} $R0 == ""
+  ${OrIf} $R0 != $R4
+    IfSilent +2
+      MessageBox MB_ICONEXCLAMATION|MB_OK "$(swoopNotRegistered)"
+    Abort
+  ${EndIf}
 FunctionEnd
 
 Section Uninstall

@@ -624,6 +624,76 @@ fn windows_update_replaces_the_bundled_extension_payload_as_a_whole() {
     }
 }
 
+/// NSIS 安装目录里的 uninstall.exe 随更新换成新版；与扩展负载各自独立判断，排在最后。
+#[test]
+#[cfg(windows)]
+fn windows_update_replaces_an_installed_uninstaller_only_when_the_package_ships_one() {
+    let uninstaller: &[(&str, &[u8])] = &[("uninstall.exe", b"new uninstaller")];
+    let with_uninstaller = package(b"new executable", &build_info(b"new executable"), uninstaller);
+    let installed = |directory: &Path, names: &[&str]| {
+        let executable = installation(directory);
+        for name in names {
+            std::fs::write(directory.join("installed").join(name), b"old").unwrap();
+        }
+        executable
+    };
+    let read = |directory: &Path| std::fs::read(directory.join("installed/uninstall.exe")).ok();
+    let names = |plan: &swoop_updater::InstallPlan| plan.targets.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+
+    // 安装目录和更新包都有：作为第四个目标替换，旧版进备份。
+    let directory = tempfile::tempdir().unwrap();
+    let executable = installed(directory.path(), &["uninstall.exe"]);
+    let plan = plan_for(directory.path(), &executable, &with_uninstaller);
+    assert_eq!(names(&plan), ["swoop.exe", "swoop-cli.exe", "build-info.txt", "uninstall.exe"]);
+    let backups = swoop_updater::apply(&plan).unwrap();
+    assert_eq!(read(directory.path()).as_deref(), Some(b"new uninstaller".as_slice()));
+    assert_eq!(std::fs::read(&backups[3]).unwrap(), b"old");
+
+    // 更新包没有：保留已装的旧版。
+    let directory = tempfile::tempdir().unwrap();
+    let executable = installed(directory.path(), &["uninstall.exe"]);
+    let plan = plan_for(directory.path(), &executable, &good_archive());
+    assert_eq!(plan.targets.len(), 3);
+    swoop_updater::apply(&plan).unwrap();
+    assert_eq!(read(directory.path()).as_deref(), Some(b"old".as_slice()));
+
+    // 安装目录没有（便携目录或旧式布局）：不新增。
+    let directory = tempfile::tempdir().unwrap();
+    let executable = installed(directory.path(), &[]);
+    let plan = plan_for(directory.path(), &executable, &with_uninstaller);
+    assert_eq!(plan.targets.len(), 3);
+    swoop_updater::apply(&plan).unwrap();
+    assert_eq!(read(directory.path()), None);
+
+    // 与扩展负载同时存在：负载在前，卸载程序在后。
+    let both: Vec<(&str, &[u8])> =
+        PAYLOAD.iter().map(|name| (*name, b"new payload".as_slice())).chain(uninstaller.iter().copied()).collect();
+    let directory = tempfile::tempdir().unwrap();
+    let mut present = PAYLOAD.to_vec();
+    present.push("uninstall.exe");
+    let executable = installed(directory.path(), &present);
+    let plan = plan_for(directory.path(), &executable, &package(b"new executable", &build_info(b"new executable"), &both));
+    let mut expected = vec!["swoop.exe", "swoop-cli.exe", "build-info.txt"];
+    expected.extend(PAYLOAD);
+    expected.push("uninstall.exe");
+    assert_eq!(names(&plan), expected);
+
+    // 计划里的目标顺序或名称被改动：拒绝执行，安装目录不变。
+    let mut reordered = plan.clone();
+    reordered.targets.swap(3, 6);
+    let mut unknown = plan.clone();
+    unknown.targets[6].name = "evil.dll".into();
+    unknown.targets[6].destination = executable.with_file_name("evil.dll");
+    let mut extra = plan.clone();
+    extra.targets.push(plan.targets[6].clone());
+    for (label, tampered) in [("reordered", reordered), ("unknown", unknown), ("extra", extra)] {
+        assert!(swoop_updater::apply(&tampered).unwrap_err().contains("更新目标清单"), "{label}");
+        assert_eq!(std::fs::read(&plan.executable).unwrap(), b"old executable", "{label}");
+    }
+    swoop_updater::apply(&plan).unwrap();
+    assert_eq!(read(directory.path()).as_deref(), Some(b"new uninstaller".as_slice()));
+}
+
 /// 新版本启动后清理：暂存目录、助手副本、解压内容、下载的更新包和安装目录里的旧版备份。
 #[test]
 #[cfg(any(target_os = "macos", windows))]
