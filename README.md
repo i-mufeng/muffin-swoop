@@ -43,8 +43,8 @@ Grab the latest build from [GitHub Releases](https://github.com/i-mufeng/muffin-
 
 - Installs per user by default — no system directories required; a single UAC prompt is only used for system-level steps such as registering the browser extension.
 - Windows packages are built natively on Windows and published with the release; they are not Authenticode-signed yet, so SmartScreen may warn on first run. Interactive desktop validation items remain open; see [desktop validation](docs/desktop-validation.md).
-- **Signed auto-update** (Ed25519, stable/preview channels) built in; update source, public key, and check interval are configurable. See [updates](docs/updates.md).
-- **FFmpeg is only needed for media downloads** (HLS/DASH/MMS). Ordinary file downloads run entirely on Swoop's own engine.
+- **Signed auto-update** (Ed25519) from the built-in official feed and public key; the only setting is the automatic check (off by default). Per-machine installs under Program Files are updated with the installer instead. See [updates](docs/updates.md).
+- **FFmpeg is only needed for media downloads** (HLS/DASH/MMS) and is not bundled; an installed copy is found automatically (next to Swoop, `PATH`, WinGet, scoop, Chocolatey, common install folders) or can be picked by hand. Ordinary file downloads run entirely on Swoop's own engine.
 
 ## Features
 
@@ -53,17 +53,17 @@ Grab the latest build from [GitHub Releases](https://github.com/i-mufeng/muffin-
 - **Multi-connection segmented downloads** — 8 connections by default, adjustable from 1 to 32 per task.
 - **Dynamic segment rebalancing** — a connection that finishes early steals half of the largest remaining segment, so a single slow connection never holds the whole file hostage.
 - **Resumable HTTP downloads** — per-segment progress is persisted continuously; pause, quit, and continue from the exact byte. Before resuming, Swoop re-validates ETag and file size and restarts cleanly if the remote file changed.
-- **Safe in-place writes** — files are pre-allocated and written through `.swoop` temporary files; removing an unfinished task cleans up its partial data.
-- **FTP / FTPS** with the same queues, speed limits, quotas, and name-collision handling as HTTP. See [FTP](docs/ftp.md).
+- **Safe in-place writes** — files are pre-allocated and written through `.swoop` temporary files; removing an unfinished task cleans up its partial data. On Windows, finished downloads are marked as coming from the internet (Mark-of-the-Web, can be turned off).
+- **FTP / FTPS** with the same queues, speed limits, quotas, and name-collision handling as HTTP; pause and retry resume with `REST` after checking size, modification time, and a 64 KiB overlap, and follow the manual or system proxy. See [FTP](docs/ftp.md).
 
 ### Media & sites
 
-- **Stream recording** — HLS (including AES-128) and DRM-free DASH, with quality, audio-track, and subtitle selection; live recording with a duration cap; MMSH/MMST; remux to MP4/MKV via FFmpeg. Verified fragments are cached and reused. See [media](crates/media/README.md).
-- **Site grabber** — mirrors HTML/CSS/SVG pages, media and subtitle references, and lazy-loaded images with domain/depth/type filters, robots.txt support, budget limits, and resumable projects. Dynamic pages can be rendered with an isolated Chromium instance. See [grabber](docs/grabber.md).
+- **Stream recording** — HLS (including AES-128) and DRM-free DASH, with quality, audio-track, and subtitle selection (TTML/IMSC text and MP4-boxed WebVTT subtitles are converted to WebVTT for on-demand streams); live recording with a duration cap; MMSH/MMST; remux to MP4/MKV via FFmpeg. Verified fragments are cached and reused. See [media](crates/media/README.md).
+- **Site grabber** — mirrors HTML/CSS/SVG pages, media and subtitle references, and lazy-loaded images with domain/depth/type filters, robots.txt support (including Crawl-delay), optional sitemap discovery, budget limits, and resumable projects. Dynamic pages can be rendered with an isolated Chromium instance. See [grabber](docs/grabber.md).
 
 ### Browser integration
 
-- **Chromium & Firefox extension (MV3)** intercepts downloads *before* the browser's download panel appears — on Chromium at the filename-determination stage, with automatic fallback to the browser if Swoop can't take over. See [protocol & security](docs/browser-extension.md).
+- **Chromium & Firefox extension (MV3)** intercepts downloads *before* the browser's download panel appears — on Chromium at the filename-determination stage, with automatic fallback to the browser if Swoop can't take over or you cancel Swoop's confirmation dialog. See [protocol & security](docs/browser-extension.md).
   Edge users can install it in one click from the [Edge Add-ons store](https://microsoftedge.microsoft.com/addons/detail/swoop/ecoapkmgaijhekboiplkojnpefddffkh); other Chromium-based browsers (360 Extreme/Secure, QQ, etc.) can drag the `.crx` from Releases onto the extensions page (360 Secure: `se://extensions/`; 360 Extreme: `chrome://myextensions/`).
 - **Passive media detection** records video/audio candidates on the page for you to pick; nothing downloads automatically.
 - Right-click any link, image, or video to send it to Swoop; the popup lists all links on the current page.
@@ -71,20 +71,20 @@ Grab the latest build from [GitHub Releases](https://github.com/i-mufeng/muffin-
 ### Organization & control
 
 - **Named queues with a scheduler** — per-queue concurrency, task order, start/stop times, and periodic schedules, all persisted across restarts.
-- **Categories** route files by extension or domain into the right folder (off by default).
+- **Categories** route files by extension or domain into the right folder (on for new installs); a link added without a file name is filed again once the server reveals the real name.
 - **Batch tools** — numeric/alphabetic URL ranges with dedup preview, text and shortcut-file import, native drag & drop of links and files, multi-select operations, and link export.
 - **Speed limits** — token-bucket limiting, globally and per task, adjustable while running; download quotas shared per period.
-- **Network policy** — connect/read/total timeouts, retries with backoff, HTTP(S)/SOCKS proxies with authentication, and per-site credentials (Basic, Digest, NTLM, Negotiate; session, account, or OS credential store). See [site auth](docs/site-auth.md) and [proxy auth](docs/proxy-auth.md).
+- **Network policy** — connect/read/total timeouts, retries with backoff, manual or system HTTP(S)/SOCKS proxies with authentication, and per-site credentials (Basic, Digest, NTLM, Negotiate; session, account, or OS credential store). See [site auth](docs/site-auth.md) and [proxy auth](docs/proxy-auth.md).
 - **Name collisions** — ask, overwrite, auto-rename, or cancel; overwrites are staged and only swapped in on success. See [file conflicts](docs/file-conflicts.md).
 
 ### Experience
 
-- **Native UI** (egui + wgpu) with dark and light themes, card/table layouts, customizable columns and toolbar, and Simplified Chinese / English.
+- **Native UI** (egui + wgpu) with dark and light themes, card/table layouts, customizable columns and toolbar, and Simplified Chinese / English (a new install follows the system language).
 - **Detail panel** slides out per task: live speed graph (average/peak), resume support, and per-segment progress.
-- **Menu bar / tray presence** — close the window and downloads keep running; the menu shows total speed and quick actions.
+- **Menu bar / tray presence** — close the window and downloads keep running; the menu and the Windows tray tooltip show total speed, and a left click on the Windows tray icon brings the window back.
 - **System notifications** for completion and failure (configurable, off when the window is focused), plus optional sound.
 - **Completion actions** — scan, open file/folder, or a countdown to quit/shut down after everything finishes. See [completion actions](docs/completion-actions.md).
-- **Single instance & CLI** — rerunning Swoop hands off to the existing window; `swoop-cli` manages files, media, grabber projects, and queues from a terminal. See [CLI](docs/cli.md).
+- **Single instance & CLI** — rerunning Swoop hands off to the existing window; `swoop-cli` manages files (with request headers, cookies, referer, and user agent), media, grabber projects, and queues from a terminal, and `swoop-cli exit` quits the app. Global options go before the command. See [CLI](docs/cli.md).
 - **Embedded CJK font subset** (~1.5 MB) so Chinese text renders identically on any system. See [font notice](assets/fonts/NOTICE.md).
 
 ## Project structure
@@ -132,6 +132,8 @@ npm test            # unit tests for pure functions
 npm run package     # store-ready zips under target/packages/ (with .sha256)
 ```
 
+Without the git-ignored `extension/dist.pem`, packaging signs the `.crx` with a throwaway key (random extension ID) that is only fit for testing; release packaging passes `--require-key` and fails without the real key.
+
 CI runs tests and packaging on macOS and Windows for every push and pull request. Passing local fixture tests does **not** mean every website, media format, or enterprise environment is compatible — the [feature matrix](docs/idm-parity.md) records what is implemented and how it was validated.
 
 ## Configuration
@@ -141,6 +143,9 @@ Everything lives in a per-user SQLite database (WAL) under the platform's applic
 | Setting | Default | When it takes effect |
 | --- | --- | --- |
 | Connections per task | 8 (1–32) | New tasks and resumes; running connections are untouched |
+| Interface language | System language on first run | Immediately |
+| Categories | On for new installs | New tasks |
+| Mark downloads as from the internet (Windows) | On | Downloads finished afterwards |
 | Completion / failure notifications | On | Future events; pauses never notify |
 | Notification timing | Background only | Optionally "always" |
 | Notification sound | Off | Future system notifications |

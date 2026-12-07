@@ -74,7 +74,7 @@ MP4 文本字幕编码为 mov_text，MKV 编码为 SubRip/SRT；语言按容器�
 
 - HLS/DASH 清单与子资源只接受 HTTP(S)；MMS 根输入另接受 `mms://`、`mmsh://`、`mmst://`。均禁止 URL 内嵌用户名和密码及控制字符，MMS 根输入还禁止片段。
 - 请求头只允许 `User-Agent`、`Accept`、`Accept-Language`、`Referer`；Referer 被裁剪至 origin，移除路径、查询及片段。所有头禁止 CR/LF/NUL。
-- `MediaSource.headers` 中的 `Cookie`、`Authorization`、`Proxy-Authorization`、任意自定义头继续直接报 `UnsupportedHeader`。HLS/DASH 会话认证仅通过下文的结构化 `MediaSessionAuth`，从不写入 FFmpeg 全局头或任务历史。浏览器原始 Cookie 缺少作用域元数据，仍拒绝接收。
+- `MediaSource.headers` 中的 `Cookie`、`Authorization`、`Proxy-Authorization`、任意自定义头继续直接报 `UnsupportedHeader`。HLS/DASH 会话认证仅通过下文的结构化 `MediaSessionAuth`，从不写入 FFmpeg 全局头或任务历史。浏览器交接的 Cookie 由桥接以结构化的 `media_cookies`（名称、值、路径、Secure、过期时间）接收，只授予清单的精确源并转成 `MediaSessionAuth`；带原始 `Cookie` 头的清单交接仍被拒绝，见 [浏览器扩展](../../docs/browser-extension.md)。
 - HLS 递归检查子清单，默认每份最多 2 MiB、最多 32 份、最多 4 层。可配置字节与数量预算；URL、key/map/segment 引用检查也在解析阶段执行。
 - 普通 HLS `METHOD=AES-128` 支持 HTTP(S) key URL；`SAMPLE-AES`、非 identity KEYFORMAT、DASH `ContentProtection` 拒绝。不调用许可证接口，不提供 DRM 解密或绕过。
 - HLS/DASH 的 FFmpeg 输入协议白名单固定为 `http,tcp,crypto`；MMS 输入为 `mmsh,mmst,http,tcp`，不提供关闭限制的配置。白名单不含 `https`/`tls`：FFmpeg 的输入只有回环 HTTP 和 MMS，服务器重定向也不能让它自行发起 TLS 连接；即使远程清单在检查后改变，`file`、`pipe`、`concat` 等本地输入协议仍被拒绝。输出文件是库选定的独立输出参数。

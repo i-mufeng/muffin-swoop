@@ -36,7 +36,7 @@ swoop-cli grabber-open '/path/to/site'
 swoop-cli --data-dir '/path/to/isolated data' status
 ```
 
-先正常启动桌面应用。没有运行实例时控制命令明确失败；CLI 不会自动启动 GUI、headless daemon 或打开/创建数据库。启动独立桌面实例使用 `SWOOP_DATA_DIR` 环境变量，CLI 可使用同一变量或 `--data-dir`。相对目录参数相对于 CLI 当前目录解析，传给实例的是绝对路径。`add --queue ID` 可选择已有队列，默认主队列 ID 1。`--dir` 省略时按链接/指定文件名应用桌面当前分类规则，使用默认目录或分类目录；显式 `--dir` 覆盖分类规则；新增任务使用 HTTP(S)/FTP(S) 文件引擎。FTP 使用保存的连接默认值；登录信息需在桌面新建或任务属性中输入，URL 不接受用户名密码。
+先正常启动桌面应用。没有运行实例时控制命令明确失败；CLI 不会自动启动 GUI、headless daemon 或打开/创建数据库。启动独立桌面实例使用 `SWOOP_DATA_DIR` 环境变量，CLI 可使用同一变量或 `--data-dir`。相对目录参数相对于 CLI 当前目录解析，传给实例的是绝对路径。`add --queue ID` 可选择已有队列，默认主队列 ID 1。`--dir` 省略时按链接/指定文件名应用桌面当前分类规则，使用默认目录或分类目录；`--dir` 与 `--name` 都省略时，首次探测拿到文件名（`Content-Disposition`，否则 URL，扩展名按 `Content-Type` 补全）后按它重新归类一次；显式 `--dir` 或 `--name` 则在添加时就定下目录；新增任务使用 HTTP(S)/FTP(S) 文件引擎。FTP 使用保存的连接默认值；登录信息需在桌面新建或任务属性中输入，URL 不接受用户名密码。
 
 全局选项 `--data-dir PATH`、`--json`、`--lang zh-CN|en-US` 只在命令之前识别；写在命令之后时，出现在选项位置即报 usage 错误（返回 2）并指出应前移，作为选项的值（如 `--name --json`）则原样属于该选项。
 
@@ -48,7 +48,7 @@ swoop-cli --data-dir '/path/to/isolated data' status
 
 控制命令始终输出一条 JSON；`--json` 还可让 help/version 输出 JSON。成功为 `{"ok":true,"data":...}`，失败为 `{"ok":false,"error":{"code":"...","message":"..."}}`，输出均在 stdout。无参数的 `swoop-cli` 显示帮助，无参数的 `swoop` 启动或唤醒桌面。
 
-帮助和错误信息的语言依次取 `--lang`、`SWOOP_LANG`、系统显示语言（Windows 为用户界面语言，其他平台为 `LC_ALL`/`LC_MESSAGES`/`LANG`，未设置或 `C` 时为中文）；CLI 不打开数据库，因此不读取桌面的语言设置。命令语法、JSON 键和 `error.code` 在各语言下相同，脚本应依据它们而不是 `message`。
+帮助和错误信息的语言依次取 `--lang`、`SWOOP_LANG`、系统显示语言（与桌面新装时的判断相同：Windows 为用户界面语言，macOS 为首选语言列表的第一项，其他平台为 `LC_ALL`/`LC_MESSAGES`/`LANG`，未设置或 `C` 时为中文；中文的任何地区都用简体中文，其余用英文）；`--lang` 与 `SWOOP_LANG` 都接受 `zh-CN`/`zh`/`en-US`/`en`，不区分大小写；CLI 不打开数据库，因此不读取桌面的语言设置。命令语法、JSON 键和 `error.code` 在各语言下相同，脚本应依据它们而不是 `message`。
 
 Windows 上输出到控制台时按 UTF-16 写入，任何代码页都能正确显示；输出被管道或重定向时，JSON 中的非 ASCII 字符一律写成 `\uXXXX` 转义（解析结果不变），因此 PowerShell、cmd `for /f`、Python 等无论按哪个代码页读取都能得到正确文本；帮助等纯文本按控制台输出代码页编码。其他平台输出 UTF-8。
 
