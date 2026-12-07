@@ -190,6 +190,8 @@
   "点击应用以更新启动项": "Click Apply to update the startup entry",
   "扩展 CRX 格式无效": "Invalid extension CRX format",
   "无法确定扩展目录": "Could not locate the extension directory",
+  "无法确定下载目录": "Could not locate the Downloads folder",
+  "请在浏览器的扩展管理页移除 Swoop 扩展": "Remove the Swoop extension from your browser’s extensions page",
   "扩展文件数量异常": "Too many extension files",
   "扩展包含无效路径": "Extension contains an invalid path",
   "扩展包含重复文件": "Extension contains duplicate files",

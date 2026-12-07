@@ -240,7 +240,7 @@ crt_linkage=static_requested
 
     if (-not [string]::IsNullOrWhiteSpace($PfxPath)) {
         if (-not (Test-Path -LiteralPath $PfxPath -PathType Leaf)) { throw "PFX not found: $PfxPath" }
-        $signArgs = @('sign', '/fd', 'SHA256')
+        $signArgs = @('sign', '/fd', 'SHA256', '/f', $PfxPath)
         if (-not [string]::IsNullOrWhiteSpace($PfxPassword)) { $signArgs += @('/p', $PfxPassword) }
         $signArgs += @('/a', $stagedMsix)
         & $signtool @signArgs

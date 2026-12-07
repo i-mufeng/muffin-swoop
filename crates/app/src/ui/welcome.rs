@@ -89,6 +89,7 @@ impl SwoopApp {
             return;
         }
         let p = self.palette;
+        let store_build = crate::browsers::is_msix();
         let mut close = false;
         let mut install = false;
         let modal = dialog::modal("browser_welcome", &p).show(ctx, |ui| {
@@ -121,13 +122,14 @@ impl SwoopApp {
                     if !self.welcome.rows.is_empty() {
                         dialog::group(ui, &p, None, |ui| {
                             for row in &self.welcome.rows {
-                                let automatic =
-                                    row.id == "edge" && row.status == swoop_browser_bridge::ExtensionStatus::Installed;
+                                let automatic = !store_build
+                                    && row.id == "edge"
+                                    && row.status == swoop_browser_bridge::ExtensionStatus::Installed;
                                 dialog::row_with(
                                     ui,
                                     &p,
                                     &row.name,
-                                    Some(browser_hint(&row.id, row.status)),
+                                    Some(browser_hint(&row.id, row.status, store_build)),
                                     0.72,
                                     |ui| {
                                         let (label, bg, fg) = if automatic {
@@ -185,11 +187,12 @@ fn accessible_button(ui: &egui::Ui, p: &crate::theme::Palette, response: egui::R
     response.clicked()
 }
 
-fn browser_hint(id: &str, status: swoop_browser_bridge::ExtensionStatus) -> &'static str {
+fn browser_hint(id: &str, status: swoop_browser_bridge::ExtensionStatus, store_build: bool) -> &'static str {
     match id {
         "edge" if status == swoop_browser_bridge::ExtensionStatus::Installed => {
             swoop_i18n::tr!("已登记，重启浏览器后生效")
         }
+        "edge" if store_build => swoop_i18n::tr!("请从官方商店安装"),
         "edge" => swoop_i18n::tr!("前往设置重试，或从商店安装"),
         "chrome" => swoop_i18n::tr!("开启开发者模式，加载扩展文件夹"),
         "firefox" => swoop_i18n::tr!("选择 Mozilla 签名的扩展包"),
