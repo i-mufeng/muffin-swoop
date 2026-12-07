@@ -419,6 +419,17 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the value of any setting other than `except` contains `needle`.
+    pub(crate) fn other_setting_mentions(&self, except: &str, needle: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let found = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key<>?1 AND instr(value, ?2) > 0)",
+            params![except, needle],
+            |row| row.get::<_, bool>(0),
+        )?;
+        Ok(found)
+    }
+
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(

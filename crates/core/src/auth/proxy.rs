@@ -187,10 +187,15 @@ impl ProxyCredentials {
     /// it. The returned handle's rule carries that reference and can be
     /// persisted; the password itself only lives in the vault. The vault call
     /// is synchronous and may ask the OS to unlock.
+    ///
+    /// The reference is recorded in `store` before the password is written, and
+    /// the rule has to be saved in a setting of that same store: the next start
+    /// deletes recorded entries that no saved setting names any more.
     pub fn store_system(
         mut rule: ProxyAuthRule,
         password: &AuthSecret,
         vault: Arc<dyn super::CredentialVault>,
+        store: &crate::Store,
     ) -> Result<Self> {
         if rule.storage != CredentialStorage::System {
             return Err(Error::Authentication("只有系统凭据库方式可以保存代理密码".into()));
@@ -201,8 +206,7 @@ impl ProxyCredentials {
         if rule.scheme == ProxyAuthScheme::Socks5 && !(1..=255).contains(&password.expose().len()) {
             return Err(Error::Authentication("SOCKS5 密码需为 1–255 字节".into()));
         }
-        let key = super::new_credential_ref(&rule.endpoint);
-        vault.set(&key, password)?;
+        let key = crate::engine::issue_recorded(store, vault.as_ref(), &rule.endpoint, password)?;
         rule.credential_ref = Some(key);
         Self::system(rule, vault)
     }

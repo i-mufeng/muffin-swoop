@@ -28,21 +28,38 @@ fn issued(store: &Store) -> Result<Vec<String>> {
     })
 }
 
+/// Writes a secret under a fresh key, recording the key first. The caller holds `VAULT_OPS`.
+fn issue(store: Option<&Store>, vault: &dyn CredentialVault, scope: &str, secret: &AuthSecret) -> Result<String> {
+    let key = new_credential_ref(scope);
+    if let Some(store) = store {
+        let mut keys = issued(store)?;
+        keys.push(key.clone());
+        store.set_setting(ISSUED, &serde_json::to_string(&keys)?)?;
+    }
+    vault.set(&key, secret)?;
+    Ok(key)
+}
+
+/// Issues a credential whose rule the caller saves in a setting of its own in `store`.
+pub(crate) fn issue_recorded(
+    store: &Store,
+    vault: &dyn CredentialVault,
+    scope: &str,
+    secret: &AuthSecret,
+) -> Result<String> {
+    let _serial = serial();
+    issue(Some(store), vault, scope, secret)
+}
+
 impl Engine {
-    /// Writes a secret under a fresh key, recording the key first.
     fn issue_credential(&self, vault: &dyn CredentialVault, scope: &str, secret: &AuthSecret) -> Result<String> {
-        let key = new_credential_ref(scope);
-        if let Some(store) = &self.inner.store {
-            let mut keys = issued(store)?;
-            keys.push(key.clone());
-            store.set_setting(ISSUED, &serde_json::to_string(&keys)?)?;
-        }
-        vault.set(&key, secret)?;
-        Ok(key)
+        issue(self.inner.store.as_deref(), vault, scope, secret)
     }
 
     /// Deletes the vault entries this data directory issued that neither the saved settings
     /// nor the running configuration reference, and returns how many records were settled.
+    /// A key any other saved setting still names is kept as well: rules saved outside the
+    /// engine, such as the media proxy login, live in settings of their own.
     /// Entries of other data directories are unknown here and never touched. Only run before
     /// any download starts: an in-flight download may still hold a retired key.
     fn sweep_orphaned_credentials(&self) -> Result<usize> {
@@ -72,7 +89,7 @@ impl Engine {
         };
         let mut kept = Vec::new();
         for key in &recorded {
-            if referenced.contains(key) {
+            if referenced.contains(key) || store.other_setting_mentions(ISSUED, key)? {
                 kept.push(key.clone());
             } else if let Err(error) = vault.delete(key) {
                 tracing::warn!("未引用的系统凭据未能清理，下次启动重试: {error}");
@@ -546,6 +563,43 @@ mod tests {
         release.send(()).unwrap();
         saving.join().unwrap().unwrap();
         assert!(engine.network_policy().proxy_auth.is_some());
+    }
+
+    #[tokio::test]
+    async fn passwords_saved_outside_the_engine_are_recorded_and_swept_once_no_setting_names_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::Store::open(&dir.path().join("tasks.db")).unwrap());
+        let vault = Arc::new(Probe::default());
+        let rule = || {
+            crate::ProxyAuthRule::new(
+                "http://127.0.0.1:12345",
+                crate::ProxyAuthScheme::Basic,
+                "user".into(),
+                CredentialStorage::System,
+            )
+            .unwrap()
+        };
+        let save = |password: &str| {
+            crate::ProxyCredentials::store_system(rule(), &secret(password).unwrap(), vault.clone(), &store).unwrap()
+        };
+        let saved = save("saved");
+        // The owner keeps the rule, reference included, in a setting of its own.
+        let preferences = serde_json::json!({ "network": { "proxy_auth": saved.rule() } });
+        store.set_setting("media_preferences", &preferences.to_string()).unwrap();
+        // The program stopped before this one's rule was saved.
+        let lost = save("lost");
+        let key = |credentials: &crate::ProxyCredentials| credentials.rule().credential_ref.clone().unwrap();
+        assert_eq!(issued(&store).unwrap(), [key(&saved), key(&lost)]);
+
+        let restarted = Engine::with_store(tokio::runtime::Handle::current(), Default::default(), store.clone());
+        restarted.set_credential_vault(vault.clone());
+        assert_eq!(restarted.sweep_orphaned_credentials().unwrap(), 1);
+        assert_eq!(vault.entries.lock().unwrap().keys().cloned().collect::<Vec<_>>(), [key(&saved)]);
+        assert_eq!(issued(&store).unwrap(), [key(&saved)]);
+        // Once the owner drops the rule, the entry no longer has a claim.
+        store.set_setting("media_preferences", "{}").unwrap();
+        assert_eq!(restarted.sweep_orphaned_credentials().unwrap(), 1);
+        assert!(vault.entries.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

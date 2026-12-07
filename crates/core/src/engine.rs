@@ -32,6 +32,8 @@ mod ftp;
 mod queues;
 mod sync;
 
+pub(crate) use auth::issue_recorded;
+
 /// 每个任务保留的速度采样数（每秒一个），即速度曲线覆盖的秒数
 pub const SPEED_HISTORY_LEN: usize = 120;
 /// 每个任务允许的最大连接数。

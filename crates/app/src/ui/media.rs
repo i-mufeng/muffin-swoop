@@ -1291,7 +1291,7 @@ impl SwoopApp {
         }
         if save_preferences && let Some(mut preferences) = self.media_window.preferences.clone() {
             let vault = self.media_tasks.credential_vault();
-            let saved = self.media_window.proxy_login.apply(&mut preferences, vault).and_then(|credentials| {
+            let saved = self.media_window.proxy_login.apply(&mut preferences, vault, &self.store).and_then(|credentials| {
                 if credentials.is_some() {
                     self.media_tasks.set_preferences_with_proxy(preferences, credentials)
                 } else {

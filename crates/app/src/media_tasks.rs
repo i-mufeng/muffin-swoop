@@ -1113,7 +1113,7 @@ mod tests {
         let mut preferences = tasks.preferences.clone();
         preferences.network_mode = MediaNetworkMode::Manual;
         preferences.network.proxy = Some(swoop_media::MediaProxyConfig { url: endpoint.into(), bypass: vec![] });
-        let first = ProxyCredentials::store_system(rule("first"), &secret("first-password"), vault.clone()).unwrap();
+        let first = ProxyCredentials::store_system(rule("first"), &secret("first-password"), vault.clone(), &store).unwrap();
         preferences.network.proxy_auth = Some(first.rule().clone());
         tasks.set_preferences_with_proxy(preferences.clone(), Some(first)).unwrap();
         let saved = store.get_setting("media_preferences").unwrap().unwrap();
@@ -1128,13 +1128,13 @@ mod tests {
 
         // Replacing the login stores the new password and drops the old entry.
         let old_key = vault.keys()[0].clone();
-        let second = ProxyCredentials::store_system(rule("second"), &secret("second-password"), vault.clone()).unwrap();
+        let second = ProxyCredentials::store_system(rule("second"), &secret("second-password"), vault.clone(), &store).unwrap();
         preferences.network.proxy_auth = Some(second.rule().clone());
         restored.set_preferences_with_proxy(preferences.clone(), Some(second)).unwrap();
         assert!(vault.keys().len() == 1 && vault.keys()[0] != old_key, "{:?}", vault.keys());
 
         // A save the store rejects must not leave its password behind.
-        let rejected = ProxyCredentials::store_system(rule("third"), &secret("third-password"), vault.clone()).unwrap();
+        let rejected = ProxyCredentials::store_system(rule("third"), &secret("third-password"), vault.clone(), &store).unwrap();
         let mut invalid = preferences.clone();
         invalid.network.proxy_auth = Some(rejected.rule().clone());
         invalid.default_max_height = Some(0);

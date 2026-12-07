@@ -106,11 +106,13 @@ impl ProxyLoginForm {
     }
     /// Writes the login into `preferences`. A new or changed password comes
     /// back as credentials; with system storage it has then been saved in
-    /// `vault` and the rule carries its reference.
+    /// `vault` and the rule carries its reference. `store` is where the
+    /// preferences are saved; it records that reference.
     pub fn apply(
         &self,
         preferences: &mut MediaPreferences,
         vault: std::sync::Arc<dyn swoop_core::CredentialVault>,
+        store: &swoop_core::Store,
     ) -> Result<Option<ProxyCredentials>, String> {
         if preferences.network_mode != MediaNetworkMode::Manual {
             return Ok(None);
@@ -139,7 +141,7 @@ impl ProxyLoginForm {
         }
         let password = AuthSecret::new(self.password.to_string()).map_err(|error| error.to_string())?;
         let credentials = match self.storage {
-            CredentialStorage::System => ProxyCredentials::store_system(rule, &password, vault),
+            CredentialStorage::System => ProxyCredentials::store_system(rule, &password, vault, store),
             _ => ProxyCredentials::session(rule, password),
         }
         .map_err(|error| error.to_string())?;
@@ -162,14 +164,15 @@ mod tests {
         *form.password = "do-not-persist-proxy-secret".into();
         form.changed = true;
         let vault = std::sync::Arc::new(crate::media_tasks::MemoryVault::default());
-        let credentials = form.apply(&mut preferences, vault.clone()).unwrap().unwrap();
+        let store = swoop_core::Store::in_memory().unwrap();
+        let credentials = form.apply(&mut preferences, vault.clone(), &store).unwrap().unwrap();
         assert_eq!(credentials.rule(), preferences.network.proxy_auth.as_ref().unwrap());
         assert!(!serde_json::to_string(&preferences).unwrap().contains("do-not-persist"));
         assert!(vault.keys().is_empty(), "a session password never reaches the vault");
         let unchanged = ProxyLoginForm::from_preferences(&preferences);
-        assert!(unchanged.apply(&mut preferences, vault.clone()).unwrap().is_none());
+        assert!(unchanged.apply(&mut preferences, vault.clone(), &store).unwrap().is_none());
         preferences.network.proxy.as_mut().unwrap().url = "http://another.test:8080".into();
-        assert!(form.apply(&mut preferences, vault.clone()).is_err());
+        assert!(form.apply(&mut preferences, vault.clone(), &store).is_err());
         let context = egui::Context::default();
         let palette = crate::theme::Palette::dark();
         let mut output = context.run_ui(Default::default(), |ui| {
@@ -188,25 +191,28 @@ mod tests {
         preferences.network.proxy =
             Some(swoop_media::MediaProxyConfig { url: "http://127.0.0.1:7890".into(), bypass: vec![] });
         let vault = std::sync::Arc::new(crate::media_tasks::MemoryVault::default());
+        let store = swoop_core::Store::in_memory().unwrap();
         let mut form = ProxyLoginForm::from_preferences(&preferences);
         form.enabled = true;
         form.storage = CredentialStorage::System;
         form.username = "proxy-user".into();
         *form.password = "kept-in-the-vault-only".into();
         form.changed = true;
-        let credentials = form.apply(&mut preferences, vault.clone()).unwrap().unwrap();
+        let credentials = form.apply(&mut preferences, vault.clone(), &store).unwrap().unwrap();
         let saved = preferences.network.proxy_auth.clone().unwrap();
         assert_eq!((saved.storage, credentials.rule()), (CredentialStorage::System, &saved));
         let json = serde_json::to_string(&preferences).unwrap();
         let keys = vault.keys();
         assert_eq!(keys.len(), 1);
         assert!(json.contains(&keys[0]) && !json.contains("kept-in-the-vault-only"), "{json}");
+        // The reference is on record, so a start that finds no setting naming it removes the entry.
+        assert!(store.get_setting("credential_refs_issued").unwrap().unwrap().contains(&keys[0]));
         // Reopening the settings without touching the login keeps the same entry.
         let restored: MediaPreferences = serde_json::from_str(&json).unwrap();
         let mut reopened_preferences = restored.clone();
         let reopened = ProxyLoginForm::from_preferences(&restored);
         assert_eq!(reopened.storage, CredentialStorage::System);
-        assert!(reopened.apply(&mut reopened_preferences, vault.clone()).unwrap().is_none());
+        assert!(reopened.apply(&mut reopened_preferences, vault.clone(), &store).unwrap().is_none());
         assert_eq!(reopened_preferences.network.proxy_auth, Some(saved));
         assert_eq!(vault.keys(), keys);
     }
