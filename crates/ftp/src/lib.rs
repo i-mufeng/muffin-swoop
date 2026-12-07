@@ -70,6 +70,18 @@ impl Error {
         )
     }
 
+    /// The server answered `RETR` with a permanent refusal. After an accepted `REST` this is
+    /// how a server that cannot restart this file says so; from offset zero it is final.
+    pub fn is_retrieve_rejected(&self) -> bool {
+        matches!(
+            self,
+            Self::Transfer {
+                code: curl_sys::CURLE_FTP_COULDNT_RETR_FILE | curl_sys::CURLE_REMOTE_FILE_NOT_FOUND,
+                status: 500..=599,
+            }
+        )
+    }
+
     /// 仅重试连接/传输暂态故障；认证、证书、配置与协议错误不自动重试。
     pub fn is_retryable(&self) -> bool {
         match self {

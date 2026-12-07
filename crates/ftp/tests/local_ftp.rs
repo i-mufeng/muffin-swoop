@@ -395,6 +395,16 @@ async fn server_without_rest_still_probes_and_downloads_from_zero() {
     let (body, result) = read_all(&client, server.request("payload.bin"), 2 * 1024 * 1024).await;
     assert!(body.is_empty());
     assert!(result.unwrap_err().is_resume_rejected());
+    // REST accepted, the restarted RETR refused for good: a distinct, non-retryable outcome
+    // the caller can answer by starting over.
+    let server = Server::start("restart-refused");
+    let (body, result) = read_all(&client, server.request("payload.bin"), 4096).await;
+    let error = result.unwrap_err();
+    assert!(body.is_empty());
+    assert!(error.is_retrieve_rejected() && !error.is_resume_rejected() && !error.is_retryable());
+    let (body, result) = read_all(&client, server.request("payload.bin"), 0).await;
+    assert_eq!(body.len(), 1024 * 1024);
+    result.unwrap();
 }
 
 #[tokio::test]

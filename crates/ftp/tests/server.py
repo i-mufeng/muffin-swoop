@@ -135,6 +135,17 @@ class RestZeroOnlyHandler(PlainHandler):
         self.respond("502 REST unavailable")
 
 
+class RestartRefusedHandler(PlainHandler):
+    """Accepts REST, then permanently refuses the restarted RETR."""
+
+    def ftp_RETR(self, path):
+        if self._restart_position:
+            self._restart_position = 0
+            self.respond("554 restart not allowed for this file")
+            return
+        return super().ftp_RETR(path)
+
+
 class NoMdtmHandler(PlainHandler):
     def ftp_MDTM(self, path):
         self.respond("502 MDTM unavailable")
@@ -165,7 +176,8 @@ class ImplicitHandler(SecureHandler):
 
 handler = {"plain": PlainHandler, "explicit": SecureHandler, "implicit": ImplicitHandler,
            "explicit-mismatch": SecureHandler, "no-rest": NoRestHandler, "pasv": PasvHandler,
-           "rest-zero-only": RestZeroOnlyHandler, "no-mdtm": NoMdtmHandler}[mode]
+           "rest-zero-only": RestZeroOnlyHandler, "no-mdtm": NoMdtmHandler,
+           "restart-refused": RestartRefusedHandler}[mode]
 authorizer = DummyAuthorizer()
 authorizer.add_anonymous(str(root), perm="elr")
 authorizer.add_user("fixture-user", "fixture-password", str(root), perm="elr")

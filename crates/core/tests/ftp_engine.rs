@@ -865,8 +865,9 @@ fn changed_remote_content_or_mtime_restarts_from_zero() {
 #[test]
 fn servers_without_rest_download_and_restart_from_zero() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    // no-rest：探测已知不支持，不尝试 REST；rest-zero-only：探测通过但真实偏移被拒，回退重下。
-    for (mode, attempts) in [("no-rest", 0), ("rest-zero-only", 1)] {
+    // no-rest：探测已知不支持，不尝试 REST；rest-zero-only：探测通过但真实偏移被拒，回退重下；
+    // restart-refused：REST 被接受，续传的 RETR 被永久拒绝，同样回退重下而不是让任务失败。
+    for (mode, attempts, retrievals) in [("no-rest", 0, 2), ("rest-zero-only", 1, 2), ("restart-refused", 1, 3)] {
         let server = Server::start(mode);
         let dir = tempfile::tempdir().unwrap();
         let engine = engine(&rt);
@@ -879,7 +880,7 @@ fn servers_without_rest_download_and_restart_from_zero() {
             "{mode}"
         );
         assert_eq!(server.commands("REST-nonzero"), attempts, "{mode}");
-        assert_eq!(server.commands("RETR"), 2, "{mode}");
+        assert_eq!(server.commands("RETR"), retrievals, "{mode}");
     }
 }
 

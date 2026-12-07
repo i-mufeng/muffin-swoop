@@ -516,8 +516,9 @@ async fn transfer(
         if !verified {
             return match finished {
                 // 传输层的暂态故障照常交给重试；其余情况（REST 被拒、偏移越界、重叠区未读满）
-                // 都没有可信的续传点。
-                Err(error) if !error.is_resume_rejected() => Err(error.into()),
+                // 都没有可信的续传点。REST 被接受、随后的 RETR 却被永久拒绝的服务器同样只能
+                // 从头下载，否则每次继续都在这里以同一个错误失败。
+                Err(error) if !error.is_resume_rejected() && !error.is_retrieve_rejected() => Err(error.into()),
                 _ => Ok(Outcome::Restart),
             };
         }
