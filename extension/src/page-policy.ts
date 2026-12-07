@@ -19,12 +19,20 @@ function header(response: HeaderResponse, name: string): string | undefined {
   return response.responseHeaders?.find((h) => h.name.toLowerCase() === name)?.value;
 }
 
+/** 会成为标签里网页的响应。application/octet-stream 等类型即使没有 Content-Disposition 也会变成下载，
+ *  标签仍停在原页面；没有 Content-Type 时浏览器会嗅探，按网页处理。 */
+function isDocument(response: HeaderResponse): boolean {
+  if (/^\s*attachment/i.test(header(response, "content-disposition") ?? "")) return false;
+  const type = header(response, "content-type")?.split(";")[0]!.trim().toLowerCase();
+  return !type || type === "text/html" || type === "application/xhtml+xml";
+}
+
 /** 顶层文档的响应：有策略就记下，没有就清掉旧记录（新文档不再受上一个页面的策略约束）。 */
 export async function recordPagePolicy(response: HeaderResponse): Promise<void> {
   if (response.type !== "main_frame" || response.tabId < 0) return;
   // 重定向与下载响应不会成为标签里的文档
   if (response.statusCode !== undefined && (response.statusCode < 200 || response.statusCode >= 300)) return;
-  if (/^\s*attachment/i.test(header(response, "content-disposition") ?? "")) return;
+  if (!isDocument(response)) return;
   const key = PREFIX + response.tabId;
   const policy = parseReferrerPolicy(header(response, "referrer-policy"));
   if (policy) await browser.storage.session.set({ [key]: { url: response.url, policy } satisfies Recorded });

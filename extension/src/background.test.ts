@@ -261,7 +261,22 @@ describe("后台入口与桥接", () => {
     // 下载响应不是文档，不覆盖页面策略；关标签清理
     capture({ tabId: 1, type: "main_frame", method: "GET", url: "https://example.com/a.zip", statusCode: 200,
       responseHeaders: [{ name: "Content-Disposition", value: "attachment; filename=a.zip" }] });
+    // 没有 Content-Disposition 的静态文件同样变成下载，标签仍停在原页面
+    capture({ tabId: 1, type: "main_frame", method: "GET", url: "https://example.com/files/b.zip", statusCode: 200,
+      responseHeaders: [{ name: "Content-Type", value: "application/octet-stream" }] });
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(session["page-policy:1"]).toMatchObject({ policy: "no-referrer" });
+    const again = await request<{ batch: { id: string } }>({ type: "collect-page", tabId: 1 });
+    await request({ type: "submit-page-link", batchId: again.batch.id, url: taskUrl });
+    expect(posts()).toHaveLength(2);
+    expect(JSON.parse(posts()[1]![1]!.body as string).referrer).toBeUndefined();
+    // 换到下一个没有声明策略的网页才清掉记录
+    capture({ tabId: 1, type: "main_frame", method: "GET", url: "https://example.com/next", statusCode: 200,
+      responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }] });
+    await vi.waitFor(() => expect(session["page-policy:1"]).toBeUndefined());
+    capture({ tabId: 1, type: "main_frame", method: "GET", url: "https://example.com/page?token=secret", statusCode: 200,
+      responseHeaders: [{ name: "Referrer-Policy", value: "no-referrer" }] });
+    await vi.waitFor(() => expect(session["page-policy:1"]).toBeDefined());
     closeTab(1);
     await vi.waitFor(() => expect(session["page-policy:1"]).toBeUndefined());
   });
