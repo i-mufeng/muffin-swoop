@@ -106,7 +106,7 @@ impl NetworkPolicy {
             || !(1..=86400).contains(&self.read_timeout_secs)
             || self.request_timeout_secs.is_some_and(|seconds| !(1..=86400).contains(&seconds))
         {
-            return Err(Error::InvalidNetwork("超时需要介于 1 秒和 24 小时之间".into()));
+            return Err(Error::InvalidNetwork(swoop_i18n::tr!("超时需要介于 1 秒和 24 小时之间").into()));
         }
         if self.retries > 100
             || self.retry_delay_ms == 0
@@ -114,26 +114,34 @@ impl NetworkPolicy {
             || self.retry_max_delay_ms < self.retry_delay_ms
         {
             return Err(Error::InvalidNetwork(
-                "重试次数不得超过 100，退避时间需要介于 1 毫秒和 1 小时之间，且上限不得小于初始值".into(),
+                swoop_i18n::tr!("重试次数不得超过 100，退避时间需要介于 1 毫秒和 1 小时之间，且上限不得小于初始值")
+                    .into(),
             ));
         }
         if let Some(proxy) = &self.proxy {
-            let url = Url::parse(proxy.url.trim()).map_err(|_| Error::InvalidNetwork("代理地址无效".into()))?;
+            let url = Url::parse(proxy.url.trim())
+                .map_err(|_| Error::InvalidNetwork(swoop_i18n::tr!("代理地址无效").into()))?;
             if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") || url.host_str().is_none() {
-                return Err(Error::InvalidNetwork("代理需使用 http、https、socks5 或 socks5h 地址".into()));
+                return Err(Error::InvalidNetwork(
+                    swoop_i18n::tr!("代理需使用 http、https、socks5 或 socks5h 地址").into(),
+                ));
             }
             if !url.username().is_empty() || url.password().is_some() {
-                return Err(Error::InvalidNetwork("代理地址不能包含账号密码；请使用独立代理认证设置".into()));
+                return Err(Error::InvalidNetwork(
+                    swoop_i18n::tr!("代理地址不能包含账号密码；请使用独立代理认证设置").into(),
+                ));
             }
             if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
-                return Err(Error::InvalidNetwork("代理地址不能包含路径、查询参数或片段".into()));
+                return Err(Error::InvalidNetwork(swoop_i18n::tr!("代理地址不能包含路径、查询参数或片段").into()));
             }
             if proxy
                 .bypass
                 .iter()
                 .any(|host| host.trim().is_empty() || host.contains("://") || host.contains([',', '\r', '\n', '@']))
             {
-                return Err(Error::InvalidNetwork("代理排除列表需要填写主机、域名后缀或 IP/CIDR".into()));
+                return Err(Error::InvalidNetwork(
+                    swoop_i18n::tr!("代理排除列表需要填写主机、域名后缀或 IP/CIDR").into(),
+                ));
             }
         }
         if let Some(rule) = &self.proxy_auth {
@@ -141,10 +149,12 @@ impl NetworkPolicy {
             // 没有手动代理时，规则属于系统代理；每个请求都拿解析到的端点与凭据登记的端点比对。
             match &self.proxy {
                 Some(proxy) if crate::auth::proxy::canonical_endpoint(&proxy.url)? != rule.endpoint => {
-                    return Err(Error::Authentication("代理地址已改变，请重新配置对应代理凭据".into()));
+                    return Err(Error::Authentication(
+                        swoop_i18n::tr!("代理地址已改变，请重新配置对应代理凭据").into(),
+                    ));
                 }
                 None if !self.use_system_proxy => {
-                    return Err(Error::Authentication("代理认证需要手动代理地址或系统代理".into()));
+                    return Err(Error::Authentication(swoop_i18n::tr!("代理认证需要手动代理地址或系统代理").into()));
                 }
                 _ => {}
             }
@@ -285,9 +295,10 @@ pub(crate) async fn get_following_redirects(
             return Ok(response);
         };
         if hop == 10 {
-            return Err(Error::InvalidNetwork("重定向次数超过 10 次".into()));
+            return Err(Error::InvalidNetwork(swoop_i18n::tr!("重定向次数超过 10 次").into()));
         }
-        let next = current.join(location.to_str().map_err(|_| Error::InvalidNetwork("重定向地址无效".into()))?)?;
+        let next = current
+            .join(location.to_str().map_err(|_| Error::InvalidNetwork(swoop_i18n::tr!("重定向地址无效").into()))?)?;
         if !matches!(next.scheme(), "http" | "https") {
             return Err(Error::UnsupportedScheme(next.scheme().into()));
         }
@@ -340,10 +351,14 @@ impl NetworkRuntime {
             return get_following_redirects(&self.client, url, headers).await.map(NetworkResponse::Http);
         }
         if rule.is_some() && headers.contains_key(header::AUTHORIZATION) {
-            return Err(Error::Authentication("站点认证不能与自定义 Authorization 请求头同时使用".into()));
+            return Err(Error::Authentication(
+                swoop_i18n::tr!("站点认证不能与自定义 Authorization 请求头同时使用").into(),
+            ));
         }
         if headers.contains_key(header::PROXY_AUTHORIZATION) {
-            return Err(Error::Authentication("请使用代理认证配置，不能通过请求头传递代理密码".into()));
+            return Err(Error::Authentication(
+                swoop_i18n::tr!("请使用代理认证配置，不能通过请求头传递代理密码").into(),
+            ));
         }
         let site = match rule {
             Some(rule) => Some((rule.clone(), self.auth.credentials(&rule).await?)),
@@ -389,14 +404,16 @@ impl NetworkRuntime {
                 return Ok(response);
             };
             if hop == 10 {
-                return Err(Error::InvalidNetwork("重定向次数超过 10 次".into()));
+                return Err(Error::InvalidNetwork(swoop_i18n::tr!("重定向次数超过 10 次").into()));
             }
-            let next = current.join(location.to_str().map_err(|_| Error::InvalidNetwork("重定向地址无效".into()))?)?;
+            let next = current.join(
+                location.to_str().map_err(|_| Error::InvalidNetwork(swoop_i18n::tr!("重定向地址无效").into()))?,
+            )?;
             if !matches!(next.scheme(), "http" | "https") || !next.username().is_empty() || next.password().is_some() {
-                return Err(Error::Authentication("认证请求拒绝含凭据或非 HTTP 的重定向".into()));
+                return Err(Error::Authentication(swoop_i18n::tr!("认证请求拒绝含凭据或非 HTTP 的重定向").into()));
             }
             if current.scheme() == "https" && next.scheme() == "http" {
-                return Err(Error::Authentication("认证请求拒绝 HTTPS 降级重定向".into()));
+                return Err(Error::Authentication(swoop_i18n::tr!("认证请求拒绝 HTTPS 降级重定向").into()));
             }
             if current.origin() != next.origin() {
                 auth_allowed = false;

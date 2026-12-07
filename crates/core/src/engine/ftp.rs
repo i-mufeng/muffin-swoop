@@ -317,11 +317,11 @@ fn proxy_kind(scheme: &str) -> Option<FtpProxyKind> {
 }
 
 fn manual_proxy(proxy: &crate::network::ProxyConfig) -> Result<FtpProxy> {
-    let url = Url::parse(&proxy.url).map_err(|_| Error::InvalidNetwork("代理地址无效".into()))?;
+    let url = Url::parse(&proxy.url).map_err(|_| Error::InvalidNetwork(swoop_i18n::tr!("代理地址无效").into()))?;
     let kind = proxy_kind(url.scheme()).ok_or_else(|| Error::InvalidNetwork("FTP 代理类型无效".into()))?;
     Ok(FtpProxy {
         kind,
-        host: url.host_str().ok_or_else(|| Error::InvalidNetwork("代理地址无效".into()))?.to_owned(),
+        host: url.host_str().ok_or_else(|| Error::InvalidNetwork(swoop_i18n::tr!("代理地址无效").into()))?.to_owned(),
         port: url.port().unwrap_or(default_port(kind)),
         bypass_hosts: proxy.bypass.clone(),
     })
