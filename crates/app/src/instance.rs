@@ -66,7 +66,7 @@ impl InstanceGuard {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, swoop_i18n::tr!("控制目录必须是实际目录")));
         }
         std::fs::create_dir_all(&directory)?;
-        restrict_permissions(&directory, true)?;
+        secure_control_directory(&directory)?;
         let path = directory.join("instance.lock");
         reject_link(&path)?;
         let mut options = OpenOptions::new();
@@ -144,6 +144,36 @@ fn reject_link(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Installs this account's permissions on the control directory.
+///
+/// On Windows an elevated launch of an earlier version left a directory owned by the
+/// Administrators group whose only entry is "owner rights": the same account's normal token
+/// gets no access to it at all, not even to replace its DACL. The data directory still lets
+/// this account remove its children, so move the unusable directory aside and start afresh.
+fn secure_control_directory(directory: &Path) -> io::Result<()> {
+    let error = match restrict_permissions(directory, true) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    #[cfg(windows)]
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        let aside = directory.with_file_name(format!("{CONTROL_DIR}.unusable-{}", uuid::Uuid::new_v4().simple()));
+        // Windows refuses to rename a directory while any file inside it is open, so a lock
+        // that a running (elevated) instance holds is never moved away from under it.
+        // The contents deny this account as well, so the moved directory stays as it is.
+        if rename_unusable(directory, &aside).is_ok() {
+            tracing::warn!("控制目录无法使用，已移到 {}", aside.display());
+            std::fs::create_dir_all(directory)?;
+            return restrict_permissions(directory, true);
+        }
+        // A launch starting at the same moment may already have replaced it.
+        if restrict_permissions(directory, true).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(error)
+}
+
 #[cfg(unix)]
 fn restrict_permissions(path: &Path, directory: bool) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -159,6 +189,98 @@ fn restrict_permissions(path: &Path, directory: bool) -> io::Result<()> {
     let user = current_user_sid()?;
     let inherit = if directory { "OICI" } else { "" };
     apply_dacl(path, &format!("D:P(A;{inherit};FA;;;{user})(A;{inherit};FA;;;SY)"))
+}
+
+#[cfg(windows)]
+fn open_directory(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn nt_result(status: windows_sys::Win32::Foundation::NTSTATUS) -> io::Result<()> {
+    if status >= 0 {
+        return Ok(());
+    }
+    Err(io::Error::from_raw_os_error(unsafe { windows_sys::Win32::Foundation::RtlNtStatusToDosError(status) } as i32))
+}
+
+/// Opens `name` inside `parent` for DELETE alone. The parent's "delete child" right grants
+/// that even when the object's own DACL grants this account nothing, but every Win32 open
+/// also asks for SYNCHRONIZE, which such a DACL withholds; so this goes through ntdll.
+#[cfg(windows)]
+fn open_for_delete(parent: &File, name: &std::ffi::OsStr) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, NtOpenFile};
+    use windows_sys::Win32::Foundation::{OBJ_CASE_INSENSITIVE, UNICODE_STRING};
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    let mut name: Vec<u16> = name.encode_wide().collect();
+    let length = u16::try_from(name.len() * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidFilename))?;
+    let object = UNICODE_STRING { Length: length, MaximumLength: length, Buffer: name.as_mut_ptr() };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &object,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut handle = std::ptr::null_mut();
+    let mut status: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    nt_result(unsafe {
+        NtOpenFile(
+            &mut handle,
+            DELETE,
+            &attributes,
+            &mut status,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
+        )
+    })?;
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// Renames a directory this account cannot otherwise access within the same parent.
+/// Never replaces an existing `to`.
+#[cfg(windows)]
+fn rename_unusable(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    let (Some(parent), Some(name), Some(target)) = (from.parent(), from.file_name(), to.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    if to.parent() != Some(parent) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let parent = open_directory(parent)?;
+    let handle = open_for_delete(&parent, name)?;
+    let target: Vec<u16> = target.encode_wide().collect();
+    // The name follows the fixed fields; u64 keeps the buffer aligned, and the zeroed header
+    // means "do not replace". The name is relative to the parent handle.
+    let size = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName) + target.len() * 2;
+    let mut buffer = vec![0u64; size.div_ceil(8)];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    let mut status: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    unsafe {
+        (*info).RootDirectory = parent.as_raw_handle();
+        (*info).FileNameLength = (target.len() * 2) as u32;
+        (&raw mut (*info).FileName).cast::<u16>().copy_from_nonoverlapping(target.as_ptr(), target.len());
+        nt_result(NtSetInformationFile(
+            handle.as_raw_handle(),
+            &mut status,
+            info.cast(),
+            size as u32,
+            FileRenameInformation,
+        ))
+    }
 }
 
 #[cfg(windows)]
@@ -1098,6 +1220,97 @@ mod tests {
         expect(&control.join("instance.lock"), "");
         expect(&control.join("locator.json"), "");
         assert!(read_locator(directory.path()).is_ok());
+    }
+
+    /// What an elevated launch of an earlier version leaves for the account's normal token:
+    /// an "owner rights" entry whose owner (the Administrators group) the token cannot act as.
+    /// A test cannot assign that owner, so the entry grants the owner nothing usable instead:
+    /// no WRITE_DAC, no SYNCHRONIZE, no access to the files inside.
+    #[cfg(windows)]
+    fn break_like_an_elevated_launch(control: &Path) {
+        apply_dacl(control, "D:P(A;OICI;RC;;;OW)").unwrap();
+        let error = restrict_permissions(control, true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    }
+
+    #[cfg(windows)]
+    fn unusable_directories(data: &Path) -> Vec<PathBuf> {
+        let prefix = format!("{CONTROL_DIR}.unusable-");
+        std::fs::read_dir(data)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(&prefix))
+            .collect()
+    }
+
+    /// Ordinary removal needs access the moved directory denies; go through the parent's
+    /// "delete child" right as the rename did, after taking out the lock file by name.
+    #[cfg(windows)]
+    fn remove_unusable(directory: &Path) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Wdk::Storage::FileSystem::{
+            FILE_DISPOSITION_INFORMATION, FileDispositionInformation, NtSetInformationFile,
+        };
+        std::fs::remove_file(directory.join("instance.lock")).unwrap();
+        let parent = open_directory(directory.parent().unwrap()).unwrap();
+        let handle = open_for_delete(&parent, directory.file_name().unwrap()).unwrap();
+        let info = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+        let mut status = unsafe { std::mem::zeroed() };
+        nt_result(unsafe {
+            NtSetInformationFile(
+                handle.as_raw_handle(),
+                &mut status,
+                (&raw const info).cast(),
+                std::mem::size_of_val(&info) as u32,
+                FileDispositionInformation,
+            )
+        })
+        .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_control_directory_an_elevated_launch_left_unusable_is_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let control = directory.path().join(CONTROL_DIR);
+        std::fs::create_dir(&control).unwrap();
+        std::fs::write(control.join("instance.lock"), b"").unwrap();
+        break_like_an_elevated_launch(&control);
+
+        let guard = InstanceGuard::acquire(directory.path()).unwrap().unwrap();
+        guard.publish(&Locator { protocol: 1, port: 1234, token: "a".repeat(64) }).unwrap();
+        assert!(read_locator(directory.path()).is_ok());
+        let user = current_user_sid().unwrap();
+        assert_eq!(
+            dacl(&control).1,
+            [format!("A;OICI;FA;;;{user}"), "A;OICI;FA;;;SY".to_owned()].into_iter().collect()
+        );
+        // The old directory cannot even be listed by this account; it stays beside the new one.
+        let aside = unusable_directories(directory.path());
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert!(std::fs::read_dir(&aside[0]).is_err());
+        drop(guard);
+        remove_unusable(&aside[0]);
+    }
+
+    /// The lock a running instance holds is never moved away: the second launch fails as before,
+    /// and the directory is replaced only once that instance has exited.
+    #[cfg(windows)]
+    #[test]
+    fn windows_unusable_control_directory_is_kept_while_its_lock_is_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let control = directory.path().join(CONTROL_DIR);
+        let running = InstanceGuard::acquire(directory.path()).unwrap().unwrap();
+        break_like_an_elevated_launch(&control);
+        let error = InstanceGuard::acquire(directory.path()).err().expect("the held lock must not be moved");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(unusable_directories(directory.path()).is_empty());
+
+        drop(running);
+        assert!(InstanceGuard::acquire(directory.path()).unwrap().is_some());
+        let aside = unusable_directories(directory.path());
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        remove_unusable(&aside[0]);
     }
 
     #[test]
