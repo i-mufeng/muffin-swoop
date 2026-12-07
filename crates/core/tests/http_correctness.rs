@@ -227,15 +227,78 @@ fn segments_from_another_version_never_complete_and_the_retry_is_one_consistent_
         let engine = engine(&rt, 4);
         let id = add(&engine, &server, dir.path());
         let status = settled(&engine, id);
-        assert!(matches!(&status, TaskStatus::Failed(error) if error.contains("远端文件发生了变化")), "{status:?}");
         let target = engine.snapshot_one(id).unwrap().path;
-        assert!(!target.exists(), "拼接出的文件不能发布");
-        // 服务器仍然新旧混杂：重试只用一个连接取整份文件，得到的必然是同一个版本。
-        engine.resume(id).unwrap();
-        assert_eq!(settled(&engine, id), TaskStatus::Completed);
+        if validator == "ETag" {
+            assert!(matches!(&status, TaskStatus::Failed(error) if error.contains("远端文件发生了变化")), "{status:?}");
+            assert!(!target.exists(), "拼接出的文件不能发布");
+            // 服务器仍然新旧混杂：重试只用一个连接取整份文件，得到的必然是同一个版本。
+            engine.resume(id).unwrap();
+            assert_eq!(settled(&engine, id), TaskStatus::Completed);
+        } else {
+            // 修改时间不同不足以判定换了版本：同一次运行里直接改用单连接取整份文件。
+            assert_eq!(status, TaskStatus::Completed);
+        }
         assert!(std::fs::read(&target).unwrap() == *old, "{validator}");
         assert_eq!(engine.snapshot_one(id).unwrap().segments.len(), 1);
     }
+}
+
+/// 下载脚本把 Last-Modified 写成应答时刻，每个响应都不一样：照常多连接下载，不当成远端换了版本。
+#[test]
+fn a_last_modified_stamped_with_the_response_time_keeps_the_multi_connection_download() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let data = Arc::new(body(512 * 1024, 17));
+    let served = data.clone();
+    let server = serve(move |range, number| {
+        let now = format!("Sun, 11 Oct 2026 12:00:{:02} GMT", number % 60);
+        honest(&served, range).header(format!("Date: {now}")).header(format!("Last-Modified: {now}"))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&rt, 4);
+    let id = add(&engine, &server, dir.path());
+    assert_eq!(settled(&engine, id), TaskStatus::Completed);
+    let task = engine.snapshot_one(id).unwrap();
+    assert!(task.segments.len() >= 4);
+    assert!(std::fs::read(task.path).unwrap() == *data);
+    let from_start = server.requests.lock().unwrap().iter().filter(|range| matches!(range, Some((0, _)))).count();
+    assert_eq!(from_start, 2, "探测 1 次 + 第 0 段 1 次，没有从头重下");
+}
+
+/// 各镜像节点内容相同、修改时间不同：改用单连接后中途断线，续传的响应又来自另一个节点，
+/// 仍在同一次运行里接着下完。
+#[test]
+fn mirrors_with_different_modification_times_finish_in_one_run_even_after_a_dropped_connection() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let len = 512 * 1024;
+    let data = Arc::new(body(len, 18));
+    let served = data.clone();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let once = dropped.clone();
+    let server = serve(move |range, _| {
+        let mirror = |start: u64| if start == 0 { "Sun, 11 Oct 2026 12:00:00 GMT" } else { "Sat, 10 Oct 2026 08:30:00 GMT" };
+        match range {
+            // 单连接取整份文件的请求：第一次传到一半断开。
+            Some((0, Some(end))) if end == len as u64 - 1 && !once.swap(true, Ordering::SeqCst) => {
+                let mut reply = Reply::new("206 Partial Content", served[..len / 2].to_vec())
+                    .header(format!("Content-Range: bytes 0-{end}/{len}"))
+                    .header(format!("Last-Modified: {}", mirror(0)));
+                (reply.chunked, reply.abort) = (true, true);
+                reply
+            }
+            Some((start, _)) => honest(&served, range).header(format!("Last-Modified: {}", mirror(start))),
+            None => honest(&served, range).header(format!("Last-Modified: {}", mirror(0))),
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&rt, 4);
+    let id = add(&engine, &server, dir.path());
+    assert_eq!(settled(&engine, id), TaskStatus::Completed);
+    assert!(dropped.load(Ordering::SeqCst));
+    let task = engine.snapshot_one(id).unwrap();
+    assert_eq!(task.segments.len(), 1);
+    assert!(std::fs::read(task.path).unwrap() == *data);
+    let requests = server.requests.lock().unwrap();
+    assert!(requests.iter().any(|range| matches!(range, Some((start, _)) if *start == len as u64 / 2)), "{requests:?}");
 }
 
 /// 单区段、尚无进度的任务调高连接数后继续：第 0 段的请求发出后，后半段被别的连接切走并写入旧版本。

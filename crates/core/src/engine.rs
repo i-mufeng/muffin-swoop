@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -212,11 +212,31 @@ struct TaskShared {
     entity: Mutex<EntityValidators>,
     /// 上一次运行中途发现远端换了版本：下一次运行丢弃旧片段，改用单连接整体下载，保证得到同一个版本。
     entity_changed: AtomicBool,
+    /// 本次运行对弱验证器（Last-Modified、弱 ETag）的态度，取值见 `WEAK_*`；每次运行重置。
+    weak_validators: AtomicU8,
     segments: Mutex<SegmentMap>,
     created_at: SystemTime,
     completed_at: Mutex<Option<SystemTime>>,
     /// 最近的每秒吞吐（字节/秒），旧的在前；只在内存里，不落盘
     history: Mutex<VecDeque<f64>>,
+}
+
+/// 弱验证器与探测结果一致，或还没有出现过不一致。
+const WEAK_TRUSTED: u8 = 0;
+/// 有区段响应的弱验证器与探测结果不一致，等这一轮结束后改用单连接从头下载。
+const WEAK_MISMATCH: u8 = 1;
+/// 已经因此从头下载过一次：弱验证器在这台服务器上不稳定，本次运行不再比较它。
+const WEAK_IGNORED: u8 = 2;
+
+#[derive(Debug, PartialEq, Eq)]
+enum EntityChange {
+    Same,
+    /// 两边都是强 ETag 且不同：内容确实不是同一份。
+    Strong,
+    /// 弱 ETag 不同。
+    WeakEtag,
+    /// 修改时间不同。
+    Modified,
 }
 
 #[derive(Clone, Default)]
@@ -233,17 +253,52 @@ impl EntityValidators {
 
     /// 两边都给出同一种验证器且取值不同才算换了版本；缺失的验证器无法证明任何事。
     /// ETag 按弱比较（忽略 `W/` 前缀），两边都有 ETag 时不再看修改时间。
-    fn differs_from(&self, response: &Self) -> bool {
+    fn compare(&self, response: &Self) -> EntityChange {
         fn opaque(etag: &str) -> &str {
             etag.strip_prefix("W/").unwrap_or(etag)
         }
         match (&self.etag, &response.etag) {
-            (Some(expected), Some(actual)) => opaque(expected) != opaque(actual),
-            _ => {
-                matches!((&self.last_modified, &response.last_modified), (Some(expected), Some(actual)) if expected != actual)
+            (Some(expected), Some(actual)) if opaque(expected) == opaque(actual) => EntityChange::Same,
+            (Some(expected), Some(actual)) if expected.starts_with("W/") || actual.starts_with("W/") => {
+                EntityChange::WeakEtag
             }
+            (Some(_), Some(_)) => EntityChange::Strong,
+            _ => match (&self.last_modified, &response.last_modified) {
+                (Some(expected), Some(actual)) if expected != actual => EntityChange::Modified,
+                _ => EntityChange::Same,
+            },
         }
     }
+}
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT` 形式的 HTTP 日期，换成 Unix 秒。
+fn http_date_secs(value: &str) -> Option<i64> {
+    let mut parts = value.split_once(", ")?.1.split(' ');
+    let day: i64 = parts.next()?.parse().ok()?;
+    let name = parts.next()?;
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        .iter()
+        .position(|month| *month == name)? as i64
+        + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut clock = parts.next()?.split(':').map(|field| field.parse::<i64>().ok());
+    let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
+    if parts.next() != Some("GMT") || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // 以 3 月为一年之始的天数换算，闰日落在年末。
+    let (year, shifted) = if month <= 2 { (year - 1, month + 9) } else { (year, month - 3) };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * shifted + 2) / 5 + day - 1;
+    let days = era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// 动态脚本常把 Last-Modified 写成应答时刻，每个响应都不一样：这样的修改时间不描述文件本身。
+fn modified_when_served(headers: &HeaderMap) -> bool {
+    let secs = |name| headers.get(name).and_then(|value| value.to_str().ok()).and_then(http_date_secs);
+    matches!((secs(header::LAST_MODIFIED), secs(header::DATE)), (Some(modified), Some(served)) if (served - modified).abs() <= 2)
 }
 
 impl TaskShared {
@@ -533,6 +588,7 @@ impl Engine {
                 etag: Mutex::new(rec.etag),
                 entity: Mutex::default(),
                 entity_changed: AtomicBool::new(false),
+                weak_validators: AtomicU8::new(WEAK_TRUSTED),
                 segments: Mutex::new(segments),
                 created_at: from_unix(rec.created_at),
                 completed_at: Mutex::new(rec.completed_at.map(from_unix)),
@@ -821,6 +877,7 @@ impl Engine {
             etag: Mutex::new(None),
             entity: Mutex::default(),
             entity_changed: AtomicBool::new(false),
+            weak_validators: AtomicU8::new(WEAK_TRUSTED),
             segments: Mutex::new(SegmentMap::default()),
             created_at,
             completed_at: Mutex::new(None),
@@ -1062,6 +1119,7 @@ impl Engine {
             etag: Mutex::new(rec.etag),
             entity: Mutex::default(),
             entity_changed: AtomicBool::new(false),
+            weak_validators: AtomicU8::new(WEAK_TRUSTED),
             segments: Mutex::new(rec.segments),
             created_at: from_unix(rec.created_at),
             completed_at: Mutex::new(rec.completed_at.map(from_unix)),
@@ -1410,6 +1468,7 @@ async fn run_task(
     *shared.etag.lock().unwrap() = entity_tag;
     *shared.entity.lock().unwrap() =
         EntityValidators { etag: info.etag.clone(), last_modified: info.last_modified.clone() };
+    shared.weak_validators.store(WEAK_TRUSTED, Ordering::Relaxed);
     shared.source_changed.store(false, Ordering::Relaxed);
     shared.total.store(info.size.unwrap_or(0), Ordering::Relaxed);
     // FTP 不走多连接 Range（info.resumable 恒为 false）；对外报告的是这次运行能否用 REST 续传。
@@ -1509,15 +1568,27 @@ async fn run_task(
             }
         }
         ticker.abort();
-        if !matches!(result, Err(Error::RangeNotSupported)) || range_fallback_used || cancel.is_cancelled() {
+        // 弱验证器对不上不足以判定远端换了版本（各镜像节点的修改时间、弱 ETag 常常不同）。
+        // 丢弃已写的片段，同一次运行里改用单连接从头下载：整份文件来自一个响应，之后断线续传
+        // 不再比较弱验证器；强 ETag 和总大小照常校验。
+        let weak_restart = matches!(result, Err(Error::RemoteChanged))
+            && shared.weak_validators.load(Ordering::Relaxed) == WEAK_MISMATCH
+            && !shared.entity_changed.load(Ordering::Relaxed);
+        let range_fallback = matches!(result, Err(Error::RangeNotSupported)) && !range_fallback_used;
+        if !(weak_restart || range_fallback) || cancel.is_cancelled() {
             break result;
         }
-        // 探测时答应了 Range，下载区段时却整体返回 200（多见于动态脚本和部分代理）：
-        // 丢弃已写的片段，改成不带 Range 的单连接从头下载一次。
-        range_fallback_used = true;
         workers = 1;
-        tracing::info!(task = id.0, "服务器未按 Range 返回区段，改用单连接整体下载");
-        shared.resumable.store(false, Ordering::Relaxed);
+        if weak_restart {
+            shared.weak_validators.store(WEAK_IGNORED, Ordering::Relaxed);
+            tracing::info!(task = id.0, "各区段响应的修改时间或弱 ETag 不一致，改用单连接从头下载");
+        } else {
+            // 探测时答应了 Range，下载区段时却整体返回 200（多见于动态脚本和部分代理）：
+            // 丢弃已写的片段，改成不带 Range 的单连接从头下载一次。
+            range_fallback_used = true;
+            tracing::info!(task = id.0, "服务器未按 Range 返回区段，改用单连接整体下载");
+            shared.resumable.store(false, Ordering::Relaxed);
+        }
         *shared.segments.lock().unwrap() = match info.size {
             Some(size) => SegmentMap::single_known(size),
             None => SegmentMap::single_unknown(),
@@ -1711,13 +1782,24 @@ fn check_segment_response(
     }
     let actual = EntityValidators::of(headers);
     let mut entity = shared.entity.lock().unwrap();
-    if entity.differs_from(&actual) {
+    let change = entity.compare(&actual);
+    if change != EntityChange::Same {
         // 这一个响应从第 0 字节起提供整个文件，文件里没有别的响应写入的数据。发请求之后区段
         // 可能已被别的连接切走一半，所以在这里（持有 entity 锁）才判断：切分发生在对方发请求之前，
         // 对方的响应要么已经让区段表多出一段，要么稍后拿这里采纳的验证器来比对。
         let whole_file = start == 0 && shared.segments.lock().unwrap().segments.len() == 1;
         if !whole_file {
-            return Err(changed());
+            if change == EntityChange::Strong {
+                return Err(changed());
+            }
+            if (change == EntityChange::Modified && modified_when_served(headers))
+                || shared.weak_validators.load(Ordering::Relaxed) == WEAK_IGNORED
+            {
+                return Ok(());
+            }
+            // 这个响应不写入；已写的片段都与探测结果一致，暂停后仍可续传，所以不动换源标记。
+            shared.weak_validators.store(WEAK_MISMATCH, Ordering::Relaxed);
+            return Err(Error::RemoteChanged);
         }
         // 整个文件只来自这一个响应，不存在拼接：以它为准，之后的重试也必须与它一致。
         *shared.etag.lock().unwrap() = actual.etag.clone();
@@ -1835,6 +1917,7 @@ async fn speed_ticker(inner: Arc<Inner>, shared: Arc<TaskShared>, cancel: Cancel
 
 #[cfg(test)]
 mod tests {
+    use super::EntityChange::*;
     use super::EntityValidators;
 
     fn entity(etag: Option<&str>, last_modified: Option<&str>) -> EntityValidators {
@@ -1844,12 +1927,30 @@ mod tests {
     #[test]
     fn only_a_present_and_different_validator_marks_another_version() {
         let probed = entity(Some("\"v1\""), Some("Sun, 11 Oct 2026 12:00:00 GMT"));
-        assert!(!probed.differs_from(&entity(Some("\"v1\""), None)));
-        assert!(!probed.differs_from(&entity(Some("W/\"v1\""), None)), "弱 ETag 与强 ETag 指同一份内容");
-        assert!(probed.differs_from(&entity(Some("\"v2\""), Some("Sun, 11 Oct 2026 12:00:00 GMT"))));
-        assert!(!probed.differs_from(&entity(Some("\"v1\""), Some("Sun, 11 Oct 2026 12:00:01 GMT"))), "ETag 优先");
-        assert!(probed.differs_from(&entity(None, Some("Sun, 11 Oct 2026 12:00:01 GMT"))));
-        assert!(!probed.differs_from(&entity(None, None)), "缺失的验证器不能证明版本变化");
-        assert!(!entity(None, None).differs_from(&entity(Some("\"v2\""), None)));
+        assert_eq!(probed.compare(&entity(Some("\"v1\""), None)), Same);
+        assert_eq!(probed.compare(&entity(Some("W/\"v1\""), None)), Same, "弱 ETag 与强 ETag 指同一份内容");
+        assert_eq!(probed.compare(&entity(Some("\"v2\""), Some("Sun, 11 Oct 2026 12:00:00 GMT"))), Strong);
+        assert_eq!(probed.compare(&entity(Some("W/\"v2\""), None)), WeakEtag, "弱 ETag 不同不是换版本的硬证据");
+        assert_eq!(probed.compare(&entity(Some("\"v1\""), Some("Sun, 11 Oct 2026 12:00:01 GMT"))), Same, "ETag 优先");
+        assert_eq!(probed.compare(&entity(None, Some("Sun, 11 Oct 2026 12:00:01 GMT"))), Modified);
+        assert_eq!(probed.compare(&entity(None, None)), Same, "缺失的验证器不能证明版本变化");
+        assert_eq!(entity(None, None).compare(&entity(Some("\"v2\""), None)), Same);
+    }
+
+    #[test]
+    fn a_last_modified_equal_to_the_response_date_says_nothing_about_the_file() {
+        use reqwest::header::{DATE, HeaderMap, HeaderValue, LAST_MODIFIED};
+        assert_eq!(super::http_date_secs("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(super::http_date_secs("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
+        assert_eq!(super::http_date_secs("Tue, 29 Feb 2028 23:59:59 GMT"), Some(1_835_481_599));
+        assert_eq!(super::http_date_secs("Sunday, 06-Nov-94 08:49:37 GMT"), None);
+        let headers = |modified: &'static str, served: &'static str| {
+            let mut map = HeaderMap::new();
+            map.insert(LAST_MODIFIED, HeaderValue::from_static(modified));
+            map.insert(DATE, HeaderValue::from_static(served));
+            map
+        };
+        assert!(super::modified_when_served(&headers("Sun, 11 Oct 2026 11:59:59 GMT", "Sun, 11 Oct 2026 12:00:00 GMT")));
+        assert!(!super::modified_when_served(&headers("Sun, 11 Oct 2026 11:00:00 GMT", "Sun, 11 Oct 2026 12:00:00 GMT")));
     }
 }
