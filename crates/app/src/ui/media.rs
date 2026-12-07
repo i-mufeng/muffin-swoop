@@ -183,6 +183,9 @@ pub struct MediaWindow {
     preferences: Option<MediaPreferences>,
     /// FFmpeg found on this machine, looked up once each time the settings open.
     ffmpeg_detected: Option<Option<std::path::PathBuf>>,
+    /// The FFmpeg path field as typed. Kept here rather than derived from the
+    /// preference, which reads a typed prefix such as "ffmpeg" as automatic.
+    ffmpeg_text: String,
     /// A running "choose FFmpeg" file dialog.
     ffmpeg_pick: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     pending: std::collections::VecDeque<(swoop_media::MediaSource, std::path::PathBuf, MediaSessionAuth)>,
@@ -211,6 +214,7 @@ impl Default for MediaWindow {
             inspection: None,
             preferences: None,
             ffmpeg_detected: None,
+            ffmpeg_text: String::new(),
             ffmpeg_pick: None,
             pending: Default::default(),
             login: Default::default(),
@@ -225,6 +229,7 @@ impl MediaWindow {
         self.proxy_login = super::media_proxy::ProxyLoginForm::from_preferences(preferences);
         self.preferences = Some(preferences.clone());
         self.ffmpeg_detected = None;
+        self.ffmpeg_text = ffmpeg_field_text(preferences);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(REVEAL_SETTINGS), true));
     }
 
@@ -369,6 +374,26 @@ fn subtitle_label(selection: &SubtitleSelection, info: Option<&MediaInfo>) -> St
 }
 
 /// Opens the system file dialog off the UI thread; `None` is sent on cancel.
+/// The FFmpeg field starts empty when the executable is detected automatically.
+fn ffmpeg_field_text(preferences: &MediaPreferences) -> String {
+    if preferences.ffmpeg_is_automatic() { String::new() } else { preferences.ffmpeg.display().to_string() }
+}
+
+/// The FFmpeg path field. `text` is what the user typed and stays as typed;
+/// `ffmpeg` follows it, with an empty field meaning automatic detection.
+fn ffmpeg_field(ui: &mut egui::Ui, text: &mut String, ffmpeg: &mut std::path::PathBuf, hint: String) {
+    let mut field = ui.add(
+        TextEdit::singleline(text).id(egui::Id::new("media_ffmpeg_path")).hint_text(hint.as_str()).desired_width(424.0),
+    );
+    // 路径常比输入框长，悬停时给出完整内容
+    if text.is_empty() {
+        field = field.on_hover_text(hint);
+    }
+    if field.changed() {
+        *ffmpeg = if text.trim().is_empty() { "ffmpeg".into() } else { text.as_str().into() };
+    }
+}
+
 fn pick_ffmpeg(ctx: &egui::Context) -> Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
@@ -705,6 +730,7 @@ impl SwoopApp {
                                             {
                                                 self.media_window.ffmpeg_pick = None;
                                                 if let Some(path) = picked {
+                                                    self.media_window.ffmpeg_text = path.display().to_string();
                                                     preferences.ffmpeg = path;
                                                 }
                                             }
@@ -719,27 +745,12 @@ impl SwoopApp {
                                                 }
                                                 None => swoop_i18n::tr!("未检测到 FFmpeg，请填写或选择路径").to_owned(),
                                             };
-                                            let mut executable = if preferences.ffmpeg_is_automatic() {
-                                                String::new()
-                                            } else {
-                                                preferences.ffmpeg.display().to_string()
-                                            };
-                                            let mut field = ui.add(
-                                                TextEdit::singleline(&mut executable)
-                                                    .hint_text(hint.as_str())
-                                                    .desired_width(424.0),
+                                            ffmpeg_field(
+                                                ui,
+                                                &mut self.media_window.ffmpeg_text,
+                                                &mut preferences.ffmpeg,
+                                                hint,
                                             );
-                                            // 路径常比输入框长，悬停时给出完整内容
-                                            if executable.is_empty() {
-                                                field = field.on_hover_text(hint);
-                                            }
-                                            if field.changed() {
-                                                preferences.ffmpeg = if executable.trim().is_empty() {
-                                                    "ffmpeg".into()
-                                                } else {
-                                                    executable.into()
-                                                };
-                                            }
                                             if super::icon_button(
                                                 ui,
                                                 &p,
@@ -1387,6 +1398,32 @@ mod tests {
         window.url = "https://other.test/edited.m3u8".into();
         window.source_edited();
         assert!(window.session_auth(&window.url).unwrap().is_empty(), "改了地址就不再带浏览器 Cookie");
+    }
+
+    #[test]
+    fn an_ffmpeg_name_typed_key_by_key_is_kept_whole() {
+        let ctx = egui::Context::default();
+        let mut preferences = MediaPreferences::default();
+        let mut window = MediaWindow::default();
+        window.open_settings(&ctx, &preferences);
+        assert!(window.ffmpeg_text.is_empty(), "automatic detection starts with an empty field");
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                ffmpeg_field(ui, &mut window.ffmpeg_text, &mut preferences.ffmpeg, String::new());
+            });
+            output.textures_delta.clear();
+        };
+        frame(vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("media_ffmpeg_path")));
+        frame(vec![]);
+        // "ffmpeg" alone reads as automatic; the next keys must still follow it.
+        for key in "ffmpeg.exe".chars() {
+            frame(vec![egui::Event::Text(key.to_string())]);
+        }
+        assert_eq!(window.ffmpeg_text, "ffmpeg.exe");
+        assert_eq!(preferences.ffmpeg, Path::new("ffmpeg.exe"));
+        assert!(preferences.ffmpeg_is_automatic());
     }
 
     #[test]
