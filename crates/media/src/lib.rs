@@ -41,6 +41,9 @@ pub use session_auth::{MediaAuthorization, MediaSessionAuth, OriginCredentials, 
 
 #[derive(Clone, Debug)]
 pub struct MediaConfig {
+    /// The FFmpeg executable. The bare command name `ffmpeg` (or `ffmpeg.exe`)
+    /// is resolved with [`discover_ffmpeg`] on a blocking thread the first time
+    /// a downloader needs FFmpeg, then by the system if nothing is found.
     pub ffmpeg_path: PathBuf,
     /// Shared by clones of the same MediaDownloader. Valid range: 1..=32.
     pub max_concurrent: usize,
@@ -242,6 +245,7 @@ pub struct MediaDownloader {
     transport: network::NetworkTransport,
     slots: Arc<Semaphore>,
     capabilities: Arc<tokio::sync::OnceCell<MediaCapabilities>>,
+    executable: Arc<tokio::sync::OnceCell<PathBuf>>,
 }
 
 impl MediaDownloader {
@@ -285,9 +289,27 @@ impl MediaDownloader {
         Ok(Self {
             slots: Arc::new(Semaphore::new(config.max_concurrent)),
             capabilities: Arc::new(tokio::sync::OnceCell::new()),
+            executable: Arc::new(tokio::sync::OnceCell::new()),
             transport,
             config: Arc::new(config),
         })
+    }
+
+    /// The executable to run, looked up once for this downloader and its
+    /// clones. Discovery stats every PATH entry, and an unreachable network
+    /// drive there can stall for seconds, so it never runs on the caller's
+    /// thread or the async runtime.
+    async fn executable(&self) -> PathBuf {
+        self.executable
+            .get_or_init(|| async {
+                let configured = self.config.ffmpeg_path.clone();
+                if !matches!(configured.to_str(), Some("ffmpeg" | "ffmpeg.exe")) {
+                    return configured;
+                }
+                tokio::task::spawn_blocking(discover_ffmpeg).await.ok().flatten().unwrap_or(configured)
+            })
+            .await
+            .clone()
     }
 
     /// Probe the configured executable without making a network request. Results
@@ -297,12 +319,14 @@ impl MediaDownloader {
             biased;
             _ = cancel.cancelled() => Err(MediaError::Cancelled),
             result = self.capabilities.get_or_try_init(|| async {
-                let protocols = self.probe_output(&["-hide_banner", "-protocols"]).await?;
+                let executable = self.executable().await;
+                let probe = |arguments| Self::probe_output(&executable, arguments);
+                let protocols = probe(&["-hide_banner", "-protocols"]).await?;
                 let protocol = |name: &str| protocols.lines().any(|line| line.trim() == name);
-                let demuxers = self.probe_output(&["-hide_banner", "-demuxers"]).await?;
-                let tls = self.probe_output(&["-hide_banner", "-h", "protocol=tls"]).await?;
-                let decoders = self.probe_output(&["-hide_banner", "-decoders"]).await?;
-                let encoders = self.probe_output(&["-hide_banner", "-encoders"]).await?;
+                let demuxers = probe(&["-hide_banner", "-demuxers"]).await?;
+                let tls = probe(&["-hide_banner", "-h", "protocol=tls"]).await?;
+                let decoders = probe(&["-hide_banner", "-decoders"]).await?;
+                let encoders = probe(&["-hide_banner", "-encoders"]).await?;
                 let supports = |name: &str| demuxers.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
                 let has = |output: &str, name: &str| output.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
                 let verifies_tls_by_default = tls.lines().any(|line| line.contains("-tls_verify") && (line.contains("(default true)") || line.contains("(default 1)")));
@@ -314,8 +338,8 @@ impl MediaDownloader {
         }
     }
 
-    async fn probe_output(&self, arguments: &[&str]) -> Result<String, MediaError> {
-        let mut command = Command::new(&self.config.ffmpeg_path);
+    async fn probe_output(executable: &std::path::Path, arguments: &[&str]) -> Result<String, MediaError> {
+        let mut command = Command::new(executable);
         command
             .args(arguments)
             .env_remove("FFREPORT")
@@ -555,7 +579,8 @@ impl MediaDownloader {
         } else if self.transport.has_limits() {
             tracing::warn!("MMST is not relayed; speed limits do not apply to this recording");
         }
-        let mut command = self.command(&request, &info, &plan, format, temporary.path());
+        let executable = self.executable().await;
+        let mut command = self.command(&executable, &request, &info, &plan, format, temporary.path());
         let mut progress = MediaProgress::default();
         let outcome = async {
         let mut child = command.spawn().map_err(|_| MediaError::FfmpegUnavailable)?;
@@ -665,13 +690,14 @@ impl MediaDownloader {
 
     fn command(
         &self,
+        executable: &std::path::Path,
         request: &MediaRequest,
         info: &MediaInfo,
         plan: &selection::Plan,
         format: &str,
         output: &std::path::Path,
     ) -> Command {
-        let mut command = Command::new(&self.config.ffmpeg_path);
+        let mut command = Command::new(executable);
         command.kill_on_drop(true).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // FFmpeg reports can contain URLs and headers. Never inherit FFREPORT.
         command.env_remove("FFREPORT");
@@ -870,6 +896,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bare_ffmpeg_name_is_looked_up_when_first_needed_and_shared_by_clones() {
+        let explicit = std::env::temp_dir().join("tools").join("ffmpeg-custom");
+        let configured = MediaDownloader::new(MediaConfig { ffmpeg_path: explicit.clone(), ..Default::default() }).unwrap();
+        assert_eq!(configured.executable().await, explicit);
+        let automatic = MediaDownloader::new(MediaConfig::default()).unwrap();
+        let clone = automatic.clone();
+        assert!(automatic.executable.get().is_none(), "construction does not search the disk");
+        assert_eq!(automatic.executable().await, discover_ffmpeg().unwrap_or_else(|| "ffmpeg".into()));
+        assert!(clone.executable.get().is_some());
+    }
+
+    #[tokio::test]
     async fn ffmpeg_receives_no_request_headers_and_no_tls_capable_protocol() {
         let downloader = MediaDownloader::new(MediaConfig::default()).unwrap();
         for (kind, input, whitelist) in [
@@ -908,7 +946,7 @@ mod tests {
                 converted: None,
                 text_input: None,
             };
-            let command = downloader.command(&request, &info, &plan, "matroska", std::path::Path::new("out.part"));
+            let command = downloader.command("ffmpeg".as_ref(), &request, &info, &plan, "matroska", "out.part".as_ref());
             let arguments: Vec<_> =
                 command.as_std().get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
             let position = arguments.iter().position(|argument| argument == "-protocol_whitelist").unwrap();
@@ -952,7 +990,7 @@ mod tests {
             converted: None,
             text_input: Some(1),
         };
-        let command = downloader.command(&request, &info, &plan, "mp4", std::path::Path::new("out.part"));
+        let command = downloader.command("ffmpeg".as_ref(), &request, &info, &plan, "mp4", "out.part".as_ref());
         let arguments: Vec<_> =
             command.as_std().get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
         let formats: Vec<_> = arguments

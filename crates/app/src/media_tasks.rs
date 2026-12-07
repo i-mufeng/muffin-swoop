@@ -107,18 +107,13 @@ impl MediaPreferences {
     pub fn ffmpeg_is_automatic(&self) -> bool {
         matches!(self.ffmpeg.to_str(), Some("" | "ffmpeg" | "ffmpeg.exe"))
     }
-    /// The executable to run. A bare command name resolves to an FFmpeg found
-    /// in the usual install locations, because a desktop program does not
-    /// always inherit the `PATH` a terminal has; otherwise the system resolves it.
-    pub fn ffmpeg_executable(&self) -> PathBuf {
-        if !self.ffmpeg_is_automatic() {
-            return self.ffmpeg.clone();
-        }
-        swoop_media::discover_ffmpeg().unwrap_or_else(|| "ffmpeg".into())
-    }
+    /// A bare command name reaches the downloader unresolved: it looks FFmpeg
+    /// up in the usual install locations on a background thread when it first
+    /// runs it, because a PATH entry on an offline network drive can stall for
+    /// seconds and this runs on the UI thread.
     fn config(&self) -> MediaConfig {
         MediaConfig {
-            ffmpeg_path: self.ffmpeg_executable(),
+            ffmpeg_path: if self.ffmpeg_is_automatic() { "ffmpeg".into() } else { self.ffmpeg.clone() },
             max_concurrent: self.concurrency,
             network_timeout: Duration::from_secs(self.timeout_secs),
             max_manifest_bytes: self.max_manifest_kib.saturating_mul(1024),
@@ -1279,6 +1274,18 @@ mod tests {
         restored.update_file_policy(&engine);
         assert!(restored.network_error.is_some());
         assert!(!restored.network_ready);
+    }
+    #[test]
+    fn automatic_ffmpeg_is_left_to_the_downloader_to_look_up() {
+        // config() runs on the UI thread; looking FFmpeg up there can stall on
+        // an offline network drive in PATH.
+        for automatic in ["", "ffmpeg", "ffmpeg.exe"] {
+            let preferences = MediaPreferences { ffmpeg: automatic.into(), ..Default::default() };
+            assert_eq!(preferences.config().ffmpeg_path, PathBuf::from("ffmpeg"), "{automatic:?}");
+        }
+        let chosen = std::env::temp_dir().join("ffmpeg-custom");
+        let preferences = MediaPreferences { ffmpeg: chosen.clone(), ..Default::default() };
+        assert_eq!(preferences.config().ffmpeg_path, chosen);
     }
     #[test]
     fn a_kept_copy_of_the_overwritten_file_does_not_fail_the_finished_download() {

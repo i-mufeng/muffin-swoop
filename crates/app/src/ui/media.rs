@@ -183,6 +183,9 @@ pub struct MediaWindow {
     preferences: Option<MediaPreferences>,
     /// FFmpeg found on this machine, looked up once each time the settings open.
     ffmpeg_detected: Option<Option<std::path::PathBuf>>,
+    /// The running lookup: it stats every PATH entry, which can stall on an
+    /// offline network drive, so it never runs on the UI thread.
+    ffmpeg_detection: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     /// The FFmpeg path field as typed. Kept here rather than derived from the
     /// preference, which reads a typed prefix such as "ffmpeg" as automatic.
     ffmpeg_text: String,
@@ -214,6 +217,7 @@ impl Default for MediaWindow {
             inspection: None,
             preferences: None,
             ffmpeg_detected: None,
+            ffmpeg_detection: None,
             ffmpeg_text: String::new(),
             ffmpeg_pick: None,
             pending: Default::default(),
@@ -229,6 +233,7 @@ impl MediaWindow {
         self.proxy_login = super::media_proxy::ProxyLoginForm::from_preferences(preferences);
         self.preferences = Some(preferences.clone());
         self.ffmpeg_detected = None;
+        self.ffmpeg_detection = detect_ffmpeg(ctx);
         self.ffmpeg_text = ffmpeg_field_text(preferences);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(REVEAL_SETTINGS), true));
     }
@@ -392,6 +397,19 @@ fn ffmpeg_field(ui: &mut egui::Ui, text: &mut String, ffmpeg: &mut std::path::Pa
     if field.changed() {
         *ffmpeg = if text.trim().is_empty() { "ffmpeg".into() } else { text.as_str().into() };
     }
+}
+
+fn detect_ffmpeg(ctx: &egui::Context) -> Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::Builder::new()
+        .name("swoop-ffmpeg-detect".into())
+        .spawn(move || {
+            let _ = tx.send(swoop_media::discover_ffmpeg());
+            ctx.request_repaint();
+        })
+        .ok()
+        .map(|_| rx)
 }
 
 fn pick_ffmpeg(ctx: &egui::Context) -> Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>> {
@@ -735,15 +753,27 @@ impl SwoopApp {
                                                 }
                                             }
                                             // 留空即自动检测；占位文字就是实际会用到的那个可执行文件
-                                            let detected = self
-                                                .media_window
-                                                .ffmpeg_detected
-                                                .get_or_insert_with(swoop_media::discover_ffmpeg);
-                                            let hint = match detected {
-                                                Some(path) => {
+                                            let finished = match self.media_window.ffmpeg_detection.as_ref() {
+                                                Some(detection) => match detection.try_recv() {
+                                                    Ok(found) => Some(found),
+                                                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                                                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+                                                },
+                                                // The lookup thread could not be started.
+                                                None => self.media_window.ffmpeg_detected.is_none().then_some(None),
+                                            };
+                                            if let Some(found) = finished {
+                                                self.media_window.ffmpeg_detection = None;
+                                                self.media_window.ffmpeg_detected = Some(found);
+                                            }
+                                            let hint = match &self.media_window.ffmpeg_detected {
+                                                Some(Some(path)) => {
                                                     format!("{}{}", swoop_i18n::tr!("自动检测："), path.display())
                                                 }
-                                                None => swoop_i18n::tr!("未检测到 FFmpeg，请填写或选择路径").to_owned(),
+                                                Some(None) => {
+                                                    swoop_i18n::tr!("未检测到 FFmpeg，请填写或选择路径").to_owned()
+                                                }
+                                                None => swoop_i18n::tr!("正在检测 FFmpeg…").to_owned(),
                                             };
                                             ffmpeg_field(
                                                 ui,

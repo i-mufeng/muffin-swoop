@@ -4,7 +4,7 @@
 
 ## 接入
 
-根 workspace 加入 `crates/media`，需要使用的 crate 添加 `swoop-media = { path = "../media" }`。Tokio 运行时需支持进程、文件和异步 IO；本库 manifest 已补 `process` / `net` features。FFmpeg 单独安装，可配置绝对路径；不会运行 shell、安装工具或提升系统权限，也不下载或随应用分发 FFmpeg。`discover_ffmpeg()` 只查找已安装的可执行文件，按顺序检查：程序所在目录及其 `ffmpeg/bin`、`PATH` 中的绝对目录；Windows 再查 WinGet Links、用户 scoop shims、`Program Files\ffmpeg\bin`（含 x86）、`%LOCALAPPDATA%\Programs\ffmpeg\bin`，以及环境变量 `SCOOP_GLOBAL` / `ChocolateyInstall` 指明的全局 shims 与 `bin`。任何本地账户都能在 `%ProgramData%` 和盘符根目录下建文件夹，所以不猜这些位置的默认目录（包括 `%SystemDrive%\ffmpeg\bin`），装在那里的全局 FFmpeg 经 `PATH` 找到；其他系统再查 `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`/snap/bin`。桌面媒体设置的 FFmpeg 路径留空（或为裸命令名 `ffmpeg`）时使用查找结果并在输入框内显示，也可手动填写或用文件对话框选择；填写了路径就只用该路径，不存在时按原有的能力检查报错。
+根 workspace 加入 `crates/media`，需要使用的 crate 添加 `swoop-media = { path = "../media" }`。Tokio 运行时需支持进程、文件和异步 IO；本库 manifest 已补 `process` / `net` features。FFmpeg 单独安装，可配置绝对路径；不会运行 shell、安装工具或提升系统权限，也不下载或随应用分发 FFmpeg。`discover_ffmpeg()` 只查找已安装的可执行文件，按顺序检查：程序所在目录及其 `ffmpeg/bin`、`PATH` 中的绝对目录；Windows 再查 WinGet Links、用户 scoop shims、`Program Files\ffmpeg\bin`（含 x86）、`%LOCALAPPDATA%\Programs\ffmpeg\bin`，以及环境变量 `SCOOP_GLOBAL` / `ChocolateyInstall` 指明的全局 shims 与 `bin`。任何本地账户都能在 `%ProgramData%` 和盘符根目录下建文件夹，所以不猜这些位置的默认目录（包括 `%SystemDrive%\ffmpeg\bin`），装在那里的全局 FFmpeg 经 `PATH` 找到；其他系统再查 `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`/snap/bin`。`MediaConfig.ffmpeg_path` 为裸命令名 `ffmpeg`（或 `ffmpeg.exe`）时，下载器在首次需要 FFmpeg 时于阻塞线程调用 `discover_ffmpeg()` 并在其克隆间缓存，找不到再交给系统按 `PATH` 解析；查找会逐个访问 `PATH` 目录，离线的网络盘可能卡住数秒，所以不在调用方线程上运行。桌面媒体设置的 FFmpeg 路径留空（或为裸命令名 `ffmpeg`）时使用查找结果并在输入框内显示（检测同样在后台线程），也可手动填写或用文件对话框选择；填写了路径就只用该路径，不存在时按原有的能力检查报错。
 
 ```rust,ignore
 use swoop_media::{MediaConfig, MediaDownloader, MediaRequest, MediaSelection, MediaSource};

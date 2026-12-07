@@ -19,6 +19,7 @@
   "FTP 传输失败（libcurl {code}，FTP {status}）": "FTP transfer failed (libcurl {code}, FTP {status})",
   "（libcurl {code}，FTP {status}）": " (libcurl {code}, FTP {status})",
   "自动检测：": "Detected: ",
+  "正在检测 FFmpeg…": "Looking for FFmpeg…",
   "未检测到 FFmpeg，请填写或选择路径": "FFmpeg not found; enter or choose its path",
   "选择 FFmpeg 可执行文件": "Choose the FFmpeg executable",
   "需要账号密码": "Requires sign-in",
