@@ -45,6 +45,11 @@ pub fn env_language() -> Option<Language> {
     std::env::var("SWOOP_LANG").ok().and_then(|value| Language::parse(&value))
 }
 
+/// 设置里保存的界面语言；没有保存或无法识别时用默认
+pub fn saved_language(store: &swoop_core::Store) -> Language {
+    store.get_setting("language").ok().flatten().and_then(|value| Language::parse(&value)).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,6 +62,16 @@ mod tests {
         for tag in ["en-US", "en_GB.UTF-8", "ja-JP", "fr", "C", "zu-ZA"] {
             assert_eq!(language_for(tag), Language::English, "{tag}");
         }
+    }
+
+    #[test]
+    fn saved_language_comes_from_the_settings_table() {
+        let store = swoop_core::Store::in_memory().unwrap();
+        assert_eq!(saved_language(&store), Language::Chinese, "没有保存时用默认");
+        store.set_setting("language", "en-US").unwrap();
+        assert_eq!(saved_language(&store), Language::English);
+        store.set_setting("language", "fr-FR").unwrap();
+        assert_eq!(saved_language(&store), Language::Chinese, "无法识别时用默认");
     }
 
     #[cfg(any(windows, target_os = "macos"))]

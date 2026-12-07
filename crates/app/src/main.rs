@@ -160,20 +160,19 @@ fn main() -> eframe::Result {
         }
     };
     let settings = AppSettings::load(&store, default_download_dir());
-    // 数据库已可用：语言回到默认，由设置决定（见 SwoopApp::new）。
-    swoop_i18n::set_language(swoop_i18n::Language::default());
-    if fresh_install {
+    // 数据库已可用：界面语言改按设置。要在自动续传之前定好，续传任务的失败原因按当前语言生成并写进数据库
+    let language = if fresh_install {
         // 新装：界面语言跟随系统并记下，之后由用户在设置里改，不再随系统变化
         let language = locale::system_language();
         if let Err(e) = store.set_setting("language", language.as_str()) {
             tracing::warn!("保存界面语言失败: {e}");
         }
-        swoop_i18n::set_language(language);
-    }
+        language
+    } else {
+        locale::saved_language(&store)
+    };
     // 环境变量只影响本次运行，不写回设置；要在新装播种默认分类之前应用
-    if let Some(lang) = locale::env_language() {
-        swoop_i18n::set_language(lang);
-    }
+    swoop_i18n::set_language(locale::env_language().unwrap_or(language));
     if fresh_install {
         categories::Categories::init_fresh(&store, &settings.default_dir);
     }

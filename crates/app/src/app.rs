@@ -118,15 +118,8 @@ impl SwoopApp {
         events: broadcast::Receiver<Event>,
         start_hidden: bool,
     ) -> Self {
-        let language = store
-            .get_setting("language")
-            .ok()
-            .flatten()
-            .and_then(|value| swoop_i18n::Language::parse(&value))
-            .unwrap_or_default();
-        // 环境变量只影响本次运行，不写回设置
-        let language =
-            std::env::var("SWOOP_LANG").ok().and_then(|value| swoop_i18n::Language::parse(&value)).unwrap_or(language);
+        // 与 main 里续传之前定的一致；环境变量只影响本次运行，不写回设置
+        let language = crate::locale::env_language().unwrap_or_else(|| crate::locale::saved_language(&store));
         swoop_i18n::set_language(language);
         // 环境变量只影响本次运行，不写回设置
         let mode = std::env::var("SWOOP_THEME").ok().and_then(|v| Mode::parse(&v)).unwrap_or(settings.theme);
