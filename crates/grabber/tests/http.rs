@@ -1608,13 +1608,17 @@ async fn state_snapshots_are_pruned_and_paths_stay_plain() {
     let server = serve(routes).await;
     let root = tempfile::tempdir().unwrap();
     let mut project = Grabber::create(config(&server, root.path())).unwrap();
-    let result = project.run(CancellationToken::new()).await.unwrap();
+    let mut result = project.run(CancellationToken::new()).await.unwrap();
+    // Every run saves when it starts and when it ends, so more snapshots are
+    // written than kept however quickly the runs finish.
+    for _ in 0..2 {
+        result = project.run(CancellationToken::new()).await.unwrap();
+    }
     assert_eq!(result.downloaded(), 41);
+    assert!(result.revision >= 7, "revision {}", result.revision);
     let files = state_files(root.path());
-    assert!(
-        (1..=3).contains(&files.len()),
-        "old snapshots must be pruned: {files:?}"
-    );
+    assert_eq!(files.len(), 3, "old snapshots must be pruned: {files:?}");
+    assert!(files.contains(&format!("state-{:020}.json", result.revision)), "{files:?}");
     // The newest snapshot holds the final result.
     let reopened = Grabber::open(root.path()).unwrap().snapshot();
     assert_eq!(reopened.revision, result.revision);
