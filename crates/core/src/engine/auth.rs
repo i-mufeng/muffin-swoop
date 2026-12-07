@@ -592,9 +592,27 @@ mod tests {
         assert_eq!(restarted.sweep_orphaned_credentials().unwrap(), 0);
         assert_eq!(vault.entries.lock().unwrap().len(), 3);
 
-        // Loading runs the same sweep in the background and keeps what the settings reference.
+        // A real start: loading sweeps in the background, before the saved proxy policy is applied.
+        let lost =
+            restarted.issue_credential(vault.as_ref(), "https://crashed-again.example", &secret("lost").unwrap()).unwrap();
         restarted.load(false).unwrap();
+        // The sweep rewrites the record as its last step.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while issued(&store).unwrap().len() != 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the background sweep settles the orphan");
+        let left: Vec<String> = vault.entries.lock().unwrap().keys().cloned().collect();
+        assert_eq!(left.len(), 3);
+        assert!(left.contains(&foreign) && !left.contains(&lost));
         restarted.set_network_policy(serde_json::from_str(&store.get_setting(NETWORK_SETTING).unwrap().unwrap()).unwrap()).unwrap();
+        let network = restarted.inner.network.lock().unwrap().clone();
+        assert_eq!(network.auth.credentials(&network.auth.rules[0]).await.unwrap().unwrap().expose(), "kept");
+        let proxy = network.policy.proxy_auth.as_ref().unwrap();
+        assert_eq!(network.auth.proxy_credentials(proxy).await.unwrap().unwrap().expose(), "kept-proxy");
+        drop(network);
         restarted.remove_site_auth("https://example.com").unwrap();
         restarted.save_network_policy(NetworkPolicy::default(), None).unwrap();
         assert_eq!(vault.entries.lock().unwrap().keys().cloned().collect::<Vec<_>>(), [foreign]);
