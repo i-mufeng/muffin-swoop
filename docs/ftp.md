@@ -11,7 +11,7 @@
 - 默认跟随网络设置：
   - 手动代理直接使用（HTTP/HTTPS CONNECT 或 SOCKS5）。
   - 选择系统代理时，读取系统为 HTTPS 目标配置的代理和排除列表（`HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 环境变量、Windows 的 Internet 选项、macOS 系统设置），与 HTTPS 下载的取用规则一致；系统没有配置代理或目标在排除列表内则直连。
-  - 系统代理无法承载 FTP 时任务失败并说明原因，不会悄悄直连：Windows 上只配置了自动配置脚本（PAC），或代理类型不是 HTTP/HTTPS/SOCKS5（例如 SOCKS4）。macOS 上不检测 PAC，只有 PAC 时按“未配置代理”直连。
+  - 系统代理无法承载 FTP 时任务失败并说明原因，不会悄悄直连：Windows 上只配置了自动配置脚本（PAC），或代理类型不是 HTTP/HTTPS/SOCKS5（例如 SOCKS4）。PAC 与手动代理并存时按手动代理和它的排除列表处理，排除列表内的主机直连；本机回环地址（`127.0.0.1`、`::1`、`localhost`）始终直连。macOS 上不检测 PAC，只有 PAC 时按“未配置代理”直连。
 - 代理账号：FTP 沿用网络设置里保存的代理账号，支持 HTTP 代理的 Basic、Digest 和 SOCKS5 用户名/密码；系统代理地址里自带的账号按 Basic 使用。NTLM / Negotiate 不支持，任务会失败并提示为 FTP 选择直连或其他代理。代理账号只发给代理，不发给 FTP 服务器；账号与代理地址、类型不匹配时不发送。
 - 独立代理支持 HTTP/HTTPS CONNECT、SOCKS5、本地/远端 DNS。主动连接不能配代理。
 - “记住连接设置”保存到 `ftp_defaults`，后续普通添加入口和 CLI 共用。已有任务保留创建时配置；可暂停后在下载属性中修改。

@@ -320,9 +320,13 @@ fn manual_proxy(proxy: &crate::network::ProxyConfig) -> Result<FtpProxy> {
     })
 }
 
+/// 保留域名下的主机，不会出现在用户的代理排除列表里。
+const PROXY_PROBE: &str = "https://proxy-probe.invalid/";
+
 /// 用与 HTTP 相同的来源（环境变量、Windows Internet 选项、macOS 系统配置）解析静态系统代理。
 /// FTP 只能走 CONNECT 隧道或 SOCKS5，因此按 HTTPS 目标的规则取代理；目标在排除列表中或
-/// 系统未配置代理时返回 None（直连）。代理地址里自带的账号只交给该代理。
+/// 系统未配置代理时返回 None（直连）。代理地址里自带的账号只交给该代理。只配置了自动配置
+/// 脚本时无法判断目标该走哪条路，除本机回环地址外报错。
 fn system_proxy(
     matcher: &Matcher,
     url: &Url,
@@ -333,7 +337,16 @@ fn system_proxy(
     let target: http::Uri =
         format!("https://{host}:{port}/").parse().map_err(|_| Error::InvalidNetwork("FTP 地址无效".into()))?;
     let Some(intercept) = matcher.intercept(&target) else {
-        if pac_configured {
+        // 匹配器不区分“没有静态代理”和“目标在排除列表里”：拿一个不会被排除的主机再问一次，
+        // 有代理就说明本目标是用户明确排除的，直连。本机回环地址任何代理都到不了，也直连。
+        let excluded = PROXY_PROBE.parse().is_ok_and(|probe| matcher.intercept(&probe).is_some());
+        let loopback = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+            None => false,
+        };
+        if pac_configured && !excluded && !loopback {
             return Err(Error::InvalidNetwork(
                 "系统代理使用自动配置脚本，FTP 无法使用，请为 FTP 选择直连或指定代理".into(),
             ));
@@ -606,6 +619,17 @@ mod tests {
         assert!(system_proxy(&none, &target(), false).unwrap().is_none());
         // 只有 PAC：不能悄悄直连。
         assert!(matches!(system_proxy(&none, &target(), true), Err(Error::InvalidNetwork(_))));
+        // 本机回环地址没有代理可走，有 PAC 也直连。
+        for local in ["ftp://127.0.0.1:2121/a.bin", "ftp://[::1]/a.bin", "ftp://localhost/a.bin"] {
+            assert!(system_proxy(&none, &Url::parse(local).unwrap(), true).unwrap().is_none(), "{local}");
+        }
+        // PAC 与静态代理并存：排除列表里的主机是用户明确要求直连的，其余照常走静态代理。
+        let both =
+            Matcher::builder().https("http://proxy.example.test:3128").no(".corp.example.test, 10.0.0.0/8").build();
+        for excluded in ["ftp://nas.corp.example.test/a.bin", "ftp://10.1.2.3/a.bin"] {
+            assert!(system_proxy(&both, &Url::parse(excluded).unwrap(), true).unwrap().is_none(), "{excluded}");
+        }
+        assert!(system_proxy(&both, &target(), true).unwrap().is_some());
         let socks4 = Matcher::builder().all("socks4://127.0.0.1:1080").build();
         assert!(matches!(system_proxy(&socks4, &target(), false), Err(Error::InvalidNetwork(_))));
         // 只为 http:// 目标配置的代理不承担隧道，FTP 直连，与 HTTPS 下载一致。
