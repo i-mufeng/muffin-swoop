@@ -52,7 +52,7 @@ HLS 指定质量使用检查过的子清单，独立音轨采用另一个同样�
 
 当前验证支持点播 HLS 的独立 WebVTT rendition（包括多个 `.vtt` 分片与 `X-TIMESTAMP-MAP`）、MPEG-TS HLS 限时直播 WebVTT，以及 DASH `text/vtt`、SRT（`application/x-subrip` / `text/srt`）、ASS/SSA（`text/x-ass` / `text/x-ssa`）和声明 `contentType="text"` / `codecs="tx3g"` 的 mov_text Representation。HLS 字幕 `NAME` 须在清单内唯一并可作为 FFmpeg 元数据选择符；DASH ID 须唯一。图形字幕（含 IMSC 图像档 `im1i`）显示为不可选；后端同样拒绝，不能只改持久化字段绕过。
 
-TTML/IMSC 文本字幕和 MP4 封装的 WebVTT 由本库转换后再交给 FFmpeg（`src/subtitle/`），仅限点播：DASH 的独立 TTML 文档（`application/ttml+xml`）、分片 MP4 内的 `stpp` 与 `wvtt`，以及 HLS 带 `EXT-X-MAP` 的 fMP4 字幕（清单 `CODECS` 含 `stpp` 时按 TTML，否则按 `wvtt`）。下载开始前经同一受控传输（会话认证、代理、限速、重试）取回所选字幕的全部分片，转成一份只存在内存中的 WebVTT，由网关以 loopback 能力地址提供，FFmpeg 把它作为独立的 `-f webvtt` 输入；协议白名单不变，不写临时字幕文件。HLS 字幕时间按所选视频清单首片的呈现时间对齐（fMP4 读 `tfdt` 与单条 `elst`，MPEG-TS 读首个 PES PTS），DASH 按 Period 起点与 `presentationTimeOffset` 对齐。TTML 只取文本、起止时间和换行，区域、样式、图像不保留；相邻且内容相同的条目合并。直播选择这类字幕返回 `LiveSubtitlesUnsupported`，界面中同样不可选；任何一片取不到都会使下载失败，不会生成缺字幕的成品。
+TTML/IMSC 文本字幕和 MP4 封装的 WebVTT 由本库转换后再交给 FFmpeg（`src/subtitle/`），仅限点播：DASH 的独立 TTML 文档（`application/ttml+xml`）、分片 MP4 内的 `stpp` 与 `wvtt`，以及 HLS 带 `EXT-X-MAP` 的 fMP4 字幕（清单 `CODECS` 含 `stpp` 时按 TTML，否则按 `wvtt`）。下载开始前经同一受控传输（会话认证、代理、限速、重试）取回所选字幕的全部分片，转成一份只存在内存中的 WebVTT，由网关以 loopback 能力地址提供，FFmpeg 把它作为独立的 `-f webvtt` 输入；协议白名单不变，不写临时字幕文件。HLS 字幕时间按所选视频清单首片的呈现时间对齐（fMP4 读 `tfdt` 与单条 `elst`，MPEG-TS 读首个 PES PTS）；首片边下边解析，只保留 `moof` 或读到视频 PES 即停，不计入字幕的单资源与总量上限，单片最多读 512 MiB，DASH 按 Period 起点与 `presentationTimeOffset` 对齐。TTML 只取文本、起止时间和换行，区域、样式、图像不保留；相邻且内容相同的条目合并。直播选择这类字幕返回 `LiveSubtitlesUnsupported`，界面中同样不可选；任何一片取不到都会使下载失败，不会生成缺字幕的成品。
 
 直播的原生文本字幕不再一概禁止，但实际组合仍受 FFmpeg 能力限制：本机 FFmpeg 9.0.1 的 fMP4 HLS 直播字幕夹具产生重复 MOOV 诊断，严格失败且不发布；不能把已通过的 MPEG-TS 组合扩大为所有直播封装验收。
 

@@ -95,6 +95,25 @@ fn with_edit(mut init: Vec<u8>, media_time: u32) -> Vec<u8> {
     init.splice(end..end, edts);
     init
 }
+/// An MPEG-TS packet starting a PES of `stream` (0xe0 video, 0xc0 audio) at `pts` (90 kHz).
+pub(super) fn ts_pes(stream: u8, pts: u64) -> Vec<u8> {
+    let mut packet = vec![
+        0x47, 0x41, 0x00, 0x10, 0, 0, 1, stream, 0, 0, 0x80, 0x80, 5,
+        0x21 | (((pts >> 30) & 7) as u8) << 1,
+        (pts >> 22) as u8,
+        1 | (((pts >> 15) & 0x7f) as u8) << 1,
+        (pts >> 7) as u8,
+        1 | ((pts & 0x7f) as u8) << 1,
+    ];
+    packet.resize(188, 0xff);
+    packet
+}
+/// A null MPEG-TS packet.
+pub(super) fn ts_null() -> Vec<u8> {
+    let mut packet = vec![0x47, 0x1f, 0xff, 0x10];
+    packet.resize(188, 0xff);
+    packet
+}
 /// Two cues in `wvtt` samples, split over two segments that start at `origin`.
 fn boxed_cues(origin: u64) -> [Vec<u8>; 2] {
     [
@@ -227,6 +246,42 @@ async fn hls_boxed_webvtt_is_rebased_to_the_video_start_and_split_cues_are_joine
             convert(&Default::default(), &hls(subtitles), &video, &video).await,
             Err(MediaError::LiveSubtitlesUnsupported)
         ));
+    }
+}
+
+#[tokio::test]
+async fn video_segments_that_fix_the_time_origin_are_not_held_to_the_subtitle_limits() {
+    let [first, second] = boxed_cues(10_000);
+    let mut ts = ts_pes(0xe0, 900_000);
+    ts.extend((0..400).flat_map(|_| ts_null()));
+    let base = origin(vec![
+        (
+            "fmp4.m3u8",
+            b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"video-init.mp4\"\n#EXTINF:1.5,\nvideo-1.m4s\n#EXT-X-ENDLIST\n".to_vec(),
+        ),
+        ("video-init.mp4", fixture::init(b"avc1", 1000, "und")),
+        ("video-1.m4s", fixture::fragment(10_000, &[(1500, vec![0; 64 * 1024])])),
+        ("ts.m3u8", b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.5,\nvideo-1.ts\n#EXT-X-ENDLIST\n".to_vec()),
+        ("video-1.ts", ts),
+        (
+            "subs.m3u8",
+            b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"subs-init.mp4\"\n#EXTINF:1.5,\nsubs-1.m4s\n#EXTINF:1.5,\nsubs-2.m4s\n#EXT-X-ENDLIST\n".to_vec(),
+        ),
+        ("subs-init.mp4", fixture::init(b"wvtt", 1000, "zho")),
+        ("subs-1.m4s", first),
+        ("subs-2.m4s", second),
+    ])
+    .await;
+    let track = track(
+        SubtitleFormat::Mp4WebVtt,
+        SubtitleLocator::Hls { master: format!("{base}/master.m3u8"), name: "Chinese".into(), uri: format!("{base}/subs.m3u8") },
+    );
+    // Each video segment alone exceeds both limits; the subtitle resources fit.
+    let config = SubtitleConfig { max_resource_bytes: 1024, max_total_bytes: 8 * 1024, ..Default::default() };
+    for video in ["fmp4.m3u8", "ts.m3u8"] {
+        let video = format!("{base}/{video}");
+        let converted = convert(&config, &track, &video, &video).await.unwrap_or_else(|error| panic!("{video}: {error}"));
+        assert_eq!(converted.text, EXPECTED, "{video}");
     }
 }
 

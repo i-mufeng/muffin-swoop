@@ -6,7 +6,7 @@ mod hls;
 mod ttml;
 mod xml;
 
-use crate::{MediaError, MediaSessionAuth, network::NetworkTransport, network_url, selection::SubtitleLocator, SubtitleTrack};
+use crate::{MediaError, MediaSessionAuth, network::{NetworkResponse, NetworkTransport}, network_url, selection::SubtitleLocator, SubtitleTrack};
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
@@ -78,15 +78,18 @@ pub(super) struct Fetcher<'a> {
     total: usize,
     resources: usize,
 }
+/// Upper bound on the video segment read to find the time origin. Only the
+/// scanner's state is kept, so this bounds transfer time, not memory.
+const ANCHOR_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
 impl Fetcher<'_> {
-    async fn get(&mut self, url: Url, range: Option<(u64, u64)>) -> Result<(Vec<u8>, Url), MediaError> {
+    async fn open(&mut self, url: Url, range: Option<(u64, u64)>) -> Result<(NetworkResponse, Url), MediaError> {
         self.resources += 1;
         if self.resources > self.config.max_segments.saturating_add(128) { return Err(MediaError::SubtitleLimit); }
         let mut headers = self.headers.clone();
         if let Some((start, end)) = range {
             headers.insert(reqwest::header::RANGE, format!("bytes={start}-{end}").parse().map_err(|_| MediaError::InvalidSubtitle)?);
         }
-        let mut response = self.transport.get(url, &headers, self.auth, self.cancel).await?;
+        let response = self.transport.get(url, &headers, self.auth, self.cancel).await?;
         if !response.status().is_success() { return Err(MediaError::HttpStatus(response.status().as_u16())); }
         if let Some((start, end)) = range {
             let content = response.headers().get(reqwest::header::CONTENT_RANGE).and_then(|value| value.to_str().ok());
@@ -94,17 +97,36 @@ impl Fetcher<'_> {
             if response.status() != reqwest::StatusCode::PARTIAL_CONTENT || content.is_none_or(|value| !value.starts_with(&prefix)) { return Err(MediaError::InvalidSubtitle); }
         }
         let url = network_url(response.url().as_str())?;
+        Ok((response, url))
+    }
+    async fn chunk(&self, response: &mut NetworkResponse) -> Result<Option<hyper::body::Bytes>, MediaError> {
+        tokio::select! { biased; _ = self.cancel.cancelled() => Err(MediaError::Cancelled), chunk = response.chunk() => chunk.map_err(|_| MediaError::Network) }
+    }
+    async fn get(&mut self, url: Url, range: Option<(u64, u64)>) -> Result<(Vec<u8>, Url), MediaError> {
+        let (mut response, url) = self.open(url, range).await?;
         if response.content_length().is_some_and(|size| size > self.config.max_resource_bytes as u64) { return Err(MediaError::SubtitleLimit); }
         let mut bytes = vec![];
-        loop {
-            let chunk = tokio::select! { biased; _ = self.cancel.cancelled() => return Err(MediaError::Cancelled), chunk = response.chunk() => chunk.map_err(|_| MediaError::Network)? };
-            let Some(chunk) = chunk else { break; };
+        while let Some(chunk) = self.chunk(&mut response).await? {
             self.total = self.total.saturating_add(chunk.len());
             if self.total > self.config.max_total_bytes || bytes.len().saturating_add(chunk.len()) > self.config.max_resource_bytes { return Err(MediaError::SubtitleLimit); }
             bytes.extend_from_slice(&chunk);
         }
         if range.is_some_and(|(start, end)| bytes.len() as u64 != end - start + 1) { return Err(MediaError::InvalidSubtitle); }
         Ok((bytes, url))
+    }
+    /// Hands a video segment to `scan` as it arrives until `scan` returns true.
+    /// Video segments are far larger than subtitle resources, so they are not
+    /// buffered and do not count against the subtitle limits.
+    async fn scan(&mut self, url: Url, range: Option<(u64, u64)>, mut scan: impl FnMut(&[u8]) -> Result<bool, MediaError>) -> Result<(), MediaError> {
+        let (mut response, _) = self.open(url, range).await?;
+        let mut read = 0u64;
+        while let Some(chunk) = self.chunk(&mut response).await? {
+            read = read.saturating_add(chunk.len() as u64);
+            if read > ANCHOR_SEGMENT_BYTES { return Err(MediaError::SubtitleLimit); }
+            if scan(&chunk)? { return Ok(()); }
+        }
+        if range.is_some_and(|(start, end)| read != end - start + 1) { return Err(MediaError::InvalidSubtitle); }
+        Ok(())
     }
 }
 /// TTML text is plain; WebVTT cue payloads are markup.
