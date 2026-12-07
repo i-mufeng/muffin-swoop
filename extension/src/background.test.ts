@@ -319,10 +319,11 @@ describe("浏览器下载接管", () => {
     await vi.waitFor(() => expect(session.lastResult).toMatchObject({ ok: true, url: taskUrl }));
     expect(suggest).not.toHaveBeenCalled();
     expect(chromeMock.downloads.onCreated.addListener).not.toHaveBeenCalled();
-    // 自动接管没有标签：默认存储，分区按发起下载的页面推断
+    // 自动接管没有标签：默认存储；下载是顶层导航，分区按下载链接自己的站点，不按发起页面
     expect(chromeMock.cookies.getAllCookieStores).not.toHaveBeenCalled();
     expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url: taskUrl });
-    expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url: taskUrl, partitionKey: { topLevelSite: "https://example.com" } });
+    expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url: taskUrl, partitionKey: { topLevelSite: "https://cdn.example.com" } });
+    expect(chromeMock.cookies.getAll).not.toHaveBeenCalledWith({ url: taskUrl, partitionKey: { topLevelSite: "https://example.com" } });
   });
   it("询问模式在 Swoop 里取消时浏览器继续下载且不显示失败；旧桌面不等用户", async () => {
     vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
@@ -406,6 +407,9 @@ describe("浏览器下载接管", () => {
     expect(JSON.parse(posts()[0]![1]!.body as string)).toEqual(protocol.requests.auto_redirect);
     expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url, storeId: "firefox-container-1" });
     expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url: "https://edelivery.example.net/akam/file.zip?sig=1", storeId: "firefox-container-1" });
+    // 跳转后的请求按目标站点分区
+    expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url: "https://edelivery.example.net/akam/file.zip?sig=1",
+      storeId: "firefox-container-1", partitionKey: { topLevelSite: "https://edelivery.example.net" } });
     const queries = chromeMock.cookies.getAll.mock.calls.map((call) => (call as unknown[])[0] as { storeId?: string });
     expect(queries.every((query) => query.storeId === "firefox-container-1")).toBe(true);
   });

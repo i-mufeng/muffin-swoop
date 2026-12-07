@@ -190,16 +190,15 @@ async function keepingAlive<T>(work: Promise<T>): Promise<T> {
 
 /** 提交给 Swoop；接手成功就取消并抹掉浏览器下载，返回 true。 */
 async function handOff(item: chrome.downloads.DownloadItem, { port, info }: Desktop): Promise<boolean> {
-  // Firefox 容器的下载自带 cookieStoreId；分区 Cookie 按发起下载的页面推断
-  const scope: CookieScope = {
-    storeId: (item as { cookieStoreId?: string }).cookieStoreId || undefined,
-    topLevelUrl: item.referrer || undefined,
-  };
+  // Firefox 容器的下载自带 cookieStoreId。下载是顶层导航，浏览器按请求地址自己的站点选 CHIPS 分区
+  // （跳转后按目标站点）；发起下载的页面只决定 Referer，用它选分区会拿到别的站点下的分区 Cookie
+  const storeId = (item as { cookieStoreId?: string }).cookieStoreId || undefined;
+  const scope = (url: string): CookieScope => ({ storeId, topLevelUrl: url });
   // 用原始 URL 而不是 finalUrl：重定向后的签名链接往往很快过期，续传时还得从头走一遍
-  const body = await buildTask(item.url, item.referrer, scope);
+  const body = await buildTask(item.url, item.referrer, scope(item.url));
   // 已登录站点常跳到另一个域名再发文件，那个域名的登录 Cookie 也要交给 Swoop
   const target = redirectTarget(item.url, item.finalUrl || redirects.finalUrl(item.url));
-  const targetCookie = target ? await cookieHeader(target, scope) : undefined;
+  const targetCookie = target ? await cookieHeader(target, scope(target)) : undefined;
   if (target && targetCookie) body.redirect_cookies = [[new URL(target).origin, targetCookie]];
   body.mime = item.mime || undefined;
   body.size = knownSize(item);
