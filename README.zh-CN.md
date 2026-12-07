@@ -37,10 +37,12 @@ Swoop 是一个围绕多连接下载引擎构建的原生下载管理器。普�
 
 | 平台 | 包 |
 | --- | --- |
-| macOS（Apple Silicon） | `.dmg` / 签名更新 `.zip` |
-| Windows（x64 / ARM64） | 用户级 NSIS 安装包 |
+| macOS（Apple Silicon） | `macos-arm64` DMG 和 ZIP |
+| Windows x64 | `windows-x86_64` NSIS 安装包和 ZIP |
+| Windows ARM64 | `windows-arm64` NSIS 安装包和 ZIP |
 
 - 默认按当前用户安装，不强制写入系统目录；仅登记浏览器扩展等系统级操作会请求一次管理员授权（UAC）。
+- Release 页面上的每个安装包和 ZIP 都附有同名 `.sha256` 校验文件。
 - Windows 安装包已在 Windows 平台原生构建发布，暂无 Authenticode 签名，首次运行可能触发 SmartScreen；交互桌面验收项保留，详见 [验收说明](docs/desktop-validation.md)。
 - 内置**签名自动更新**（Ed25519），使用内置的官方更新源与公钥，设置里只有「自动更新」开关（默认关闭）；装在 Program Files 的按机器安装请用安装包覆盖升级。见 [更新说明](docs/updates.md)。
 - **只有媒体下载（HLS/DASH/MMS）需要 FFmpeg**，且不随应用分发：已安装的 FFmpeg 会被自动找到（程序目录、`PATH`、WinGet、scoop、Chocolatey、常见安装目录），也可手动选择。普通文件下载完全运行在 Swoop 自研引擎上。
