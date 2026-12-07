@@ -1404,6 +1404,35 @@ async fn sitemaps_discover_unlinked_pages_within_scope_and_rules() {
 }
 
 #[tokio::test]
+async fn sitemap_pages_leave_room_for_the_start_page_resources() {
+    let listed = (0..300).map(|number| format!("<url><loc>/listed/{number}</loc></url>")).collect::<String>();
+    let home = format!(
+        r#"<link rel="stylesheet" href="/site.css"><img src="/logo.png"><!-- {} -->"#,
+        "slow ".repeat(400)
+    );
+    let server = serve(HashMap::from([
+        ("/".into(), Reply { slow: true, ..Reply::html(&home) }),
+        ("/site.css".into(), Reply::data("text/css", b"body { color: red }")),
+        ("/logo.png".into(), Reply::data("image/png", b"logo")),
+        (
+            "/sitemap.xml".into(),
+            Reply::data("application/xml", format!("<urlset>{listed}</urlset>").as_bytes()),
+        ),
+    ]))
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(&server, root.path());
+    cfg.capture.sitemaps = true;
+    cfg.max_pages = 50;
+    let result = Grabber::create(cfg).unwrap().run(CancellationToken::new()).await.unwrap();
+    assert_eq!(result.status, ProjectStatus::Limited);
+    assert_eq!(result.pages.len(), 50);
+    for path in ["/site.css", "/logo.png"] {
+        assert_eq!(page(&result, path).state, PageState::Downloaded, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn rendered_snapshots_cannot_replace_sitemaps() {
     let server = serve(HashMap::from([
         ("/".into(), Reply::html("<p>home")),

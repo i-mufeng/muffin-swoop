@@ -341,7 +341,7 @@ pub struct Grabber {
     updates: watch::Sender<ProjectSnapshot>,
     /// URL → position in `state.pages`; kept in step with every push.
     index: HashMap<String, usize>,
-    /// Pending entries ordered by (depth, position); rebuilt when a run starts.
+    /// Pending entries ordered by (`rank`, position); rebuilt when a run starts.
     frontier: BTreeSet<(u32, usize)>,
     persisted: Option<Instant>,
     published: Option<Instant>,
@@ -664,22 +664,22 @@ impl Grabber {
             .iter()
             .enumerate()
             .filter(|(_, page)| page.state == PageState::Pending)
-            .map(|(index, page)| (page.depth, index))
+            .map(|(index, page)| (rank(page), index))
             .collect();
-        // Breadth first: an entry starts only when nothing shallower is still in
-        // flight, so a page is expanded at its smallest depth. Within a depth the
-        // workers stay busy instead of waiting for the slowest of a batch.
+        // Breadth first: an entry starts only when nothing of a lower rank is
+        // still in flight, so a page is expanded at its smallest depth. Within a
+        // rank the workers stay busy instead of waiting for the slowest of a batch.
         let mut jobs = tokio::task::JoinSet::new();
         let mut in_flight = HashMap::<usize, u32>::new();
         loop {
             while !cancel.is_cancelled()
                 && !context.limited.load(Ordering::Acquire)
                 && in_flight.len() < context.config.concurrency
-                && let Some(&(depth, index)) = self.frontier.first()
-                && in_flight.values().all(|running| *running >= depth)
+                && let Some(&(rank, index)) = self.frontier.first()
+                && in_flight.values().all(|running| *running >= rank)
             {
                 self.frontier.pop_first();
-                in_flight.insert(index, depth);
+                in_flight.insert(index, rank);
                 let ctx = context.clone();
                 let url = self.state.pages[index].url.clone();
                 jobs.spawn(async move { (index, fetch(&ctx, &url).await) });
@@ -837,12 +837,13 @@ impl Grabber {
             }
             if let Some(&index) = self.index.get(url.as_str()) {
                 let page = &mut self.state.pages[index];
-                if depth < page.depth && self.frontier.remove(&(page.depth, index)) {
-                    self.frontier.insert((depth, index));
-                }
+                let queued = rank(page);
                 page.depth = page.depth.min(depth);
                 page.manifest |= link.manifest;
                 page.sitemap |= link.sitemap;
+                if rank(page) != queued && self.frontier.remove(&(queued, index)) {
+                    self.frontier.insert((rank(page), index));
+                }
                 if page.referrer_encoding.is_none() && page.state == PageState::Pending {
                     page.referrer_encoding = referrer.map(str::to_owned);
                 }
@@ -855,11 +856,11 @@ impl Grabber {
             }
             let index = self.state.pages.len();
             self.index.insert(url.to_string(), index);
-            self.frontier.insert((depth, index));
             let mut record = pending(url, depth);
             record.manifest = link.manifest;
             record.sitemap = link.sitemap;
             record.referrer_encoding = referrer.map(str::to_owned);
+            self.frontier.insert((rank(&record), index));
             self.state.pages.push(record);
         }
     }
@@ -1054,6 +1055,12 @@ fn pending(url: Url, depth: u32) -> PageRecord {
         object: None,
         sha256: None,
     }
+}
+/// Crawl order: by depth, and within a depth sitemaps last, so the pages a
+/// sitemap lists take entry places only after that depth's pages and resources
+/// (the start page's stylesheets and images included) have theirs.
+fn rank(page: &PageRecord) -> u32 {
+    page.depth.saturating_mul(2).saturating_add(u32::from(page.sitemap))
 }
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
