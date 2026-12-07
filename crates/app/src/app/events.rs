@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
+use std::time::SystemTime;
 
 use swoop_core::{Event, TaskId, TaskSnapshot, TaskStatus};
 use tokio::runtime::Handle;
@@ -55,11 +56,22 @@ fn terminal(status: &TaskStatus) -> bool {
     matches!(status, TaskStatus::Completed | TaskStatus::Failed(_))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arm {
+    /// 在快照里见过它未结束，还没处理过它的结束事件；记下当时的完成时间
+    Waiting(Option<SystemTime>),
+    /// 结束事件已处理或已补发
+    Settled,
+}
+
 /// 记录每个任务是否还欠一个完成/失败事件，事件漏掉时据此按快照补发，且只补一次。
+///
+/// 引擎只在内容有变化时刷新完成时间并发 `Completed`；同步检查发现远端未变时只置完成、发 `Changed`
+/// （转发时丢弃）。所以完成时间没比等待时新的完成本来就没有事件，不能补发。
 #[derive(Default)]
 pub struct Ledger {
-    /// true：在快照里见过它未结束，还没处理过它的结束事件。不在表里的是还没在快照里见过的新任务。
-    armed: HashMap<TaskId, bool>,
+    /// 不在表里的是还没在快照里见过的新任务
+    armed: HashMap<TaskId, Arm>,
     /// 本轮和上一轮按快照补发过的任务：补发之后才到的真实事件不再重复处理
     synthesized: HashSet<TaskId>,
     previous: HashSet<TaskId>,
@@ -68,14 +80,15 @@ pub struct Ledger {
 impl Ledger {
     /// 启动时已结束的历史任务不算漏掉的事件
     pub fn new(tasks: &[TaskSnapshot]) -> Self {
-        Self { armed: tasks.iter().map(|t| (t.id, !terminal(&t.status))).collect(), ..Default::default() }
+        let armed = tasks.iter().map(|t| (t.id, if terminal(&t.status) { Arm::Settled } else { waiting(t) })).collect();
+        Self { armed, ..Default::default() }
     }
 
     /// 每轮处理事件之前调用：快照里还没结束的任务都在等结束事件
     pub fn observe(&mut self, tasks: &[TaskSnapshot]) {
         self.previous = std::mem::take(&mut self.synthesized);
         for task in tasks.iter().filter(|t| !terminal(&t.status)) {
-            self.armed.insert(task.id, true);
+            self.armed.insert(task.id, waiting(task));
             self.previous.remove(&task.id);
         }
     }
@@ -85,7 +98,7 @@ impl Ledger {
         match event {
             Event::Completed(id) | Event::Failed(id, _) => {
                 let duplicate = self.previous.remove(id) | self.synthesized.remove(id);
-                self.armed.insert(*id, false);
+                self.armed.insert(*id, Arm::Settled);
                 !duplicate
             }
             Event::Removed(id) => {
@@ -107,25 +120,45 @@ impl Ledger {
             events.push(Event::Removed(id));
         }
         for task in now {
-            if !terminal(&task.status) || self.armed.get(&task.id) == Some(&false) {
-                continue;
-            }
-            self.armed.insert(task.id, false);
-            self.synthesized.insert(task.id);
-            events.push(match &task.status {
+            let since = match self.armed.get(&task.id) {
+                _ if !terminal(&task.status) => continue,
+                Some(Arm::Settled) => continue,
+                Some(Arm::Waiting(since)) => *since,
+                None => None,
+            };
+            self.armed.insert(task.id, Arm::Settled);
+            let event = match &task.status {
                 TaskStatus::Failed(reason) => Event::Failed(task.id, reason.clone()),
+                // 内容没变的完成：引擎没发完成事件，也就没有漏掉什么
+                _ if task.completed_at <= since => continue,
                 _ => Event::Completed(task.id),
-            });
+            };
+            self.synthesized.insert(task.id);
+            events.push(event);
         }
         events
     }
+}
+
+fn waiting(task: &TaskSnapshot) -> Arm {
+    Arm::Waiting(task.completed_at)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// 完成的任务带上完成时间（引擎在内容有变化的完成时写入）
     fn task(id: u64, status: TaskStatus) -> TaskSnapshot {
+        let completed_at = (status == TaskStatus::Completed).then(|| at(100 + id));
+        task_at(id, status, completed_at)
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+    }
+
+    fn task_at(id: u64, status: TaskStatus, completed_at: Option<SystemTime>) -> TaskSnapshot {
         TaskSnapshot {
             id: TaskId(id),
             url: format!("https://example.test/{id}"),
@@ -139,7 +172,7 @@ mod tests {
             segments: vec![],
             active_connections: 0,
             created_at: std::time::SystemTime::UNIX_EPOCH,
-            completed_at: None,
+            completed_at,
         }
     }
 
@@ -194,6 +227,20 @@ mod tests {
         ledger.observe(&[task(1, TaskStatus::Downloading)]);
         ledger.observe(&[task(1, TaskStatus::Downloading)]);
         assert!(ledger.accept(&Event::Failed(TaskId(1), "x".into())));
+    }
+
+    #[test]
+    fn unchanged_sync_completions_are_not_replayed() {
+        // 已完成的任务重新检查：远端未变时引擎不刷新完成时间，只发 Changed（转发时丢弃）
+        let checking = task_at(1, TaskStatus::Downloading, Some(at(5)));
+        let unchanged = task_at(1, TaskStatus::Completed, Some(at(5)));
+        let mut ledger = Ledger::new(std::slice::from_ref(&unchanged));
+        ledger.observe(std::slice::from_ref(&checking));
+        ledger.observe(std::slice::from_ref(&unchanged));
+        assert!(ledger.missed(std::slice::from_ref(&unchanged)).is_empty(), "没有完成事件，也就没有可补的");
+        // 内容有变化的完成刷新了完成时间，它的事件被挤掉了照样要补
+        ledger.observe(std::slice::from_ref(&checking));
+        assert_eq!(ids(&ledger.missed(&[task_at(1, TaskStatus::Completed, Some(at(9)))])), ["done 1"]);
     }
 
     #[test]
