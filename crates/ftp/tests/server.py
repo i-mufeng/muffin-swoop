@@ -147,7 +147,11 @@ class RestartRefusedHandler(PlainHandler):
 
 
 class NoMdtmHandler(PlainHandler):
+    """No MDTM, unless the test creates `mdtm-enabled` to model a server that loses it later."""
+
     def ftp_MDTM(self, path):
+        if (root / "mdtm-enabled").exists():
+            return super().ftp_MDTM(path)
         self.respond("502 MDTM unavailable")
 
 

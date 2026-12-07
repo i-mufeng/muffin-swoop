@@ -864,6 +864,65 @@ fn changed_remote_content_or_mtime_restarts_from_zero() {
 }
 
 #[test]
+fn without_mdtm_resume_depends_on_size_and_overlap_bytes_alone() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let written = 256 * 1024;
+    // 没有 MDTM、内容没变：靠大小与重叠字节续传，只写剩余部分。
+    {
+        let server = Server::start("no-mdtm");
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&rt);
+        let id = paused_at(&engine, &server, dir.path(), written);
+        engine.resume(id).unwrap();
+        completed(&engine, id);
+        assert_eq!(std::fs::read(dir.path().join("payload.bin")).unwrap(), server.body());
+        assert_eq!(server.commands("REST-nonzero"), 1);
+        assert_eq!(engine.quota().used_bytes, 1024 * 1024);
+    }
+    // 没有 MDTM、同样大小的内容换了：重叠字节对不上，从头下载。
+    {
+        let server = Server::start("no-mdtm");
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&rt);
+        let id = paused_at(&engine, &server, dir.path(), written);
+        let new = vec![7; 1024 * 1024];
+        std::fs::write(server.root.path().join("payload.bin"), &new).unwrap();
+        engine.resume(id).unwrap();
+        completed(&engine, id);
+        assert_eq!(std::fs::read(dir.path().join("payload.bin")).unwrap(), new);
+        assert_eq!(engine.quota().used_bytes, written + 1024 * 1024);
+    }
+    // 上一轮有 MDTM、这一轮没有：缺少的验证器不算“变了”，仍按重叠字节续传；
+    // 之后 MDTM 恢复，与中间那轮记下的空验证器相比也不算变化。
+    {
+        let server = Server::start("no-mdtm");
+        let marker = server.root.path().join("mdtm-enabled");
+        std::fs::write(&marker, b"").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&rt);
+        let id = paused_at(&engine, &server, dir.path(), written);
+        std::fs::remove_file(&marker).unwrap();
+        engine
+            .set_quota_policy(QuotaPolicy {
+                max_bytes: 512 * 1024,
+                window_secs: 3600,
+            })
+            .unwrap();
+        engine.resume(id).unwrap();
+        wait_until(|| engine.quota().waiting);
+        pause(&engine, id);
+        assert_eq!(server.commands("REST-nonzero"), 1);
+        std::fs::write(&marker, b"").unwrap();
+        engine.set_quota_policy(QuotaPolicy::default()).unwrap();
+        engine.resume(id).unwrap();
+        completed(&engine, id);
+        assert_eq!(std::fs::read(dir.path().join("payload.bin")).unwrap(), server.body());
+        assert_eq!(server.commands("REST-nonzero"), 2);
+        assert_eq!(engine.quota().used_bytes, 1024 * 1024);
+    }
+}
+
+#[test]
 fn servers_without_rest_download_and_restart_from_zero() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     // no-rest：探测已知不支持，不尝试 REST；rest-zero-only：探测通过但真实偏移被拒，回退重下；

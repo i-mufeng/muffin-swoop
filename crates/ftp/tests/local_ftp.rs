@@ -408,6 +408,18 @@ async fn server_without_rest_still_probes_and_downloads_from_zero() {
 }
 
 #[tokio::test]
+async fn server_without_mdtm_still_probes_size_and_rest() {
+    let server = Server::start("no-mdtm");
+    let client = FtpClient::new(FtpConfig::default()).unwrap();
+    let mut probe = client.probe(server.request("payload.bin")).unwrap();
+    let metadata = probe.finish().await.unwrap();
+    assert_eq!(metadata.modified_unix, None);
+    assert_eq!(metadata.size, Some(1024 * 1024));
+    assert_eq!(metadata.rest_supported, Some(true));
+    assert!(server.events().contains("MDTM"));
+}
+
+#[tokio::test]
 async fn custom_ca_is_loaded_from_a_path_outside_the_ansi_code_page() {
     let server = Server::start("explicit");
     let folder = server.root.path().join("证书 é ж");
