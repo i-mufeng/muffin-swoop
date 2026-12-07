@@ -138,8 +138,7 @@ impl NetworkPolicy {
         }
         if let Some(rule) = &self.proxy_auth {
             rule.validate()?;
-            // Without a manual proxy the rule belongs to the system proxy; each request compares
-            // the endpoint it resolves with the one the credentials were saved for.
+            // 没有手动代理时，规则属于系统代理；每个请求都拿解析到的端点与凭据登记的端点比对。
             match &self.proxy {
                 Some(proxy) if crate::auth::proxy::canonical_endpoint(&proxy.url)? != rule.endpoint => {
                     return Err(Error::Authentication("代理地址已改变，请重新配置对应代理凭据".into()));

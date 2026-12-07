@@ -11,7 +11,7 @@ pub(super) struct ProxyLoginForm {
     password: Zeroizing<String>,
     changed: bool,
     original: Option<ProxyAuthRule>,
-    /// Session keeps the password in memory; System saves it in the OS credential vault.
+    /// Session 只把密码放在内存里；System 把它存进系统凭据库。
     storage: CredentialStorage,
 }
 impl ProxyLoginForm {
@@ -104,10 +104,8 @@ impl ProxyLoginForm {
         }
         ui.end_row();
     }
-    /// Writes the login into `preferences`. A new or changed password comes
-    /// back as credentials; with system storage it has then been saved in
-    /// `vault` and the rule carries its reference. `store` is where the
-    /// preferences are saved; it records that reference.
+    /// 把账号写进 `preferences`。新填或改过的密码作为凭据返回；选择系统存储时它已存进
+    /// `vault`，规则里带着它的引用。`store` 是保存偏好的数据库，会记下这个引用。
     pub fn apply(
         &self,
         preferences: &mut MediaPreferences,
@@ -128,7 +126,7 @@ impl ProxyLoginForm {
         let rule = ProxyAuthRule::new(endpoint, self.scheme, self.username.clone(), self.storage)
             .map_err(|error| error.to_string())?;
         rule.validate().map_err(|error| error.to_string())?;
-        // The saved rule also carries its vault reference, which a rebuilt one lacks.
+        // 已保存的规则还带着凭据库引用，重新构造的规则没有。
         let unchanged = self.original.as_ref().filter(|original| {
             (&original.endpoint, original.scheme, &original.username, original.storage)
                 == (&rule.endpoint, rule.scheme, &rule.username, rule.storage)
@@ -205,9 +203,9 @@ mod tests {
         let keys = vault.keys();
         assert_eq!(keys.len(), 1);
         assert!(json.contains(&keys[0]) && !json.contains("kept-in-the-vault-only"), "{json}");
-        // The reference is on record, so a start that finds no setting naming it removes the entry.
+        // 引用已登记，启动时若没有任何设置再引用它就会删掉这个条目。
         assert!(store.get_setting("credential_refs_issued").unwrap().unwrap().contains(&keys[0]));
-        // Reopening the settings without touching the login keeps the same entry.
+        // 重新打开设置但不动账号时，沿用同一个条目。
         let restored: MediaPreferences = serde_json::from_str(&json).unwrap();
         let mut reopened_preferences = restored.clone();
         let reopened = ProxyLoginForm::from_preferences(&restored);

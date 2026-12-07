@@ -181,15 +181,14 @@ pub struct MediaWindow {
     info: Option<MediaInfo>,
     inspection: Option<Inspection>,
     preferences: Option<MediaPreferences>,
-    /// FFmpeg found on this machine, looked up once each time the settings open.
+    /// 本机找到的 FFmpeg，每次打开设置时查找一次。
     ffmpeg_detected: Option<Option<std::path::PathBuf>>,
-    /// The running lookup: it stats every PATH entry, which can stall on an
-    /// offline network drive, so it never runs on the UI thread.
+    /// 进行中的查找：它要逐个检查 PATH 条目，离线的网络驱动器可能卡住，因此从不在界面线程上跑。
     ffmpeg_detection: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
-    /// The FFmpeg path field as typed. Kept here rather than derived from the
-    /// preference, which reads a typed prefix such as "ffmpeg" as automatic.
+    /// FFmpeg 路径输入框的原文。单独保存而不是从偏好推出，因为偏好会把正在输入的前缀
+    /// （如 "ffmpeg"）当作自动查找。
     ffmpeg_text: String,
-    /// A running "choose FFmpeg" file dialog.
+    /// 进行中的「选择 FFmpeg」文件对话框。
     ffmpeg_pick: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     pending: std::collections::VecDeque<(swoop_media::MediaSource, std::path::PathBuf, MediaSessionAuth)>,
     login: LoginForm,
@@ -228,7 +227,7 @@ impl Default for MediaWindow {
     }
 }
 impl MediaWindow {
-    /// Expands the settings panel on a copy of the saved preferences.
+    /// 用已保存偏好的副本展开设置面板。
     pub fn open_settings(&mut self, ctx: &egui::Context, preferences: &MediaPreferences) {
         self.proxy_login = super::media_proxy::ProxyLoginForm::from_preferences(preferences);
         self.preferences = Some(preferences.clone());
@@ -378,14 +377,12 @@ fn subtitle_label(selection: &SubtitleSelection, info: Option<&MediaInfo>) -> St
     }
 }
 
-/// Opens the system file dialog off the UI thread; `None` is sent on cancel.
-/// The FFmpeg field starts empty when the executable is detected automatically.
+/// 可执行文件靠自动查找时，FFmpeg 输入框初始为空。
 fn ffmpeg_field_text(preferences: &MediaPreferences) -> String {
     if preferences.ffmpeg_is_automatic() { String::new() } else { preferences.ffmpeg.display().to_string() }
 }
 
-/// The FFmpeg path field. `text` is what the user typed and stays as typed;
-/// `ffmpeg` follows it, with an empty field meaning automatic detection.
+/// FFmpeg 路径输入框。`text` 是用户输入的原文，保持原样；`ffmpeg` 随它更新，留空表示自动查找。
 fn ffmpeg_field(ui: &mut egui::Ui, text: &mut String, ffmpeg: &mut std::path::PathBuf, hint: String) {
     let mut field = ui.add(
         TextEdit::singleline(text).id(egui::Id::new("media_ffmpeg_path")).hint_text(hint.as_str()).desired_width(424.0),
@@ -412,6 +409,7 @@ fn detect_ffmpeg(ctx: &egui::Context) -> Option<std::sync::mpsc::Receiver<Option
         .map(|_| rx)
 }
 
+/// 在界面线程之外打开系统文件对话框；取消时发送 `None`。
 fn pick_ffmpeg(ctx: &egui::Context) -> Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
@@ -651,7 +649,7 @@ impl SwoopApp {
                                     for track in
                                         info.subtitle_tracks_for(&self.media_window.selection.video).unwrap_or_default()
                                     {
-                                        // Converted formats need a fixed start time, which live media lacks.
+                                        // 需要转换的格式依赖固定的起始时间，直播没有。
                                         let supported = track.format != SubtitleFormat::Unsupported
                                             && !(info.is_live && track.format.is_converted());
                                         let label = format!(
@@ -759,7 +757,7 @@ impl SwoopApp {
                                                     Err(std::sync::mpsc::TryRecvError::Empty) => None,
                                                     Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
                                                 },
-                                                // The lookup thread could not be started.
+                                                // 查找线程没能启动。
                                                 None => self.media_window.ffmpeg_detected.is_none().then_some(None),
                                             };
                                             if let Some(found) = finished {
@@ -1447,7 +1445,7 @@ mod tests {
         frame(vec![]);
         ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("media_ffmpeg_path")));
         frame(vec![]);
-        // "ffmpeg" alone reads as automatic; the next keys must still follow it.
+        // 单独的 "ffmpeg" 会被当作自动查找；之后输入的字符仍要接在后面。
         for key in "ffmpeg.exe".chars() {
             frame(vec![egui::Event::Text(key.to_string())]);
         }

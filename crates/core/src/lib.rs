@@ -47,8 +47,7 @@ pub use target::{TargetLease, TargetRegistry};
 pub use task::{SegmentSnapshot, TaskId, TaskProperties, TaskSnapshot, TaskStatus};
 pub use util::PART_SUFFIX;
 
-/// The interface language is process-wide. A unit test that reads translated text holds this
-/// for as long as it does, so a test in another language cannot change it underneath.
+/// 界面语言是进程级的。读取译文的单元测试在读取期间持有它，免得另一种语言的测试中途改掉。
 #[cfg(test)]
 pub(crate) fn test_locale(language: swoop_i18n::Language) -> impl Drop {
     struct Locale(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);

@@ -63,7 +63,7 @@ impl Reply {
 struct Server {
     base: String,
     requests: Arc<Mutex<Vec<String>>>,
-    /// Arrival time of each request path, in arrival order.
+    /// 各请求路径的到达时间，按到达顺序排列。
     arrivals: Arc<Mutex<Vec<(std::time::Instant, String)>>>,
     peak: Arc<AtomicUsize>,
     stop: CancellationToken,
@@ -76,7 +76,7 @@ impl Drop for Server {
 async fn serve(routes: HashMap<String, Reply>) -> Server {
     serve_with(|_| routes).await
 }
-/// Routes may name the server's own base URL.
+/// 路由里可以写服务器自身的基础 URL。
 async fn serve_with(routes: impl FnOnce(&str) -> HashMap<String, Reply>) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -712,11 +712,11 @@ async fn mirror_names_follow_content_type_and_unchanged_runs_keep_the_mirror() {
     assert_eq!(first.downloaded(), 5);
     let mirror = first.mirror_dir.clone().unwrap();
     let index = std::fs::read_to_string(first.entry_path.as_ref().unwrap()).unwrap();
-    // file:// pages take the resource type from the extension, not the URL.
+    // file:// 页面按扩展名而不是 URL 判断资源类型。
     assert!(attr(&index, "link", "href").ends_with(".css"));
     assert!(attr(&index, "script", "src").ends_with(".js"));
     assert!(attr(&index, "img", "src").ends_with(".png"));
-    // Generic types keep the URL extension.
+    // 通用类型保留 URL 的扩展名。
     assert!(attr(&index, "a", "href").ends_with(".dat"));
     assert!(mirror.join(attr(&index, "link", "href")).is_file());
 
@@ -731,7 +731,7 @@ async fn mirror_names_follow_content_type_and_unchanged_runs_keep_the_mirror() {
     assert_eq!(second.entry_path, first.entry_path);
     assert_eq!(mirror_dirs(dir.path()), 1);
 
-    // A mirror removed by the user is written again.
+    // 用户删掉的镜像会重新写出。
     std::fs::remove_dir_all(&mirror).unwrap();
     let third = Grabber::open(dir.path())
         .unwrap()
@@ -743,7 +743,7 @@ async fn mirror_names_follow_content_type_and_unchanged_runs_keep_the_mirror() {
     assert!(third.entry_path.unwrap().is_file());
     assert_eq!(mirror_dirs(dir.path()), 1);
 
-    // Options that only steer discovery keep the mirror when no entry changes.
+    // 只影响发现范围的选项在条目不变时沿用原镜像。
     let mut options = Grabber::open(dir.path()).unwrap();
     let mut changed = options.snapshot().config;
     changed.capture.sitemaps = true;
@@ -754,7 +754,7 @@ async fn mirror_names_follow_content_type_and_unchanged_runs_keep_the_mirror() {
     assert_eq!(kept.mirror_dir.as_ref(), Some(&regenerated));
     assert_eq!(mirror_dirs(dir.path()), 1);
 
-    // Changed mirror options produce a new generation.
+    // 镜像选项改变会生成新一代镜像。
     let mut changed = options.snapshot().config;
     changed.capture.strip_scripts_from_mirror = true;
     options.update_config(changed).unwrap();
@@ -1161,8 +1161,7 @@ async fn robots_follows_rfc_9309_status_redirect_and_size_rules() {
     let large = format!("{rules}{}\nDisallow: /late\n", "#".repeat(600 * 1024));
     type Case<'a> = (&'a str, Vec<(&'a str, Reply)>, bool);
     let cases: Vec<Case> = vec![
-        // (case, extra routes, whether /blocked is allowed); None of the
-        // denied-origin cases may fetch anything but robots.txt.
+        // （用例，额外路由，/blocked 是否允许）；被拒来源的用例除 robots.txt 外都不得抓取。
         (
             "redirect",
             vec![
@@ -1203,7 +1202,7 @@ async fn robots_follows_rfc_9309_status_redirect_and_size_rules() {
             .await
             .unwrap();
         assert_eq!(page(&result, "/ok").state, PageState::Downloaded, "{case}");
-        // Rules past the 500 KiB parse limit are not seen.
+        // 超出 500 KiB 解析上限的规则不会被读到。
         assert_eq!(page(&result, "/late").state, PageState::Downloaded, "{case}");
         let blocked = &page(&result, "/blocked").state;
         if blocked_allowed {
@@ -1353,7 +1352,7 @@ async fn sitemaps_discover_unlinked_pages_within_scope_and_rules() {
         ),
     );
     let server = serve_with(|base| {
-        // robots.txt Sitemap lines are absolute; an out-of-scope one is ignored.
+        // robots.txt 的 Sitemap 行是绝对地址；超出范围的忽略。
         routes.insert(
             "/robots.txt".into(),
             Reply::data(
@@ -1384,11 +1383,11 @@ async fn sitemaps_discover_unlinked_pages_within_scope_and_rules() {
     assert!(!result.pages.iter().any(|page| page.url.ends_with("/deeper")));
     assert!(paths(&outside).is_empty());
     assert!(!paths(&server).contains(&"/secret".into()));
-    // Sitemaps are crawl input, not part of the offline copy.
+    // 站点地图是抓取输入，不属于离线副本。
     let mirror = std::fs::read_dir(result.mirror_dir.unwrap()).unwrap().count();
     assert_eq!(mirror, 3);
 
-    // Without declared sitemaps the guessed /sitemap.xml is tried; its absence is no failure.
+    // 没有声明站点地图时尝试猜测的 /sitemap.xml；它不存在不算失败。
     let server = serve(HashMap::from([("/".into(), Reply::html("<p>home"))])).await;
     let root = tempfile::tempdir().unwrap();
     let mut cfg = config(&server, root.path());
@@ -1402,7 +1401,7 @@ async fn sitemaps_discover_unlinked_pages_within_scope_and_rules() {
     assert_eq!(result.failed(), 0);
     assert!(matches!(page(&result, "/sitemap.xml").state, PageState::Skipped(_)));
 
-    // Off by default: no sitemap request at all.
+    // 默认关闭：完全不请求站点地图。
     let server = serve(HashMap::from([("/".into(), Reply::html("<p>home"))])).await;
     let root = tempfile::tempdir().unwrap();
     Grabber::create(config(&server, root.path()))
@@ -1430,8 +1429,7 @@ async fn guessed_sitemaps_answered_with_a_page_are_skipped() {
         assert_eq!(result.failed(), 0, "{case}: {:?}", result.pages);
         assert!(matches!(page(&result, "/sitemap.xml").state, PageState::Skipped(_)), "{case}");
 
-        // Such a page is not handed to the browser either: rendering every
-        // page with a browser that cannot start fails the home page only.
+        // 这类页面也不交给浏览器：浏览器无法启动时逐页渲染，只有首页失败。
         let browser = tempfile::NamedTempFile::new().unwrap();
         cfg.render.enabled = true;
         cfg.render.every_html_page = true;
@@ -1486,7 +1484,7 @@ async fn saved_files_named_sitemaps_are_read_in_the_same_run() {
             ("/orphan".into(), Reply::html("<p>orphan")),
         ])
     };
-    // Turned on for a project that already saved both files through ordinary links.
+    // 在已经通过普通链接保存过这两个文件的项目上开启。
     let server = serve(routes(r#"<a href="/sitemap.xml">map</a><a href="/maps/child.xml">child</a>"#)).await;
     let root = tempfile::tempdir().unwrap();
     let mut cfg = config(&server, root.path());
@@ -1501,7 +1499,7 @@ async fn saved_files_named_sitemaps_are_read_in_the_same_run() {
     assert_eq!(page(&result, "/orphan").state, PageState::Downloaded);
     assert!(page(&result, "/sitemap.xml").sitemap && page(&result, "/maps/child.xml").sitemap);
 
-    // A file saved earlier in the same run and then listed by a sitemap index.
+    // 同一次运行中先保存、随后又被站点地图索引列出的文件。
     let server = serve(routes(r#"<img src="/maps/child.xml">"#)).await;
     let root = tempfile::tempdir().unwrap();
     let mut cfg = config(&server, root.path());
@@ -1543,7 +1541,7 @@ async fn rendered_snapshots_cannot_replace_sitemaps() {
 
 #[tokio::test]
 async fn saved_entries_that_no_longer_read_fail_without_ending_the_run() {
-    // A gzip sitemap that inflates past a file limit lowered after it was saved.
+    // gzip 站点地图解压后超出保存之后才调低的文件上限。
     let padded = format!("<urlset><url><loc>/listed</loc></url>{}</urlset>", " ".repeat(4000));
     let server = serve(HashMap::from([
         ("/".into(), Reply::html("<p>home")),
@@ -1569,7 +1567,7 @@ async fn saved_entries_that_no_longer_read_fail_without_ending_the_run() {
         assert_eq!(page(&result, "/listed").state, PageState::Downloaded);
     }
 
-    // A saved HTML page that robots.txt later declares a sitemap.
+    // 已保存的 HTML 页面后来被 robots.txt 声明为站点地图。
     let server = serve_with(|base| {
         HashMap::from([
             ("/".into(), Reply::html(r#"<a href="/page">page</a>"#)),
@@ -1619,8 +1617,7 @@ async fn state_snapshots_are_pruned_and_paths_stay_plain() {
     let root = tempfile::tempdir().unwrap();
     let mut project = Grabber::create(config(&server, root.path())).unwrap();
     let mut result = project.run(CancellationToken::new()).await.unwrap();
-    // Every run saves when it starts and when it ends, so more snapshots are
-    // written than kept however quickly the runs finish.
+    // 每次运行在开始和结束时都会保存，无论运行结束得多快，写出的快照都多于保留的数量。
     for _ in 0..2 {
         result = project.run(CancellationToken::new()).await.unwrap();
     }
@@ -1629,7 +1626,7 @@ async fn state_snapshots_are_pruned_and_paths_stay_plain() {
     let files = state_files(root.path());
     assert_eq!(files.len(), 3, "old snapshots must be pruned: {files:?}");
     assert!(files.contains(&format!("state-{:020}.json", result.revision)), "{files:?}");
-    // The newest snapshot holds the final result.
+    // 最新的快照保存最终结果。
     let reopened = Grabber::open(root.path()).unwrap().snapshot();
     assert_eq!(reopened.revision, result.revision);
     assert_eq!(reopened.downloaded(), 41);
@@ -1653,7 +1650,7 @@ async fn project_with_missing_browser_opens_and_reports_specific_config_errors()
     cfg.render.executable = browser.path().to_path_buf();
     Grabber::create(cfg).unwrap();
     drop(browser);
-    // Moved or uninstalled browser: the project still opens so it can be fixed.
+    // 浏览器被移走或卸载：项目仍能打开，以便修正。
     let mut project = Grabber::open(root.path()).unwrap();
     let error = project
         .run(CancellationToken::new())
@@ -1679,7 +1676,7 @@ async fn project_with_missing_browser_opens_and_reports_specific_config_errors()
     assert_eq!(result.downloaded(), 1);
 }
 
-/// Browser processes and temporary profiles a project's renders left behind.
+/// 项目渲染后遗留的浏览器进程和临时配置目录。
 async fn render_leftovers(project: &Grabber) -> (usize, usize) {
     use sha2::Digest;
     let output = project.snapshot().config.output_dir;
@@ -1769,7 +1766,7 @@ async fn real_chromium_renders_javascript_and_blocks_outside_origin() {
         swoop_grabber::PageSource::BrowserRendered
     );
     assert!(result.rendered_network_bytes > 0);
-    // Only the stored DOM and the image count; the static page body is not read.
+    // 只看保存的 DOM 和图片数量；不读取静态页面正文。
     assert_eq!(
         result.received_bytes,
         result.pages.iter().map(|page| page.bytes).sum::<u64>()

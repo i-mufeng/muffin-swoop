@@ -10,7 +10,7 @@ pub(crate) struct Link {
     pub url: Url,
     pub page: bool,
     pub manifest: bool,
-    /// Sitemap file listed by a sitemap index.
+    /// 站点地图索引列出的站点地图文件。
     pub sitemap: bool,
 }
 

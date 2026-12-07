@@ -11,11 +11,11 @@ pub enum ProjectAction {
     CreateOnly,
     Open,
     Run,
-    /// Imports this rendered HTML file for the selected snapshot URL, then runs.
+    /// 把这份渲染好的 HTML 文件导入为所选快照 URL 的页面，然后运行。
     ImportSnapshot(PathBuf),
 }
 
-/// What a native file dialog is choosing.
+/// 系统文件对话框正在选择的对象。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pick {
     ProjectDir,
@@ -50,8 +50,7 @@ pub struct GrabberTasks {
     latest: Arc<Mutex<Option<ProjectSnapshot>>>,
     cancel: CancellationToken,
     proxy: UpstreamProxy,
-    /// An open file dialog. It runs outside project operations so it never
-    /// holds up quitting.
+    /// 打开着的文件对话框。它不属于项目操作，因此不会拖住退出。
     picker: Option<(Pick, mpsc::Receiver<PickResult>, egui::Context)>,
 }
 
@@ -103,8 +102,7 @@ impl GrabberTasks {
     pub fn picking(&self) -> bool {
         self.picker.is_some()
     }
-    /// Follows the application's proxy settings. Proxy credentials kept in the
-    /// system vault are not passed on, so a proxy that requires them answers 407.
+    /// 跟随应用的代理设置。保存在系统凭据库里的代理账号不会传过去，需要账号的代理会回 407。
     pub fn update_network(&mut self, policy: &swoop_core::NetworkPolicy) {
         self.proxy = match &policy.proxy {
             Some(proxy) => UpstreamProxy::Manual { url: proxy.url.trim().to_owned(), bypass: proxy.bypass.clone() },
@@ -112,14 +110,14 @@ impl GrabberTasks {
             None => UpstreamProxy::Direct,
         };
     }
-    /// Unloads the current project so a new one can be set up.
+    /// 卸下当前项目，以便新建另一个。
     pub fn close_project(&mut self) {
         if !self.busy() {
             self.snapshot = None;
             self.error = None;
         }
     }
-    /// Opens a native file dialog; `poll` applies the choice.
+    /// 打开系统文件对话框；选择结果由 `poll` 应用。
     pub fn pick(&mut self, kind: Pick, ctx: &egui::Context) {
         if self.picker.is_some() {
             return;
@@ -347,8 +345,7 @@ impl Drop for GrabberTasks {
     }
 }
 
-/// Recent projects saved before project paths were stored as plain drive
-/// paths may carry the `\\?\` prefix.
+/// 项目路径改存普通盘符路径之前保存的最近项目，可能带着 `\\?\` 前缀。
 fn plain_path(path: PathBuf) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
@@ -360,7 +357,7 @@ fn plain_path(path: PathBuf) -> PathBuf {
     }
 }
 
-/// The executable inside a macOS application bundle picked as the browser.
+/// 选作浏览器的 macOS 应用包里的可执行文件。
 fn browser_executable(path: PathBuf) -> PathBuf {
     let bundle = |path: &Path| {
         let name = path.file_stem()?.to_owned();

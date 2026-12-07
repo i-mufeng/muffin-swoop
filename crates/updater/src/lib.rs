@@ -168,10 +168,9 @@ fn validate_url(value: &str) -> Result<url::Url> {
     }
     Ok(url)
 }
-/// The whole feed request must finish within this time; feeds are at most 256 KiB.
+/// 整个更新源请求须在此时间内完成；更新源最大 256 KiB。
 const FEED_TIMEOUT: Duration = Duration::from_secs(300);
-/// A package download fails only after this long without receiving any data, so a large
-/// archive on a slow link is not cut off by a fixed total time.
+/// 安装包下载只有在这么久收不到任何数据时才失败，慢速链路上的大包不会被固定总时长切断。
 const DOWNLOAD_STALL: Duration = Duration::from_secs(60);
 
 enum Limit {
@@ -346,7 +345,7 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     fn candidate(url: &str, body: &[u8]) -> Candidate {
-        let key = SigningKey::from_bytes(&[23; 32]); // Public deterministic test fixture only.
+        let key = SigningKey::from_bytes(&[23; 32]); // 公开的确定性测试密钥，仅用于测试。
         let mut next = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
         next.patch += 1;
         let release = Release {
@@ -364,7 +363,7 @@ mod tests {
         verify(&feed, &public, env!("CARGO_PKG_VERSION"), &Channel::Stable, &platform()).unwrap().unwrap()
     }
 
-    /// Serves `body` one byte per `interval`, going silent after `silent_after` bytes.
+    /// 每隔 `interval` 发送 `body` 的一个字节，发完 `silent_after` 个字节后不再发送。
     async fn slow_server(body: &'static [u8], interval: Duration, silent_after: usize) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/package.zip", listener.local_addr().unwrap());
@@ -394,7 +393,7 @@ mod tests {
         let stall = Duration::from_millis(600);
         let path =
             download_within(&candidate(&url, body), directory.path(), &CancellationToken::new(), stall).await.unwrap();
-        // The transfer took longer than the limit; only silence may end a download.
+        // 传输总时长超过了限制；只有长时间无数据才能终止下载。
         assert!(started.elapsed() > stall, "{:?}", started.elapsed());
         assert_eq!(std::fs::read(path).unwrap(), body);
     }

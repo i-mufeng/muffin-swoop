@@ -30,7 +30,7 @@ pub struct MediaPreferences {
     pub subtitles: swoop_media::SubtitleConfig,
 }
 
-/// An in-memory credential vault for tests.
+/// 测试用的内存凭据库。
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct MemoryVault(std::sync::Mutex<std::collections::BTreeMap<String, swoop_core::AuthSecret>>);
@@ -103,14 +103,12 @@ impl MediaPreferences {
             subtitle: Default::default(),
         }
     }
-    /// Only the command name is set: the executable is looked up, not chosen.
+    /// 只写了命令名：可执行文件靠查找，而不是用户指定。
     pub fn ffmpeg_is_automatic(&self) -> bool {
         matches!(self.ffmpeg.to_str(), Some("" | "ffmpeg" | "ffmpeg.exe"))
     }
-    /// A bare command name reaches the downloader unresolved: it looks FFmpeg
-    /// up in the usual install locations on a background thread when it first
-    /// runs it, because a PATH entry on an offline network drive can stall for
-    /// seconds and this runs on the UI thread.
+    /// 单独的命令名原样交给下载器，由它首次运行时在后台线程到常见安装位置查找 FFmpeg：
+    /// 这里跑在界面线程上，而 PATH 里离线的网络驱动器可能卡住数秒。
     fn config(&self) -> MediaConfig {
         MediaConfig {
             ffmpeg_path: if self.ffmpeg_is_automatic() { "ffmpeg".into() } else { self.ffmpeg.clone() },
@@ -212,7 +210,7 @@ struct History {
 
 enum Update {
     Progress(u64, MediaEvent),
-    /// On success: output size and, when an overwritten file was kept, its path.
+    /// 成功时为输出大小，以及被覆盖的旧文件得以保留时它的路径。
     Finished(u64, Result<(u64, Option<PathBuf>), MediaError>, bool),
 }
 struct DownloadPlan {
@@ -257,12 +255,11 @@ impl MediaTasks {
     pub fn load(handle: Handle, store: Arc<Store>, registry: TargetRegistry) -> Self {
         Self::load_with_vault(handle, store, registry, Arc::new(swoop_core::SystemCredentialVault))
     }
-    /// The vault that keeps a saved manual-proxy password.
+    /// 保存手动代理密码的凭据库。
     pub fn credential_vault(&self) -> Arc<dyn swoop_core::CredentialVault> {
         self.vault.clone()
     }
-    /// The saved manual-proxy login when its password lives in the credential
-    /// vault. Nothing is read from the vault until a request needs it.
+    /// 密码存在凭据库里时保存的手动代理账号。请求真正需要之前不读凭据库。
     fn stored_proxy_credentials(
         preferences: &MediaPreferences,
         vault: &Arc<dyn swoop_core::CredentialVault>,
@@ -400,7 +397,7 @@ impl MediaTasks {
     ) -> Result<(), String> {
         let supplied = supplied_credentials.clone();
         let saved = self.apply_preferences(preferences, supplied_credentials);
-        // A password just written to the vault must not outlive a rejected save.
+        // 保存被拒绝时，刚写进凭据库的密码不能留下。
         if saved.is_err()
             && let Some(credentials) = supplied
         {
@@ -444,7 +441,7 @@ impl MediaTasks {
         self.network_ready = true;
         self.preferences_load_error = None;
         self.network_snapshot = network_snapshot;
-        // A replaced or removed login leaves the vault once nothing uses it.
+        // 被替换或移除的账号在没有任何设置引用后移出凭据库。
         if let Some(previous) = self.manual_proxy_credentials.take()
             && manual_credentials.as_ref().map(|credentials| credentials.rule()) != Some(previous.rule())
         {
@@ -928,8 +925,7 @@ impl MediaTasks {
                             Ok((bytes, retained)) => {
                                 job.bytes = bytes;
                                 job.status = MediaStatus::Completed;
-                                // The download is complete; a kept copy of the
-                                // overwritten file is only pointed out.
+                                // 下载已完成；被覆盖的旧文件留有副本时只提示其位置。
                                 let kept = retained
                                     .map(|path| {
                                         let path = path.display();
@@ -938,8 +934,7 @@ impl MediaTasks {
                                     .unwrap_or_default();
                                 notices.push((true, name, kept, Some(job.destination.clone())));
                             }
-                            // Recovery evidence and a kept output must remain
-                            // visible even if cancellation raced publication.
+                            // 即使取消与发布同时发生，恢复线索和保留的输出也必须显示出来。
                             Err(error @ (MediaError::RecoveryRequired(_) | MediaError::OutputKept(_))) => {
                                 let error = error.to_string();
                                 job.status = MediaStatus::Failed(error.clone());
@@ -1122,14 +1117,14 @@ mod tests {
         assert_eq!(restored.manual_proxy_credentials.as_ref().map(|c| c.rule()), preferences.network.proxy_auth.as_ref());
         assert!(restored.proxy_snapshot_scope.is_some());
 
-        // Replacing the login stores the new password and drops the old entry.
+        // 替换账号会保存新密码并删掉旧条目。
         let old_key = vault.keys()[0].clone();
         let second = ProxyCredentials::store_system(rule("second"), &secret("second-password"), vault.clone(), &store).unwrap();
         preferences.network.proxy_auth = Some(second.rule().clone());
         restored.set_preferences_with_proxy(preferences.clone(), Some(second)).unwrap();
         assert!(vault.keys().len() == 1 && vault.keys()[0] != old_key, "{:?}", vault.keys());
 
-        // A save the store rejects must not leave its password behind.
+        // 数据库拒绝的保存不能留下它的密码。
         let rejected = ProxyCredentials::store_system(rule("third"), &secret("third-password"), vault.clone(), &store).unwrap();
         let mut invalid = preferences.clone();
         invalid.network.proxy_auth = Some(rejected.rule().clone());
@@ -1137,7 +1132,7 @@ mod tests {
         assert!(restored.set_preferences_with_proxy(invalid, Some(rejected)).is_err());
         assert_eq!(vault.keys().len(), 1);
 
-        // Turning the login off removes the saved password.
+        // 关闭账号会删掉保存的密码。
         preferences.network.proxy_auth = None;
         restored.set_preferences(preferences).unwrap();
         assert!(vault.keys().is_empty());
@@ -1277,8 +1272,7 @@ mod tests {
     }
     #[test]
     fn automatic_ffmpeg_is_left_to_the_downloader_to_look_up() {
-        // config() runs on the UI thread; looking FFmpeg up there can stall on
-        // an offline network drive in PATH.
+        // config() 跑在界面线程上；在那里查找 FFmpeg 可能被 PATH 里离线的网络驱动器卡住。
         for automatic in ["", "ffmpeg", "ffmpeg.exe"] {
             let preferences = MediaPreferences { ffmpeg: automatic.into(), ..Default::default() };
             assert_eq!(preferences.config().ffmpeg_path, PathBuf::from("ffmpeg"), "{automatic:?}");

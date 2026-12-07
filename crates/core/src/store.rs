@@ -419,7 +419,7 @@ impl Store {
         Ok(())
     }
 
-    /// Whether the value of any setting other than `except` contains `needle`.
+    /// 除 `except` 以外，是否有设置的值包含 `needle`。
     pub(crate) fn other_setting_mentions(&self, except: &str, needle: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let found = conn.query_row(
