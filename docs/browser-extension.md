@@ -88,7 +88,7 @@ Chromium 要等文件名确定后才把下载交给下载面板和"另存为"对
 - `mime` / `size` 可选，来自 `DownloadItem`。Swoop 用 GET 重探后核对：浏览器下的不是网页、Swoop 却拿到 `text/html`（POST 表单、未登录跳转页），或两边大小都已知但不相等，就返回 422，浏览器继续下。右键菜单不传这两个字段。
 - `suggested_name` 已从协议中去掉：扩展拿到下载时浏览器还没确定文件名，文件名以 Swoop 探测结果（Content-Disposition / URL）为准。
 - `media` 可选，且只能为 `"hls"` 或 `"dash"`：网页媒体候选中的清单必须携带此字段，交给桌面媒体窗口由用户继续操作，不能把清单文本作为普通下载完成。成功仍返回有效的 `file_name`、`size`（可空），表示桌面已接收，不代表下载完成。普通音视频不传此字段。媒体窗口如果拒绝凭据头、受保护内容或不支持的输入，扩展逐项显示实际错误；不擅自丢掉 Cookie 后重试。
-- `media_cookies`（可选，仅与 `media` 同用）：`[{ "name", "value", "path", "secure", "expires"? }]`，`expires` 为 Unix 秒。桌面 `/ping` 声明 `media_cookies: true` 时，扩展把清单 URL 的 Cookie 以这个字段交出，`headers` 里不再带 `Cookie`；桌面转成只授予清单精确源的 `MediaSessionAuth`（按路径、Secure、过期时间逐请求核对，子域名不继承），只在内存里交给媒体窗口，不写数据库，用户改了媒体地址即作废，手动填写的“本次登录”优先。名称或值含 `;`、`,`、引号、空白等无法安全发送的字符时整批返回 422，并说明原因。旧桌面没有这个能力时仍按 `Cookie` 头发送（旧桌面对带 Cookie 的清单返回 422）。
+- `media_cookies`（可选，仅与 `media` 同用）：`[{ "name", "value", "path", "secure", "expires"? }]`，`expires` 为 Unix 秒。桌面 `/ping` 声明 `media_cookies: true` 时，扩展把清单 URL 的 Cookie 以这个字段交出，`headers` 里不再带 `Cookie`；桌面转成只授予清单精确源的 `MediaSessionAuth`（按路径、Secure、过期时间逐请求核对，子域名不继承），只在内存里交给媒体窗口，不写数据库，用户改了媒体地址即作废，手动填写的“本次登录”优先。名称或值含 `;`、`,`、引号、空白、非 ASCII 等无法安全发送的字符的 Cookie 逐条丢弃，超过 64 条或总长 32 KB 的部分也丢弃，其余照常授予；浏览器照常发送这类 Cookie（例如同意横幅的 `cookieyes-consent`），不能因为它让整个清单交接失败。旧桌面没有这个能力时仍按 `Cookie` 头发送（旧桌面对带 Cookie 的清单返回 422）。
 - 发出带 `media` 的任务前，扩展必须确认 `/ping` 的 `media_handoff` 严格为 `true`；未声明的旧桌面仅提示更新，不能依靠旧服务忽略未知 JSON 字段的行为。
 
 **安全边界**
@@ -239,7 +239,7 @@ extension/
 2026-12-06 补充（仅自动化，未做真实浏览器验收）：
 
 - 扩展单元测试覆盖共享协议样例（自动接管、Firefox 容器 + 重定向还原、本页链接、FTP、媒体结构化 Cookie）、询问模式 409 回退与旧桌面不发 `await_user`、分区 Cookie 查询、响应头来源策略的记录/优先级/清理、meta 只查一次、重定向记录的过期/成环/容量。`scripts/package-crx.test.mjs` 需要本机未入库的 `extension/dist.pem`，缺少时该文件单独失败。
-- `bridge.rs` 测试覆盖：`/ping` 能力与样例一致、样例请求字段全部可识别、媒体 Cookie 转 `MediaSessionAuth` 与非法值 422、询问模式等待确认后只探测一次（本地文件服务器计数：探测 1 次 + 下载 1 次）、取消回 409、等待超时撤下、停止时等待中的请求回 503 且旧 keep-alive 连接不再被服务、保留端口的报错与端口建议。
+- `bridge.rs` 测试覆盖：`/ping` 能力与样例一致、样例请求字段全部可识别、媒体 Cookie 转 `MediaSessionAuth`、无法安全发送或超量的 Cookie 逐条丢弃而交接照常成功、询问模式等待确认后只探测一次（本地文件服务器计数：探测 1 次 + 下载 1 次）、取消回 409、等待超时撤下、停止时等待中的请求回 503 且旧 keep-alive 连接不再被服务、保留端口的报错与端口建议。
 - 未验：真实 Chromium/Firefox 中询问模式取消后浏览器继续下载、Firefox `cookieStoreId` 与重定向还原、CHIPS 分区 Cookie 的实际命中、页面响应头策略、Hyper-V 保留端口下的真实报错。
 
 ## 9. 待定项

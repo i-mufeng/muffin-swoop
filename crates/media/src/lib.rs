@@ -37,7 +37,7 @@ pub use selection::{
     AudioSelection, AudioTrack, MediaSelection, MediaVariant, SubtitleFormat, SubtitleSelection, SubtitleTrack,
     VideoSelection,
 };
-pub use session_auth::{MediaAuthorization, MediaSessionAuth, OriginCredentials, ScopedCookie};
+pub use session_auth::{MediaAuthorization, MediaSessionAuth, OriginCredentials, ScopedCookie, admissible_cookies};
 
 #[derive(Clone, Debug)]
 pub struct MediaConfig {

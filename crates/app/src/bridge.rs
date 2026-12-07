@@ -476,15 +476,12 @@ struct MediaCookie {
     expires: Option<f64>,
 }
 
-/// 浏览器 Cookie 只授予清单所在的精确源，路径、Secure 与过期时间由媒体下载按请求逐一核对
+/// 浏览器 Cookie 只授予清单所在的精确源，路径、Secure 与过期时间由媒体下载按请求逐一核对。
+/// 浏览器照常保存、发送的 Cookie 有些没法安全地原样发出（值里有空格、逗号、引号或非 ASCII），
+/// 这类以及超出数量和总长上限的逐条丢弃，不连累同一站点的登录 Cookie
 fn media_auth(url: &str, cookies: &[MediaCookie]) -> Result<swoop_media::MediaSessionAuth, String> {
-    if cookies.is_empty() {
-        return Ok(swoop_media::MediaSessionAuth::default());
-    }
-    let origin = url::Url::parse(url).map_err(|_| swoop_i18n::tr!("媒体地址无效"))?.origin().ascii_serialization();
-    let scoped = cookies
-        .iter()
-        .map(|cookie| swoop_media::ScopedCookie {
+    let scoped = swoop_media::admissible_cookies(cookies.iter().map(|cookie| {
+        swoop_media::ScopedCookie {
             name: cookie.name.clone(),
             value: cookie.value.clone(),
             path: cookie.path.clone(),
@@ -493,8 +490,12 @@ fn media_auth(url: &str, cookies: &[MediaCookie]) -> Result<swoop_media::MediaSe
                 .expires
                 .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
                 .and_then(|after| UNIX_EPOCH.checked_add(after)),
-        })
-        .collect();
+        }
+    }));
+    if scoped.is_empty() {
+        return Ok(swoop_media::MediaSessionAuth::default());
+    }
+    let origin = url::Url::parse(url).map_err(|_| swoop_i18n::tr!("媒体地址无效"))?.origin().ascii_serialization();
     let rejected = |error: swoop_media::MediaError| swoop_i18n::trf!("浏览器 Cookie 无法用于媒体下载：{error}");
     let origin = swoop_media::OriginCredentials::new(&origin, None, scoped).map_err(rejected)?;
     swoop_media::MediaSessionAuth::new(vec![origin]).map_err(rejected)
@@ -866,8 +867,13 @@ mod tests {
         let auth = media_auth("https://cdn.example.test/v/master.m3u8", &[cookie("session", "a")]).unwrap();
         assert!(!auth.is_empty());
         assert!(media_auth("https://cdn.example.test/m.m3u8", &[]).unwrap().is_empty());
-        assert!(media_auth("https://cdn.example.test/m.m3u8", &[cookie("bad name", "a")]).is_err());
-        assert!(media_auth("https://cdn.example.test/m.m3u8", &[cookie("s", "a\r\nX: y")]).is_err());
+        // 无法安全发送的 Cookie 逐条丢弃，不连累同一站点的其它 Cookie
+        assert!(media_auth("https://cdn.example.test/m.m3u8", &[cookie("bad name", "a")]).unwrap().is_empty());
+        assert!(media_auth("https://cdn.example.test/m.m3u8", &[cookie("s", "a\r\nX: y")]).unwrap().is_empty());
+        let consent = cookie("cookieyes-consent", "consentid:abc,consent:yes");
+        assert!(!media_auth("https://cdn.example.test/m.m3u8", &[consent, cookie("session", "a")]).unwrap().is_empty());
+        let crowded: Vec<_> = (0..100).map(|i| cookie(&format!("c{i}"), "v")).collect();
+        assert!(!media_auth("https://cdn.example.test/m.m3u8", &crowded).unwrap().is_empty());
 
         let f = fixture(BridgeMode::Silent);
         let (status, body) = post(&f, protocol()["requests"]["media"].clone(), Some("chrome-extension://abc"));
@@ -879,11 +885,17 @@ mod tests {
             }
             _ => panic!("应收到带 Cookie 的媒体事件"),
         }
+        // 同一清单还带着一条值里有逗号的 Cookie（同意横幅常见）：丢掉这一条，交接照常成功
+        let mut mixed = protocol()["requests"]["media"].clone();
+        mixed["media_cookies"].as_array_mut().unwrap().push(json!({ "name": "consent", "value": "a, b", "path": "/" }));
+        let (status, body) = post(&f, mixed, None);
+        assert_eq!(status, 200, "{body}");
+        assert!(matches!(f.bridge.try_recv(), Some(BridgeEvent::Media { auth, .. }) if !auth.is_empty()));
         let mut invalid = protocol()["requests"]["media"].clone();
         invalid["media_cookies"][0]["value"] = json!("a;b");
-        let (status, _) = post(&f, invalid, None);
-        assert_eq!(status, 422);
-        assert!(f.bridge.try_recv().is_none());
+        let (status, body) = post(&f, invalid, None);
+        assert_eq!(status, 200, "{body}");
+        assert!(matches!(f.bridge.try_recv(), Some(BridgeEvent::Media { auth, .. }) if auth.is_empty()));
     }
 
     #[test]

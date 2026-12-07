@@ -56,6 +56,53 @@ fn safe_value(value: &str) -> bool {
     value.len() <= 8 * 1024 && value.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
 
+/// Per-origin cookie budget enforced by [`OriginCredentials::new`].
+const MAX_COOKIES: usize = 64;
+const MAX_COOKIE_BYTES: usize = 32 * 1024;
+
+fn cookie_bytes(cookie: &ScopedCookie) -> usize {
+    cookie.name.len() + cookie.value.len() + 3
+}
+
+impl ScopedCookie {
+    /// A token name, a value of RFC 6265 cookie-octets and an absolute path:
+    /// the only cookies [`OriginCredentials::new`] accepts.
+    pub fn is_valid(&self) -> bool {
+        !self.name.is_empty()
+            && self.name.len() <= 256
+            && self
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            && safe_value(&self.value)
+            && !self
+                .value
+                .bytes()
+                .any(|b| b <= 0x20 || b"\",;\\".contains(&b))
+            && self.path.starts_with('/')
+            && safe_value(&self.path)
+    }
+}
+
+/// Browsers keep cookies this crate will not send (a space, comma, quote or
+/// non-ASCII byte in the value) and sites may set more than the budget. Keeps,
+/// in order, the cookies [`OriginCredentials::new`] accepts and drops the rest,
+/// so one unrelated cookie does not reject a whole browser session.
+pub fn admissible_cookies(cookies: impl IntoIterator<Item = ScopedCookie>) -> Vec<ScopedCookie> {
+    let mut kept = Vec::new();
+    let mut bytes = 0;
+    for cookie in cookies {
+        if kept.len() == MAX_COOKIES {
+            break;
+        }
+        if cookie.is_valid() && bytes + cookie_bytes(&cookie) <= MAX_COOKIE_BYTES {
+            bytes += cookie_bytes(&cookie);
+            kept.push(cookie);
+        }
+    }
+    kept
+}
+
 impl OriginCredentials {
     pub fn new(
         origin: &str,
@@ -66,7 +113,7 @@ impl OriginCredentials {
         if origin.path() != "/"
             || origin.query().is_some()
             || origin.fragment().is_some()
-            || cookies.len() > 64
+            || cookies.len() > MAX_COOKIES
         {
             return Err(MediaError::InvalidAuth);
         }
@@ -83,31 +130,10 @@ impl OriginCredentials {
             }
             _ => {}
         }
-        if cookies
-            .iter()
-            .map(|cookie| cookie.name.len() + cookie.value.len() + 3)
-            .sum::<usize>()
-            > 32 * 1024
+        if cookies.iter().map(cookie_bytes).sum::<usize>() > MAX_COOKIE_BYTES
+            || !cookies.iter().all(ScopedCookie::is_valid)
         {
             return Err(MediaError::InvalidAuth);
-        }
-        for cookie in &cookies {
-            if cookie.name.is_empty()
-                || cookie.name.len() > 256
-                || !cookie
-                    .name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-                || !safe_value(&cookie.value)
-                || cookie
-                    .value
-                    .bytes()
-                    .any(|b| b <= 0x20 || b"\",;\\".contains(&b))
-                || !cookie.path.starts_with('/')
-                || !safe_value(&cookie.path)
-            {
-                return Err(MediaError::InvalidAuth);
-            }
         }
         Ok(Self {
             origin,
@@ -186,5 +212,50 @@ impl MediaSessionAuth {
             Some(entry) => entry.apply(request, url),
             None => request,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cookie(name: &str, value: &str) -> ScopedCookie {
+        ScopedCookie {
+            name: name.into(),
+            value: value.into(),
+            path: "/".into(),
+            secure: false,
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn admissible_cookies_drop_unsendable_ones_and_stay_within_budget() {
+        let names = |cookies: &[ScopedCookie]| cookies.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        let browser = vec![
+            cookie("cookieyes-consent", "consentid:abc,consent:yes"),
+            cookie("session", "token"),
+            cookie("quoted", "\"a b\""),
+            cookie("bad name", "x"),
+            cookie("lang", "中文"),
+            ScopedCookie { path: "relative".into(), ..cookie("p", "1") },
+            cookie("theme", "dark"),
+        ];
+        assert!(OriginCredentials::new("https://media.example", None, browser.clone()).is_err());
+        let kept = admissible_cookies(browser);
+        assert_eq!(names(&kept), ["session", "theme"]);
+        assert!(OriginCredentials::new("https://media.example", None, kept).is_ok());
+
+        let many = (0..100).map(|i| cookie(&format!("c{i}"), "v"));
+        let kept = admissible_cookies(many);
+        assert_eq!(kept.len(), MAX_COOKIES);
+        assert_eq!(kept[0].name, "c0");
+        assert!(OriginCredentials::new("https://media.example", None, kept).is_ok());
+
+        let big = "v".repeat(8 * 1024);
+        let large = (0..6).map(|i| cookie(&format!("big{i}"), &big)).chain([cookie("small", "1")]);
+        let kept = admissible_cookies(large);
+        assert_eq!(names(&kept), ["big0", "big1", "big2", "small"], "a cookie past the size budget is skipped, a later one that fits is kept");
+        assert!(OriginCredentials::new("https://media.example", None, kept).is_ok());
     }
 }
