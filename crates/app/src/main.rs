@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod aria2_rpc;
 mod background_memory;
 mod batch;
 mod brand;
