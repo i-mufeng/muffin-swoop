@@ -962,6 +962,7 @@ mod tests {
             file_name: None,
             headers: vec![("Cookie".into(), "token=1".into())],
             route_base: None,
+            sha256: None,
         };
         let id = f.engine.enqueue_probed(options, swoop_core::MAIN_QUEUE_ID, probe).unwrap();
         assert!(reply.accept(id));

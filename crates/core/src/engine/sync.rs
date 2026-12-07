@@ -388,6 +388,12 @@ pub(super) async fn run(
                 // 标记写在取指纹之前：写附加数据流会更新文件的变更时间。
                 mark_origin(inner, shared, &shared.path());
                 let actual = fingerprint(shared.path(), cancel.clone()).await?;
+                let expected = shared.sha256.lock().unwrap().clone();
+                if let Some(expected) = expected
+                    && expected != actual.sha256
+                {
+                    return Err(Error::ChecksumMismatch { expected, actual: actual.sha256 });
+                }
                 let baseline = SyncBaseline {
                     canonical_path: actual.canonical_path,
                     sha256: actual.sha256,

@@ -144,6 +144,7 @@ impl SwoopApp {
             let properties = TaskProperties {
                 description: editor.description.clone(),
                 speed_limit: if editor.limited { editor.kib_per_second.saturating_mul(1024) } else { 0 },
+                sha256: task.sha256.clone(),
             };
             match self.engine.set_task_properties(editor.id, properties) {
                 Ok(()) => {

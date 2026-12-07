@@ -38,25 +38,6 @@ pub(crate) fn set_sparse(_file: &File, _sparse: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// 当前用户在 `dir` 所在卷上还能写入的字节数。只在 Windows 上查询：那里的稀疏文件预分配不占空间，
-/// 需要自己核对；其它平台和查询失败时返回 None。
-#[cfg(windows)]
-pub(crate) fn available_space(dir: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-    let mut available = 0u64;
-    // SAFETY: `wide` 以 NUL 结尾且在调用期间有效；只请求第一个输出值，其余两个允许为空。
-    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) };
-    (ok != 0).then_some(available)
-}
-
-#[cfg(not(windows))]
-pub(crate) fn available_space(_dir: &Path) -> Option<u64> {
-    None
-}
-
 /// 文件被别的程序短暂占用。Windows 上杀毒软件和索引器会在文件刚关闭时独占扫描它，
 /// 此时改名、删除得到共享冲突（32）、锁冲突（33）或拒绝访问（5），稍等即可成功。
 pub(crate) fn is_transient_busy(error: &io::Error) -> bool {

@@ -608,7 +608,7 @@ impl SwoopApp {
             let headers = self.add_dialog.browser_headers.get(&url).cloned().unwrap_or_default();
             let file_name = self.add_dialog.browser_names.get(&url).cloned();
             let (target_dir, route_base) = self.categories.placement(&dir, &url, file_name.as_deref());
-            let options = AddOptions { url: url.clone(), dir: target_dir, file_name, headers, route_base };
+            let options = AddOptions { url: url.clone(), dir: target_dir, file_name, headers, route_base, sha256: None };
             let result = if crate::ftp_settings::is_ftp(&url) {
                 self.add_dialog.ftp.prepare(&url).and_then(|(ftp, credentials)| {
                     self.engine.enqueue_ftp(options, self.add_dialog.queue, ftp, credentials).map_err(|e| e.to_string())

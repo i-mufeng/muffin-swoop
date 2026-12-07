@@ -183,5 +183,6 @@ fn task(
         active_connections,
         created_at: SystemTime::now(),
         completed_at,
+        sha256: None,
     }
 }

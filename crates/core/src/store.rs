@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     sync_state TEXT NOT NULL DEFAULT '{}',
     ftp_options TEXT DEFAULT NULL,
     part_file INTEGER NOT NULL DEFAULT 0,
-    route_base TEXT DEFAULT NULL
+    route_base TEXT DEFAULT NULL,
+    sha256 TEXT DEFAULT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -66,7 +67,7 @@ INSERT OR IGNORE INTO queues (id, name) VALUES (1, '主队列');
 "#;
 
 /// 建表之后追加的列：旧库启动时按需 `ALTER TABLE` 补上（幂等）
-const ADDED_TASK_COLUMNS: [(&str, &str); 8] = [
+const ADDED_TASK_COLUMNS: [(&str, &str); 9] = [
     ("headers", "TEXT NOT NULL DEFAULT '[]'"),
     ("description", "TEXT NOT NULL DEFAULT ''"),
     ("speed_limit", "INTEGER NOT NULL DEFAULT 0"),
@@ -75,9 +76,47 @@ const ADDED_TASK_COLUMNS: [(&str, &str); 8] = [
     ("ftp_options", "TEXT DEFAULT NULL"),
     ("part_file", "INTEGER NOT NULL DEFAULT 0"),
     ("route_base", "TEXT DEFAULT NULL"),
+    ("sha256", "TEXT DEFAULT NULL"),
 ];
 
+/// 数据库结构版本（`PRAGMA user_version`）。1 = 上面的建表语句加全部补列，是引入版本号前的最终形态。
+/// 以后的结构变化追加到 [`MIGRATIONS`] 末尾，并把本常量加一。
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// `MIGRATIONS[i]` 把版本 `i + 1` 升到 `i + 2`，在同一事务里执行并写入新版本号。
+/// 可做 `ADD COLUMN` 之外的变更（重建表、数据迁移）。
+const MIGRATIONS: &[fn(&Connection) -> Result<()>] = &[];
+
 fn init(conn: &Connection) -> Result<()> {
+    let found: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if found > SCHEMA_VERSION {
+        // 新版程序写过的库：旧程序不认识新结构，拒绝打开而不是带着误解读写。
+        return Err(Error::NewerDatabase { found, supported: SCHEMA_VERSION });
+    }
+    init_baseline(conn)?;
+    let mut version = found.max(1);
+    while version < SCHEMA_VERSION {
+        let migrate = MIGRATIONS[(version - 1) as usize];
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let step = migrate(conn).and_then(|()| {
+            conn.execute_batch(&format!("PRAGMA user_version = {}", version + 1))?;
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        });
+        if let Err(error) = step {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(error);
+        }
+        version += 1;
+    }
+    if found < version {
+        conn.execute_batch(&format!("PRAGMA user_version = {version}"))?;
+    }
+    Ok(())
+}
+
+/// 引入版本号之前的幂等建表与补列；任何旧库都先补到版本 1。
+fn init_baseline(conn: &Connection) -> Result<()> {
     let had_queues: bool =
         conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='queues')", [], |row| {
             row.get(0)
@@ -141,6 +180,8 @@ pub struct TaskRecord {
     pub part_file: bool,
     /// 尚未按响应选定保存目录的任务记着基础目录；选定后为空。旧库默认为空。
     pub route_base: Option<PathBuf>,
+    /// 用户填写的期望 SHA-256（小写十六进制）
+    pub sha256: Option<String>,
 }
 
 pub struct Store {
@@ -183,8 +224,8 @@ impl Store {
             .unwrap_or(0);
         let next_id = max_id.max(high_water).checked_add(1).ok_or_else(|| Error::Internal("任务 ID 已耗尽".into()))?;
         conn.execute(
-            "INSERT INTO tasks (url, dir, file_name, user_named, total, resumable, etag, status, error, segments, downloaded, created_at, completed_at, headers, id, description, speed_limit, source_changed, sync_state, ftp_options, part_file, route_base)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            "INSERT INTO tasks (url, dir, file_name, user_named, total, resumable, etag, status, error, segments, downloaded, created_at, completed_at, headers, id, description, speed_limit, source_changed, sync_state, ftp_options, part_file, route_base, sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 rec.url,
                 rec.dir.to_string_lossy(),
@@ -208,6 +249,7 @@ impl Store {
                 rec.ftp_options.as_ref().map(serde_json::to_string).transpose()?,
                 rec.part_file,
                 rec.route_base.as_ref().map(|base| base.to_string_lossy()),
+                rec.sha256,
             ],
         )?;
         let id = TaskId(next_id as u64);
@@ -258,10 +300,16 @@ impl Store {
     }
 
     /// 属性独立更新，避免下载进度线程持有的旧快照覆盖刚保存的描述或限速。
-    pub(crate) fn save_task_properties(&self, id: TaskId, description: &str, speed_limit: u64) -> Result<()> {
+    pub(crate) fn save_task_properties(
+        &self,
+        id: TaskId,
+        description: &str,
+        speed_limit: u64,
+        sha256: Option<&str>,
+    ) -> Result<()> {
         self.conn.lock().unwrap().execute(
-            "UPDATE tasks SET description=?2, speed_limit=?3 WHERE id=?1",
-            params![id.0 as i64, description, speed_limit as i64],
+            "UPDATE tasks SET description=?2, speed_limit=?3, sha256=?4 WHERE id=?1",
+            params![id.0 as i64, description, speed_limit as i64, sha256],
         )?;
         Ok(())
     }
@@ -353,7 +401,7 @@ impl Store {
     pub fn load_tasks(&self) -> Result<Vec<TaskRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, url, dir, file_name, user_named, total, resumable, etag, status, error, segments, downloaded, created_at, completed_at, headers, description, speed_limit, source_changed, sync_state, ftp_options, part_file, route_base
+            "SELECT id, url, dir, file_name, user_named, total, resumable, etag, status, error, segments, downloaded, created_at, completed_at, headers, description, speed_limit, source_changed, sync_state, ftp_options, part_file, route_base, sha256
              FROM tasks ORDER BY id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -388,6 +436,7 @@ impl Store {
                 })?,
                 part_file: row.get(20)?,
                 route_base: row.get::<_, Option<String>>(21)?.map(PathBuf::from),
+                sha256: row.get(22)?,
             })
         })?;
         let mut out = Vec::new();
@@ -475,6 +524,7 @@ mod tests {
 
     fn rec(url: &str) -> TaskRecord {
         TaskRecord {
+            sha256: None,
             id: TaskId(0),
             url: url.into(),
             dir: PathBuf::from("/tmp/dl"),
@@ -538,6 +588,22 @@ mod tests {
         assert_eq!(store.load_tasks().unwrap().len(), 1);
     }
 
+    #[test]
+    fn refuses_database_from_newer_schema_without_touching_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("newer.db");
+        drop(Store::open(&db).unwrap());
+        Connection::open(&db).unwrap().execute_batch(&format!("PRAGMA user_version = {}", SCHEMA_VERSION + 1)).unwrap();
+        let Err(error) = Store::open(&db) else { panic!("更新版本的库不能被旧程序打开") };
+        assert!(matches!(error, Error::NewerDatabase { found, supported } if found == SCHEMA_VERSION + 1 && supported == SCHEMA_VERSION));
+        let version: u32 = Connection::open(&db).unwrap().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION + 1, "拒绝时不得改写版本号");
+        // 重复打开同一版本是幂等的
+        Connection::open(&db).unwrap().execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).unwrap();
+        drop(Store::open(&db).unwrap());
+        drop(Store::open(&db).unwrap());
+    }
+
     /// v0.2 的库没有 headers 列：打开时应自动补列，旧任务读出来 headers 为空
     #[test]
     fn migrates_old_schema() {
@@ -555,7 +621,9 @@ mod tests {
                 .replace(",\n    sync_state TEXT NOT NULL DEFAULT '{}'", "")
                 .replace(",\n    ftp_options TEXT DEFAULT NULL", "")
                 .replace(",\n    part_file INTEGER NOT NULL DEFAULT 0", "")
-                .replace(",\n    route_base TEXT DEFAULT NULL", "");
+                .replace(",\n    route_base TEXT DEFAULT NULL", "")
+                .replace(",\n    sha256 TEXT DEFAULT NULL", "");
+            assert!(!old_schema.contains("sha256"));
             assert!(!old_schema.contains("part_file"));
             assert!(!old_schema.contains("route_base"));
             assert!(!old_schema.contains("headers"));
@@ -575,6 +643,9 @@ mod tests {
         assert_eq!(tasks[0].speed_limit, 0);
         assert!(!tasks[0].source_changed);
         assert!(tasks[0].sync_state.baseline.is_none());
+        assert_eq!(tasks[0].sha256, None);
+        let version: u32 = store.conn.lock().unwrap().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
         assert!(!tasks[0].sync_state.pending);
         assert!(tasks[0].ftp_options.is_none());
         assert!(!tasks[0].part_file, "旧任务继续直接写目标文件");

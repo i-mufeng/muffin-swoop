@@ -691,6 +691,7 @@ mod tests {
             active_connections: 1,
             created_at: std::time::SystemTime::UNIX_EPOCH,
             completed_at: Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(id)),
+            sha256: None,
         }
     }
 

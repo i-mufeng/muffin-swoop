@@ -14,6 +14,8 @@ pub enum Error {
     FtpContentChanged,
     #[error("HTTP 状态码 {0}")]
     Http(u16),
+    #[error("HTTP 状态码 {status}（服务器要求 {} 秒后重试）", .after.as_secs())]
+    Throttled { status: u16, after: std::time::Duration },
     #[error("请求失败: {0}")]
     Request(#[from] reqwest::Error),
     #[error("IO 错误: {0}")]
@@ -32,6 +34,12 @@ pub enum Error {
     RangeMismatch,
     #[error("下载期间远端文件发生了变化；重新开始任务会按新版本从头下载")]
     RemoteChanged,
+    #[error("磁盘空间不足：还需 {} MiB，可用 {} MiB", .needed.div_ceil(1 << 20), .available / (1 << 20))]
+    InsufficientSpace { needed: u64, available: u64 },
+    #[error("SHA-256 需为 64 位十六进制")]
+    InvalidChecksum,
+    #[error("SHA-256 校验不符：实际为 {actual}，文件已保留")]
+    ChecksumMismatch { expected: String, actual: String },
     #[error("服务器提前关闭了连接")]
     ShortRead,
     #[error("下载未完成")]
@@ -56,6 +64,8 @@ pub enum Error {
     InvalidNetwork(String),
     #[error("无法安全同步: {0}")]
     UnsafeSync(String),
+    #[error("数据库由更新版本的 Swoop 创建（结构版本 {found}，本程序支持到 {supported}），请升级后再打开")]
+    NewerDatabase { found: u32, supported: u32 },
     #[error("数据库错误: {0}")]
     Db(#[from] rusqlite::Error),
     #[error("序列化错误: {0}")]

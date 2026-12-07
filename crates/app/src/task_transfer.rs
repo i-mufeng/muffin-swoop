@@ -385,6 +385,7 @@ mod tests {
             active_connections: 0,
             created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(id),
             completed_at: None,
+            sha256: None,
         }
     }
     #[test]

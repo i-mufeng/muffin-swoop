@@ -702,6 +702,7 @@ fn record(url: &str, status: TaskStatus, ftp_options: Option<FtpTaskOptions>) ->
         ftp_options,
         part_file: false,
         route_base: None,
+        sha256: None,
     }
 }
 

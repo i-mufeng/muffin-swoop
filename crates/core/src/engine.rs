@@ -82,6 +82,8 @@ pub struct AddOptions {
     /// 由 [`Engine::set_destination_router`] 设置的路由在这个基础目录下选定最终目录，只选一次。
     /// 指定了 `file_name` 的任务不重新选目录。
     pub route_base: Option<PathBuf>,
+    /// 期望的 SHA-256（64 位十六进制，大小写与空白不限）；完成后校验，不符则任务失败并保留文件
+    pub sha256: Option<String>,
 }
 
 /// 首次探测完成后交给保存目录路由的信息。
@@ -178,6 +180,8 @@ struct TaskShared {
     headers: Vec<(String, String)>,
     header_map: HeaderMap,
     description: Mutex<String>,
+    /// 规范化后的期望 SHA-256（小写十六进制）
+    sha256: Mutex<Option<String>>,
     limiter: Arc<Limiter>,
     source_changed: AtomicBool,
     sync_state: Mutex<crate::sync::SyncState>,
@@ -562,6 +566,7 @@ impl Engine {
                 headers: rec.headers,
                 header_map,
                 description: Mutex::new(rec.description),
+                sha256: Mutex::new(rec.sha256),
                 limiter: Arc::new(Limiter::new(rec.speed_limit)),
                 source_changed: AtomicBool::new(rec.source_changed),
                 sync_state: Mutex::new(rec.sync_state),
@@ -814,6 +819,7 @@ impl Engine {
         let file_name = opts.file_name.map(|name| sanitize_file_name(&name)).unwrap_or_default();
         // 名字是调用方定的，目录也就按它定好了，不再按响应改。
         let route_base = opts.route_base.filter(|_| !user_named);
+        let sha256 = crate::util::normalize_sha256(opts.sha256.as_deref())?;
         let mut tasks = self.inner.tasks.lock().unwrap();
         self.require_admission()?;
         let mut queues = self.inner.queues.lock().unwrap();
@@ -837,6 +843,7 @@ impl Engine {
                     completed_at: None,
                     headers: opts.headers.clone(),
                     description: String::new(),
+                    sha256: sha256.clone(),
                     speed_limit: 0,
                     source_changed: false,
                     sync_state: Default::default(),
@@ -855,6 +862,7 @@ impl Engine {
             headers: opts.headers,
             header_map,
             description: Mutex::new(String::new()),
+            sha256: Mutex::new(sha256),
             limiter: Arc::new(Limiter::new(0)),
             source_changed: AtomicBool::new(false),
             sync_state: Mutex::default(),
@@ -1026,6 +1034,7 @@ impl Engine {
         Ok(TaskProperties {
             description: entry.shared.description.lock().unwrap().clone(),
             speed_limit: entry.shared.limiter.rate(),
+            sha256: entry.shared.sha256.lock().unwrap().clone(),
         })
     }
 
@@ -1034,12 +1043,14 @@ impl Engine {
         if properties.description.chars().count() > 4096 || properties.speed_limit > i64::MAX as u64 {
             return Err(Error::InvalidTaskUpdate("描述不得超过 4096 字，限速数值超出范围".into()));
         }
+        let sha256 = crate::util::normalize_sha256(properties.sha256.as_deref())?;
         let tasks = self.inner.tasks.lock().unwrap();
         let entry = tasks.get(&id).ok_or(Error::TaskNotFound)?;
         if let Some(store) = &self.inner.store {
-            store.save_task_properties(id, &properties.description, properties.speed_limit)?;
+            store.save_task_properties(id, &properties.description, properties.speed_limit, sha256.as_deref())?;
         }
         *entry.shared.description.lock().unwrap() = properties.description;
+        *entry.shared.sha256.lock().unwrap() = sha256;
         entry.shared.limiter.set_rate(properties.speed_limit);
         let _ = self.inner.events.send(Event::Changed(id));
         Ok(())
@@ -1097,6 +1108,7 @@ impl Engine {
             headers,
             header_map,
             description: Mutex::new(rec.description),
+            sha256: Mutex::new(rec.sha256),
             limiter: entry.shared.limiter.clone(),
             source_changed: AtomicBool::new(rec.source_changed),
             sync_state: Mutex::new(rec.sync_state),
@@ -1195,6 +1207,7 @@ fn snapshot_of(s: &TaskShared) -> TaskSnapshot {
         active_connections: map.active_count(),
         created_at: s.created_at,
         completed_at,
+        sha256: s.sha256.lock().unwrap().clone(),
     }
 }
 
@@ -1220,6 +1233,7 @@ fn record_of(s: &TaskShared) -> TaskRecord {
         completed_at: completed_at.map(unix_secs),
         headers: s.headers.clone(),
         description: s.description.lock().unwrap().clone(),
+        sha256: s.sha256.lock().unwrap().clone(),
         speed_limit: s.limiter.rate(),
         source_changed: s.source_changed.load(Ordering::Relaxed),
         sync_state: s.sync_state.lock().unwrap().clone(),
@@ -1256,7 +1270,7 @@ async fn probe_with_retry(
             },
             Err(error) if attempt < network.policy.retries && retryable(&error) => {
                 attempt += 1;
-                wait_retry(&network.policy, attempt, cancel).await?;
+                wait_retry(&network.policy, attempt, &error, cancel).await?;
             }
             Err(error) => return Err(error),
         }
@@ -1516,6 +1530,13 @@ async fn run_task(
         shared.entity_changed.store(restart_after_change, Ordering::Relaxed);
         return Err(error);
     }
+    if let Some(size) = info.size {
+        // 预分配多为稀疏文件，空间不足要到写入中途才暴露；先按剩余字节数检查。
+        let remaining = size.saturating_sub(shared.downloaded.load(Ordering::Relaxed));
+        if let Ok(available) = fs2::available_space(shared.dir()) {
+            crate::util::ensure_space(remaining, available)?;
+        }
+    }
     if !sync_download
         && let Some(size) = info.size
         && file.metadata()?.len() != size
@@ -1525,19 +1546,6 @@ async fn run_task(
         let sparse = crate::platform::set_sparse(&file, true);
         if let Err(error) = &sparse {
             tracing::debug!(task = id.0, "无法使用稀疏文件，按普通方式预分配: {error}");
-        }
-        // Windows 上稀疏文件的 set_len 不占用任何簇，空间不够也会成功：先和卷上的可用空间比一比，
-        // 免得下载到磁盘写满才失败。查不到可用空间时不拦，留给写入时报错。
-        let missing = size.saturating_sub(shared.downloaded.load(Ordering::Relaxed));
-        if sparse.is_ok()
-            && let Some(free) = crate::platform::available_space(&shared.dir())
-            && free < missing
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::StorageFull,
-                format!("无法为下载预留 {size} 字节的磁盘空间: 磁盘可用空间只有 {free} 字节"),
-            )
-            .into());
         }
         // 失败原因（磁盘空间不足、FAT32 单文件 4 GB 上限等）原样带给用户；腾出空间后可直接继续。
         file.set_len(size).map_err(|error| {
@@ -1623,7 +1631,7 @@ async fn run_task(
         // 写满后不再有空洞，交给用户的是普通文件；失败只是留着稀疏属性，不影响内容。
         let _ = crate::platform::set_sparse(&file, false);
     }
-    file.sync_all()?;
+    blocking_io(|| file.sync_all())?;
     if let Some(total) = shared.total() {
         shared.downloaded.store(total, Ordering::Relaxed);
     }
@@ -1652,9 +1660,9 @@ async fn worker(
                     if attempt > network.policy.retries || !retryable(&e) {
                         return Err(e);
                     }
-                    let backoff = network.policy.retry_delay(attempt);
+                    let backoff = crate::network::retry_wait(&network.policy, attempt, &e);
                     tracing::debug!(task = shared.id.0, segment = idx, attempt, "区段出错，{backoff:?} 后重试: {e}");
-                    wait_retry(&network.policy, attempt, &cancel).await?;
+                    wait_retry(&network.policy, attempt, &e, &cancel).await?;
                 }
             }
         }
@@ -1710,7 +1718,7 @@ async fn download_segment(
     };
     let status = resp.status();
     if !status.is_success() {
-        return Err(Error::Http(status.as_u16()));
+        return Err(crate::network::status_error(status, resp.headers()));
     }
     let sync_pending = sync_probe.is_some() && shared.sync_state.lock().unwrap().pending;
     if let Some(info) = &sync_probe {
@@ -1825,6 +1833,15 @@ fn check_segment_response(
 }
 
 /// 协议共享的实际写入计费路径；等待期间不提前持久化尚未写入的字节。
+/// 落盘是同步调用；慢盘或杀毒扫描时会占住 tokio 工作线程，拖住其他任务的网络读取。
+/// 多线程运行时先把本线程上的其他任务交给别的线程；单线程运行时（测试）直接执行。
+fn blocking_io<R>(io: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(io),
+        _ => io(),
+    }
+}
+
 async fn write_chunk(
     inner: &Inner,
     shared: &TaskShared,
@@ -1854,31 +1871,33 @@ async fn write_chunk(
             return Err(Error::Cancelled);
         }
         let mut reached_segment_end = false;
-        let result = permit.write(|allowed| {
-            // 窗口等待期间可能发生窃取，在锁内重新核算并预订实际范围。
-            let take = {
-                let mut map = shared.segments.lock().unwrap();
-                let seg = &mut map.segments[idx];
-                let available = if seg.end == u64::MAX {
-                    allowed as u64
-                } else {
-                    (allowed as u64).min(seg.end.saturating_sub(*pos))
+        let result = blocking_io(|| {
+            permit.write(|allowed| {
+                // 窗口等待期间可能发生窃取，在锁内重新核算并预订实际范围。
+                let take = {
+                    let mut map = shared.segments.lock().unwrap();
+                    let seg = &mut map.segments[idx];
+                    let available = if seg.end == u64::MAX {
+                        allowed as u64
+                    } else {
+                        (allowed as u64).min(seg.end.saturating_sub(*pos))
+                    };
+                    seg.pos += available;
+                    available as usize
                 };
-                seg.pos += available;
-                available as usize
-            };
-            if take == 0 {
-                reached_segment_end = true;
-                return (0, Ok(()));
-            }
-            let (written, result) = write_at(file, &chunk[offset..offset + take], *pos);
-            if written < take {
-                shared.segments.lock().unwrap().segments[idx].pos -= (take - written) as u64;
-            }
-            *pos += written as u64;
-            offset += written;
-            shared.downloaded.fetch_add(written as u64, Ordering::Relaxed);
-            (written, result)
+                if take == 0 {
+                    reached_segment_end = true;
+                    return (0, Ok(()));
+                }
+                let (written, result) = write_at(file, &chunk[offset..offset + take], *pos);
+                if written < take {
+                    shared.segments.lock().unwrap().segments[idx].pos -= (take - written) as u64;
+                }
+                *pos += written as u64;
+                offset += written;
+                shared.downloaded.fetch_add(written as u64, Ordering::Relaxed);
+                (written, result)
+            })
         })?;
         if let Some(result) = result {
             result?;
@@ -1968,5 +1987,47 @@ mod tests {
         };
         assert!(super::modified_when_served(&headers("Sun, 11 Oct 2026 11:59:59 GMT", "Sun, 11 Oct 2026 12:00:00 GMT")));
         assert!(!super::modified_when_served(&headers("Sun, 11 Oct 2026 11:00:00 GMT", "Sun, 11 Oct 2026 12:00:00 GMT")));
+    }
+}
+
+#[cfg(test)]
+mod blocking_io_tests {
+    use super::blocking_io;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    /// 唯一的工作线程卡在慢盘上时，同线程排队的其他任务仍能被调度。
+    #[test]
+    fn slow_disk_does_not_stall_other_tasks() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let ticks = Arc::new(AtomicU32::new(0));
+        rt.block_on(async {
+            let counter = ticks.clone();
+            let ticker = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let observed = ticks.clone();
+            let during = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                let before = observed.load(Ordering::Relaxed);
+                blocking_io(|| std::thread::sleep(Duration::from_millis(300)));
+                observed.load(Ordering::Relaxed) - before
+            })
+            .await
+            .unwrap();
+            ticker.abort();
+            assert!(during >= 5, "阻塞写盘期间计时任务只推进了 {during} 次");
+        });
+    }
+
+    #[test]
+    fn current_thread_runtime_runs_inline() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert_eq!(rt.block_on(async { blocking_io(|| 7) }), 7);
+        assert_eq!(blocking_io(|| 8), 8);
     }
 }

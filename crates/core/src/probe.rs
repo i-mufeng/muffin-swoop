@@ -73,7 +73,7 @@ pub(crate) async fn probe_network(network: &crate::network::NetworkRuntime, url:
 
 fn probe_info(status: StatusCode, headers: &HeaderMap, final_url: Url) -> Result<ProbeInfo> {
     if !status.is_success() {
-        return Err(Error::Http(status.as_u16()));
+        return Err(crate::network::status_error(status, headers));
     }
 
     let (size, resumable) = if status == StatusCode::PARTIAL_CONTENT {

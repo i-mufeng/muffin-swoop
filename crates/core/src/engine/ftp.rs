@@ -290,7 +290,7 @@ impl Runtime {
                 }
                 Err(error) if attempt < policy.retries && retryable(&error) => {
                     attempt += 1;
-                    wait_retry(policy, attempt, cancel).await?;
+                    wait_retry(policy, attempt, &error, cancel).await?;
                 }
                 Err(error) => return Err(error),
             }
