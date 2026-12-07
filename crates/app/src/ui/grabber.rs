@@ -188,7 +188,7 @@ impl SwoopApp {
                         if let Some(snapshot) = &self.grabber.snapshot {
                             ui.horizontal(|ui| {
                                 egui::ComboBox::from_id_salt("grabber_snapshot_url").selected_text(&self.grabber.snapshot_url).width(430.0).show_ui(ui, |ui| {
-                                    for page in &snapshot.pages {
+                                    for page in snapshot.pages.iter().filter(|page| !page.sitemap) {
                                         ui.selectable_value(&mut self.grabber.snapshot_url, page.url.clone(), &page.url);
                                     }
                                 });

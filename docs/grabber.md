@@ -56,7 +56,7 @@
 
 已有项目可在「动态页面」选择项目中的 URL，再点「导入已渲染 HTML」。选择 UTF-8 HTML 文件后，应用在后台导入并继续抓取其中资源；文件选择框打开期间不算项目操作，不会阻止退出应用。应导入浏览器渲染后的 DOM，浏览器“查看源代码”的 HTML 不代表渲染结果。文件内容会原样写入项目，导入前自行移除不希望保存的表单值等页面内容。
 
-库 API：`Grabber::import_rendered_html(url, html)`。该 API 不启动浏览器、不执行 JS、不导入浏览器凭据；URL 必须已在项目中且仍满足允许域/排除配置，受项目锁、页数/深度及字节预算约束。重复导入相同快照不会重复计费；新快照保留旧对象与旧镜像，下一次 `run` 生成新镜像。`PageRecord.source` 区分 `Network`、`RenderedSnapshot` 与 `BrowserRendered`，旧项目默认 `Network`。
+库 API：`Grabber::import_rendered_html(url, html)`。该 API 不启动浏览器、不执行 JS、不导入浏览器凭据；URL 必须已在项目中、不是站点地图，且仍满足允许域/排除配置，受项目锁、页数/深度及字节预算约束。重复导入相同快照不会重复计费；新快照保留旧对象与旧镜像，下一次 `run` 生成新镜像。`PageRecord.source` 区分 `Network`、`RenderedSnapshot` 与 `BrowserRendered`，旧项目默认 `Network`。
 
 ## 验证与保留项
 

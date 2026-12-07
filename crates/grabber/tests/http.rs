@@ -1403,6 +1403,34 @@ async fn sitemaps_discover_unlinked_pages_within_scope_and_rules() {
     assert!(!paths(&server).iter().any(|path| path.contains("sitemap")));
 }
 
+#[tokio::test]
+async fn rendered_snapshots_cannot_replace_sitemaps() {
+    let server = serve(HashMap::from([
+        ("/".into(), Reply::html("<p>home")),
+        (
+            "/sitemap.xml".into(),
+            Reply::data("application/xml", b"<urlset><url><loc>/listed</loc></url></urlset>"),
+        ),
+        ("/listed".into(), Reply::html("<p>listed")),
+    ]))
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(&server, root.path());
+    cfg.capture.sitemaps = true;
+    let mut project = Grabber::create(cfg).unwrap();
+    project.run(CancellationToken::new()).await.unwrap();
+    let sitemap = format!("{}/sitemap.xml", server.base);
+    let error = project
+        .import_rendered_html(&sitemap, "<html><head><meta charset=utf-8></head><body>map</body></html>")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("站点地图"), "{error}");
+    let result = project.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(result.status, ProjectStatus::Complete);
+    assert_eq!(result.failed(), 0, "{:?}", result.pages);
+    assert_eq!(page(&result, "/listed").state, PageState::Downloaded);
+}
+
 fn state_files(root: &std::path::Path) -> Vec<String> {
     std::fs::read_dir(root.join(".swoop-grabber"))
         .unwrap()

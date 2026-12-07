@@ -489,6 +489,11 @@ impl Grabber {
             .index
             .get(url.as_str())
             .ok_or_else(|| Error::Config("先将该页面加入项目；快照仅可替换已有页面条目".into()))?;
+        // A sitemap entry is read as sitemap XML on every run, so HTML stored for it
+        // could only fail there; sitemaps are crawl input, not pages.
+        if self.state.pages[index].sitemap {
+            return Err(Error::Config("站点地图不是页面，不能导入 HTML 快照".into()));
+        }
         let bytes = html.as_bytes();
         if bytes.is_empty() || bytes.len() as u64 > self.state.config.max_file_bytes {
             return Err(Error::Config("HTML 快照不能为空或超过单文件上限".into()));
