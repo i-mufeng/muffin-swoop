@@ -52,10 +52,27 @@ impl BrowserProbe {
     }
 }
 
-/// 同一链接的几次浏览器交接都由这一个任务接手，浏览器那边的几份下载都取消
-fn accept_all(probes: Vec<BrowserProbe>, id: TaskId) {
-    for reply in probes.into_iter().filter_map(|probe| probe.reply) {
-        reply.accept(id);
+/// 同一链接的几次浏览器交接都由这一个任务接手，浏览器那边的几份下载都取消。
+/// 提交前检查过桥接还在等，但应答前它仍可能刚好超时或浏览器断开：一次都没交到时浏览器正在自己下载，
+/// 删掉刚建的任务免得两边都下。返回任务是否保留
+fn hand_over(engine: &swoop_core::Engine, probes: Vec<BrowserProbe>, id: TaskId) -> bool {
+    let replies: Vec<_> = probes.into_iter().filter_map(|probe| probe.reply).collect();
+    if replies.is_empty() {
+        return true;
+    }
+    let mut accepted = false;
+    for reply in replies {
+        accepted |= reply.accept(id);
+    }
+    if accepted {
+        return true;
+    }
+    match engine.remove(id, true) {
+        Ok(()) => false,
+        Err(error) => {
+            tracing::warn!(?id, %error, "浏览器已收回下载，未能删除刚建的任务");
+            true
+        }
     }
 }
 
@@ -604,8 +621,12 @@ impl SwoopApp {
             };
             match result {
                 Ok(id) => {
-                    accept_all(probed, id);
-                    started.push(id)
+                    if hand_over(&self.engine, probed, id) {
+                        started.push(id)
+                    } else {
+                        let name = self.add_dialog.browser_names.get(&url).cloned().unwrap_or_else(|| url.clone());
+                        self.toasts.push_info(swoop_i18n::tr!("已交还浏览器下载"), name);
+                    }
                 }
                 Err(e) => {
                     // 浏览器那边仍在等，用户可以重试或取消
@@ -853,8 +874,53 @@ mod tests {
         assert_eq!(dialog.browser_probed[url].iter().map(|p| p.token).collect::<Vec<_>>(), [2, 3]);
 
         // 提交：同一个任务接手剩下的每一次，浏览器那边的下载都取消
-        accept_all(dialog.browser_probed.remove(url).unwrap(), TaskId(9));
-        assert!(answers[1..].iter_mut().all(|a| a.try_recv() == Ok(TaskId(9))));
+        let (_rt, engine, dir) = engine();
+        let id = enqueue(&engine, &dir);
+        assert!(hand_over(&engine, dialog.browser_probed.remove(url).unwrap(), id));
+        assert!(answers[1..].iter_mut().all(|a| a.try_recv() == Ok(id)));
+        assert!(engine.snapshot_one(id).is_some());
+    }
+
+    fn engine() -> (tokio::runtime::Runtime, swoop_core::Engine, tempfile::TempDir) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let engine = swoop_core::Engine::new(rt.handle().clone(), swoop_core::Config::default());
+        (rt, engine, tempfile::tempdir().unwrap())
+    }
+
+    /// 浏览器交来的链接按对话框的提交方式入队（复用探测，不再请求）
+    fn enqueue(engine: &swoop_core::Engine, dir: &tempfile::TempDir) -> TaskId {
+        let options =
+            AddOptions { url: "https://a.test/x.zip".into(), dir: dir.path().to_path_buf(), ..Default::default() };
+        engine.enqueue_probed(options, swoop_core::MAIN_QUEUE_ID, probe("x.zip")).unwrap()
+    }
+
+    #[test]
+    fn task_is_removed_when_the_browser_took_the_download_back_before_the_reply() {
+        use crate::bridge::AskReply;
+        let (_rt, engine, dir) = engine();
+        let browser =
+            |token, reply| BrowserProbe { token, url: "https://a.test/x.zip".into(), probe: probe("x.zip"), reply };
+
+        // 检查之后、应答之前桥接超时或浏览器断开：浏览器在自己下，不留重复任务
+        let id = enqueue(&engine, &dir);
+        let (reply, answer) = AskReply::pair();
+        drop(answer);
+        assert!(!hand_over(&engine, vec![browser(1, Some(reply))], id));
+        assert!(engine.snapshot_one(id).is_none());
+
+        // 至少交到一次：任务保留
+        let id = enqueue(&engine, &dir);
+        let (gone, answer) = AskReply::pair();
+        drop(answer);
+        let (waiting, mut answer) = AskReply::pair();
+        assert!(hand_over(&engine, vec![browser(2, Some(gone)), browser(3, Some(waiting))], id));
+        assert_eq!(answer.try_recv(), Ok(id));
+        assert!(engine.snapshot_one(id).is_some());
+
+        // 旧扩展不等应答
+        let id = enqueue(&engine, &dir);
+        assert!(hand_over(&engine, vec![browser(4, None)], id));
+        assert!(engine.snapshot_one(id).is_some());
     }
 
     #[test]
