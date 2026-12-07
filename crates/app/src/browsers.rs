@@ -79,9 +79,9 @@ fn channel_marker(dir: &Path) -> Option<String> {
     Some(content.trim().to_string())
 }
 
-/// 把扩展负载（crx / xpi / info.json）从安装目录同步到稳定目录。
-/// MSIX 包的安装路径带版本号，更新后旧目录被删除；注册表里的登记必须指向
-/// 每用户稳定位置，否则应用一更新浏览器里的扩展就失效。返回是否有文件被更新。
+/// 把扩展负载（crx / xpi / info.json / 已解压目录）从安装目录同步到目标目录。
+/// 商店版用它把负载导出到「下载」：WindowsApps 和被虚拟化的 AppData 都不在浏览器
+/// 文件选择框能看到的位置。返回是否有文件被更新。
 #[cfg(windows)]
 fn sync_payload(source: &Path, target: &Path) -> Result<bool, String> {
     use swoop_browser_bridge::{CRX_FILE, INFO_FILE, XPI_FILE};
@@ -136,6 +136,10 @@ fn sync_directory(source: &Path, target: &Path) -> std::io::Result<bool> {
 /// 权限不足等失败由欢迎页显示，用户可在设置中主动安装。
 #[cfg(windows)]
 pub fn prepare_first_run(auto_edge: bool) -> (Vec<BrowserRow>, Option<String>) {
+    // 商店版写不到包外注册表，Edge 只能由用户从商店安装
+    if !auto_edge || is_msix() {
+        return (scan_rows(), None);
+    }
     let ext = match load_ext(&None) {
         Ok(ext) => ext,
         Err(error) => return (scan_rows(), Some(error)),
@@ -143,8 +147,7 @@ pub fn prepare_first_run(auto_edge: bool) -> (Vec<BrowserRow>, Option<String>) {
     let defs = swoop_browser_bridge::browsers();
     let detected = swoop_browser_bridge::detect_installed(&defs);
     let mut error = None;
-    if auto_edge
-        && let Some(edge) = detected.iter().find(|b| b.id() == "edge")
+    if let Some(edge) = detected.iter().find(|b| b.id() == "edge")
         && swoop_browser_bridge::status(edge, &ext) != ExtensionStatus::Installed
         && let Err(e) = swoop_browser_bridge::install_extension(edge, &ext)
     {
@@ -153,20 +156,13 @@ pub fn prepare_first_run(auto_edge: bool) -> (Vec<BrowserRow>, Option<String>) {
     (scan_rows(), error)
 }
 
-/// 默认扩展目录：安装包把 crx/xpi 释放在可执行文件旁边；MSIX 包则同步到
-/// 数据目录下的 `extension/`（稳定、每用户可写），登记与状态查询都指向那里。
+/// 默认扩展目录在可执行文件旁边。商店版仅在用户打开安装引导时导出扩展。
 #[cfg(windows)]
 fn default_ext_dir() -> Result<PathBuf, String> {
-    let exe_dir = std::env::current_exe()
+    std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
-        .ok_or_else(|| swoop_i18n::tr!("无法确定可执行文件目录").to_string())?;
-    if !is_msix() {
-        return Ok(exe_dir);
-    }
-    let target = crate::instance::data_dir().join("extension");
-    sync_payload(&exe_dir, &target)?;
-    Ok(target)
+        .ok_or_else(|| swoop_i18n::tr!("无法确定可执行文件目录").to_string())
 }
 
 #[cfg(windows)]
@@ -256,15 +252,17 @@ fn unpacked_guide_ext(ext: &ExtensionInfo) -> Result<(ExtensionInfo, PathBuf), S
     if manifest_matches_version(&bundled, &ext.version) {
         return Ok((ext.clone(), bundled));
     }
-    let stable = crate::instance::data_dir().join("extension");
+    // 商店版的负载已导出到「下载」，就地解压，不写包内会被虚拟化的数据目录
+    let stable = if is_msix() { source.to_path_buf() } else { crate::instance::data_dir().join("extension") };
     let unpacked = stable.join("swoop-extension");
     if !manifest_matches_version(&unpacked, &ext.version) {
         unpack_crx(&ext.crx, &unpacked)?;
     }
     std::fs::create_dir_all(&stable).map_err(|e| e.to_string())?;
     let copied_crx = stable.join(swoop_browser_bridge::CRX_FILE);
-    if !std::fs::read(&copied_crx)
-        .is_ok_and(|current| std::fs::read(&ext.crx).is_ok_and(|original| original == current))
+    if copied_crx != ext.crx
+        && !std::fs::read(&copied_crx)
+            .is_ok_and(|current| std::fs::read(&ext.crx).is_ok_and(|original| original == current))
     {
         std::fs::copy(&ext.crx, &copied_crx).map_err(|e| e.to_string())?;
     }
@@ -284,6 +282,17 @@ fn manifest_matches_version(dir: &Path, version: &str) -> bool {
 
 #[cfg(windows)]
 fn guide_browser(browser: &DetectedBrowser, ext: &ExtensionInfo) -> Result<(InstallOutcome, Option<PathBuf>), String> {
+    let exported = if is_msix() && browser.id() != "edge" {
+        // 浏览器的文件选择框看不到 WindowsApps 和被虚拟化的 AppData，导出到「下载」
+        let downloads = dirs::download_dir().ok_or_else(|| swoop_i18n::tr!("无法确定下载目录").to_string())?;
+        let target = downloads.join("Swoop").join("BrowserExtension");
+        let source = ext.crx.parent().ok_or(swoop_i18n::tr!("无法确定扩展目录"))?;
+        sync_payload(source, &target)?;
+        Some(ExtensionInfo::load(&target).map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
+    let ext = exported.as_ref().unwrap_or(ext);
     if browser.def.load_unpacked {
         let (guided_ext, folder) = unpacked_guide_ext(ext)?;
         let outcome = swoop_browser_bridge::guide(browser, &guided_ext).map_err(|e| e.to_string())?;
@@ -304,20 +313,27 @@ pub fn scan_rows() -> Vec<BrowserRow> {
 fn scan_rows_impl() -> Vec<BrowserRow> {
     let defs = swoop_browser_bridge::browsers();
     let detected = swoop_browser_bridge::detect_installed(&defs);
-    let ext = default_ext_dir().ok().and_then(|dir| ExtensionInfo::load(&dir).ok());
+    // 商店版的登记写入会被虚拟化，查到的状态不代表浏览器实际所见
+    let manual_only = is_msix();
+    let ext = if manual_only { None } else { load_ext(&None).ok() };
     detected
         .iter()
         .map(|b| {
-            let status = ext.as_ref().map(|e| swoop_browser_bridge::status(b, e)).unwrap_or(ExtensionStatus::Unknown);
+            let status = registration_status(b, ext.as_ref());
             BrowserRow {
                 id: b.id().to_string(),
                 name: b.name().to_string(),
                 version: b.version.clone(),
                 status,
-                action: action_for(b, status, ext.as_ref()),
+                action: action_for(b, status, ext.as_ref(), manual_only),
             }
         })
         .collect()
+}
+
+#[cfg(windows)]
+fn registration_status(browser: &DetectedBrowser, ext: Option<&ExtensionInfo>) -> ExtensionStatus {
+    ext.map(|ext| swoop_browser_bridge::status(browser, ext)).unwrap_or(ExtensionStatus::Unknown)
 }
 
 /// Firefox 策略安装只对 Mozilla 签名的 XPI 有效；未签名或缺包时只能引导。
@@ -328,10 +344,18 @@ fn firefox_policy_usable(ext: Option<&ExtensionInfo>) -> bool {
 }
 
 #[cfg(windows)]
-fn action_for(browser: &DetectedBrowser, status: ExtensionStatus, ext: Option<&ExtensionInfo>) -> RowAction {
+fn action_for(
+    browser: &DetectedBrowser,
+    status: ExtensionStatus,
+    ext: Option<&ExtensionInfo>,
+    manual_only: bool,
+) -> RowAction {
     use swoop_browser_bridge::InstallStrategy;
     if status == ExtensionStatus::Installed {
         return RowAction::None;
+    }
+    if manual_only {
+        return if browser.id() == "edge" { RowAction::Store } else { RowAction::Guide };
     }
     match browser.def.install {
         InstallStrategy::StoreLink => RowAction::Store,
@@ -346,13 +370,17 @@ fn action_for(browser: &DetectedBrowser, status: ExtensionStatus, ext: Option<&E
 /// 对指定 id 的浏览器执行一键安装（GUI 按钮用）。
 /// 流程：先试静默登记；策略键被拒绝（默认 ACL 下 HKCU\Software\Policies 只读）时，
 /// 自动用 UAC 提权拉起 swoop-cli 完成登记；用户取消或提权失败再降级为打开商店页。
-/// 可能弹 UAC、等待用户操作，调用方应放到后台线程执行。
+/// 商店版不登记，直接走引导。可能弹 UAC、等待用户操作，调用方应放到后台线程执行。
 #[cfg(windows)]
 pub fn install_by_id(id: &str) -> Result<String, String> {
     let defs = swoop_browser_bridge::browsers();
     let detected = swoop_browser_bridge::detect_installed(&defs);
     let browser = detected.iter().find(|b| b.id() == id).ok_or_else(|| swoop_i18n::trf!("未检测到浏览器：{id}"))?;
     let ext = load_ext(&None)?;
+    if is_msix() {
+        let (outcome, _) = guide_browser(browser, &ext)?;
+        return Ok(outcome_label(&outcome).to_string());
+    }
     match swoop_browser_bridge::install_extension(browser, &ext) {
         Ok(outcome) => Ok(outcome_label(&outcome).to_string()),
         Err(swoop_browser_bridge::BridgeError::AccessDenied(reason)) => {
@@ -547,17 +575,15 @@ fn run_inner(action: Action, json: bool) -> Result<u8, String> {
     {
         let defs = swoop_browser_bridge::browsers();
         let detected = swoop_browser_bridge::detect_installed(&defs);
+        let manual_only = is_msix();
         match action {
             Action::List => {
                 let rows: Vec<_> = {
-                    let ext = load_ext(&None).ok();
+                    let ext = if manual_only { None } else { load_ext(&None).ok() };
                     detected
                         .iter()
                         .map(|b| {
-                            let status = ext
-                                .as_ref()
-                                .map(|e| swoop_browser_bridge::status(b, e))
-                                .unwrap_or(ExtensionStatus::Unknown);
+                            let status = registration_status(b, ext.as_ref());
                             serde_json::json!({
                                 "id": b.id(),
                                 "name": b.name(),
@@ -603,9 +629,10 @@ fn run_inner(action: Action, json: bool) -> Result<u8, String> {
                     use swoop_browser_bridge::InstallStrategy;
                     // 未签名的 XPI 写进策略也装不上，Firefox 只能和引导类一样处理
                     let unsigned_firefox = browser.def.install == InstallStrategy::FirefoxPolicy && !firefox_usable;
-                    // 静默模式不弹任何窗口：引导类策略直接跳过
+                    // 静默模式不弹任何窗口：引导类策略直接跳过；商店版只能引导
                     if silent
-                        && (unsigned_firefox
+                        && (manual_only
+                            || unsigned_firefox
                             || matches!(browser.def.install, InstallStrategy::StoreLink | InstallStrategy::GuidedDrag))
                     {
                         let outcome = if unsigned_firefox {
@@ -616,7 +643,7 @@ fn run_inner(action: Action, json: bool) -> Result<u8, String> {
                         results.push(serde_json::json!({ "id": browser.id(), "outcome": outcome }));
                         continue;
                     }
-                    let outcome = if !silent && (browser.def.load_unpacked || unsigned_firefox) {
+                    let outcome = if !silent && (manual_only || browser.def.load_unpacked || unsigned_firefox) {
                         guide_browser(browser, &ext).map(|(outcome, _)| outcome)
                     } else {
                         swoop_browser_bridge::install_extension(browser, &ext).map_err(|e| e.to_string())
@@ -647,6 +674,10 @@ fn run_inner(action: Action, json: bool) -> Result<u8, String> {
                 Ok(code)
             }
             Action::Uninstall { ext_dir } => {
+                // 商店版从未在包外登记，扩展由浏览器自己管理
+                if manual_only {
+                    return Err(swoop_i18n::tr!("请在浏览器的扩展管理页移除 Swoop 扩展").into());
+                }
                 let ext = load_ext(&ext_dir)?;
                 let (removed, failed) = uninstall_all(&detected, |browser| {
                     swoop_browser_bridge::uninstall_extension(browser, &ext).map_err(|e| e.to_string())
@@ -740,10 +771,20 @@ mod payload_tests {
             xpi: Some(xpi),
         };
         let firefox = detected("firefox");
-        assert_eq!(action_for(&firefox, ExtensionStatus::NotInstalled, Some(&ext)), RowAction::Guide);
-        assert_eq!(action_for(&firefox, ExtensionStatus::NotInstalled, None), RowAction::Guide);
-        assert_eq!(action_for(&detected("edge"), ExtensionStatus::NotInstalled, Some(&ext)), RowAction::Install);
-        assert_eq!(action_for(&detected("brave"), ExtensionStatus::Unknown, Some(&ext)), RowAction::Guide);
+        assert_eq!(action_for(&firefox, ExtensionStatus::NotInstalled, Some(&ext), false), RowAction::Guide);
+        assert_eq!(action_for(&firefox, ExtensionStatus::NotInstalled, None, false), RowAction::Guide);
+        assert_eq!(action_for(&detected("edge"), ExtensionStatus::NotInstalled, Some(&ext), false), RowAction::Install);
+        assert_eq!(action_for(&detected("brave"), ExtensionStatus::Unknown, Some(&ext), false), RowAction::Guide);
+    }
+
+    #[test]
+    fn store_browser_rows_only_offer_interactive_installation() {
+        for def in swoop_browser_bridge::browsers() {
+            let browser = DetectedBrowser { def, version: None, exe: None };
+            let expected = if browser.id() == "edge" { RowAction::Store } else { RowAction::Guide };
+            assert_eq!(action_for(&browser, registration_status(&browser, None), None, true), expected);
+            assert_eq!(action_for(&browser, ExtensionStatus::Installed, None, true), RowAction::None);
+        }
     }
 
     #[test]

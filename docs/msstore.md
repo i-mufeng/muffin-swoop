@@ -14,6 +14,8 @@ Swoop 以 MSIX 桌面桥（full-trust）包提交 Microsoft Store。Store 收到
 
 ## 打包
 
+使用装有 Windows SDK 和 MSVC Rust 工具链的 Windows 主机。在 `extension` 下运行 `npm ci`，并通过原有安全渠道准备 `dist.pem` 扩展签名密钥。
+
 ```powershell
 pwsh -ExecutionPolicy Bypass -File scripts/package-msstore.ps1 -Profile release
 ```
@@ -75,24 +77,27 @@ pwsh -File scripts/package-msstore.ps1 -VersionOverride 0.7.1.0
 
 ## 提交
 
-1. Partner Center → 新应用 → 开始提交 → **包** 页面上传 `.msix`；
-2. 版本号不得与已上传过的重复或更低；
-3. 商店托管后自动签名分发；云端认证（含 WACK）会在提交后运行。
+1. 在 Partner Center 打开 Swoop 产品并进入当次提交的 **包** 页面。上传新的 x64 `.msix`，核对新包适用的设备和版本。
+2. 版本号不得与已上传过的重复或更低。修订认证失败的提交时，在提交备注中填写复测过的启动与下载步骤。
+3. 商店托管后自动签名分发。云端认证会在提交后运行。
 
-## 本地预检（可选）
+## 送审前验证
 
 上传前可在本机跑 Windows App Certification Kit 预检：
 
 ```powershell
 # 先用自签名 PFX 出一份可安装的包（仅测试用）
-pwsh -File scripts/package-msstore.ps1 -PfxPath devcert.pfx -PfxPassword ...
+pwsh -File scripts/package-msstore.ps1 -VersionOverride 0.9.0.0 -PfxPath devcert.pfx -PfxPassword ...
 # 安装开发证书（管理员、一次）：winapp cert install devcert.pfx 或 certlm.msc
-Add-AppxPackage .\target\packages\Swoop-*-Store.msix
-appcert.exe test -apppackagepath <msix路径> -reportoutputpath <报告目录>
+$package = '.\target\packages\Swoop-0.9.0.0-windows-x64-Store.msix'
+Add-AppxPackage -Path $package
+appcert.exe test -apppackagepath (Resolve-Path -LiteralPath $package).Path -reportoutputpath "$PWD\swoop-wack.xml"
 ```
 
-MSIX 安装位置在 `Program Files\WindowsApps` 下；Swoop 的 per-user 数据逻辑路径仍为
-`%APPDATA%\com.muffin.swoop`。下文列出的非虚拟化位置不会随卸载自动清理。
+在干净的 Windows 11 x64 标准用户会话中，从开始菜单启动实际安装的 MSIX。确认主窗口出现，关闭欢迎页后添加并完成一条下载，再退出应用并重新启动。复测启动故障时，优先使用审核报告列出的系统版本。若启动失败，保留弹窗标题和错误码，并导出该时间点的 TWinUI、AppModel-Runtime、CodeIntegrity 和 Windows 应用程序事件。
+
+MSIX 安装位置在 `Program Files\WindowsApps` 下。Swoop 的用户数据路径为
+`%APPDATA%\com.muffin.swoop`，由 Windows 按 MSIX 的默认规则管理。
 
 ## 商店更新
 
@@ -109,8 +114,8 @@ MSIX 安装位置在 `Program Files\WindowsApps` 下；Swoop 的 per-user 数据
 
 ## 登录启动与通知
 
-打包进程写 `HKCU\…\Run` 不起作用：Windows 11 会把写入虚拟化到包的私有注册表，Windows 10
-会记下带版本号、商店更新后就失效的 WindowsApps 路径。商店版因此改用清单里的
+打包进程写 `HKCU\…\Run` 不起作用：写入会被虚拟化到包的私有注册表，即使写到真实位置，
+记下的也是带版本号、商店更新后就失效的 WindowsApps 路径。商店版因此改用清单里的
 `windows.startupTask`（`TaskId="SwoopStartup"`，默认关闭）：设置页的「开机启动」在有包身份时
 调用 `StartupTask.RequestEnableAsync` / `Disable` 并读取 `State`；用户在 Windows「启动应用」里
 关掉或组织策略禁用时显示对应原因，不再写 Run 键。启动任务不带 `--background` 参数，程序用
@@ -126,20 +131,13 @@ MSIX 安装位置在 `Program Files\WindowsApps` 下；Swoop 的 per-user 数据
 
 - 打包必须有 Node.js / npm，构建失败或负载缺失即中止。包内包含 CRX、XPI、扩展信息、
   Chromium 已解压目录和 `swoop-channel.txt` 渠道标记。
-- 首次显示主窗口时尝试登记 Edge 自动安装；不在后台启动时弹出引导或 UAC。登记失败显示
-  可展开的原因，用户可从欢迎页进入「设置 → 集成」重试或打开商店。登记成功并不等于
-  浏览器已安装，Edge 仍需运行、联网并接受相关策略。
-- Chrome 使用开发者模式加载 `swoop-extension` 文件夹。新包直接包含此目录；若扩展负载只有 CRX，新版引导会从 CRX3 包解压到用户数据目录后再打开该文件夹，不会提示安装 CRX。Firefox 正式版需要 Mozilla
-  签名的 XPI。构建生成的 XPI 本身不带 Mozilla 签名，不能宣称可在正式版中静默安装。
-- MSIX 将扩展同步到 `%APPDATA%\com.muffin.swoop\extension`，避免版本化 WindowsApps
-  路径在更新后失效。同版本重打包、文件丢失或复制中断也会修复。
-- 使用 `unvirtualizedResources` 让包外浏览器看到登记和负载。Windows 11 仅排除扩展目录、
-  Edge 的 ExtensionInstallForcelist 和 Chromium 扩展登记键；Windows 10 使用 desktop6
-  的注册表/AppData 非虚拟化回退。最低系统版本因此为 Windows 10 1903。
-  **提交 Partner Center 时需要说明该受限能力用于浏览器互操作，是否获批以商店审核为准。**
-- 排除位置不会随 MSIX 卸载自动清理，可用 `swoop-cli browsers uninstall` 移除扩展登记。
-
-机制参考：[MSIX flexible virtualization](https://learn.microsoft.com/en-us/windows/msix/desktop/flexible-virtualization)。
+- 商店版不申请 `unvirtualizedResources`，也不写包外注册表或目录：不登记 Edge 策略和
+  Chromium 外部扩展，首次启动不自动安装，扩展状态显示为未知。
+- 用户从「设置 → 集成」主动安装。Edge 打开官方扩展商店页，由用户确认安装。
+- 其他浏览器打开扩展管理页，并将安装文件复制到「下载」的 `Swoop/BrowserExtension` 目录。
+  Chrome 等通过开发者模式加载其中的 `swoop-extension` 文件夹。正式版 Firefox 需要 Mozilla 签名的 XPI。
+- 扩展由浏览器管理。卸载时在对应浏览器的扩展管理页移除，导出的安装文件可从「下载」中清理；
+  `swoop-cli browsers uninstall` 在商店版中只提示这一点。
 
 ## 内存验证
 
