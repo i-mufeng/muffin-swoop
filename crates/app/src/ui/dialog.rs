@@ -135,7 +135,8 @@ pub fn body_fixed<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// 弹窗里按 Enter 等于点主按钮，在 footer 里与主按钮一起判断：`primary_button(..).clicked() || enter_pressed(ui)`。
 /// 单行输入框按 Enter 会先交出焦点，所以能直接提交；焦点在多行输入框、按钮上或有下拉菜单展开时不触发。
-/// 多个弹窗叠放时只有最上层响应。
+/// 多个弹窗叠放时只有最上层响应。按住 Enter 的自动重复只被吞掉、不算按下：一次按键只点一次主按钮，
+/// 不会连着确认随后弹出的下一个窗口。
 pub fn enter_pressed(ui: &Ui) -> bool {
     let ctx = ui.ctx();
     if ctx.memory(|m| m.top_modal_layer()).is_some_and(|top| top != ui.layer_id())
@@ -144,7 +145,19 @@ pub fn enter_pressed(ui: &Ui) -> bool {
     {
         return false;
     }
-    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+    ctx.input_mut(|i| {
+        let mut pressed = false;
+        i.events.retain(|event| match event {
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat, modifiers, .. }
+                if modifiers.matches_logically(egui::Modifiers::NONE) =>
+            {
+                pressed |= !repeat;
+                false
+            }
+            _ => true,
+        });
+        pressed
+    })
 }
 
 /// 底部按钮区：上方一条分隔线，按钮右对齐。`add` 在右到左布局里执行，先加的在最右（主按钮先加）。
@@ -376,8 +389,13 @@ pub fn error(ui: &mut Ui, p: &Palette, text: &str) {
 mod tests {
     use egui::{Event, Key, Modifiers, RawInput};
 
-    fn enter() -> Event {
-        Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    fn enter_key(pressed: bool) -> Event {
+        Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    /// 按下并松开；只按不松的话 egui 会把下一次按下记成自动重复
+    fn enter() -> [Event; 2] {
+        [enter_key(true), enter_key(false)]
     }
 
     /// 画一个输入框和 footer 的 Enter 判断；`focus` 时本帧让输入框取得焦点
@@ -400,20 +418,39 @@ mod tests {
     fn enter_submits_from_single_line_fields_but_not_from_multiline_text() {
         let ctx = egui::Context::default();
         assert!(!frame(&ctx, vec![], false, false));
-        assert!(frame(&ctx, vec![enter()], false, false), "没有焦点时 Enter 即提交");
+        assert!(frame(&ctx, enter().into(), false, false), "没有焦点时 Enter 即提交");
         frame(&ctx, vec![], false, true);
-        assert!(frame(&ctx, vec![enter()], false, false), "单行输入框按 Enter 交出焦点后提交");
+        assert!(frame(&ctx, enter().into(), false, false), "单行输入框按 Enter 交出焦点后提交");
 
         let ctx = egui::Context::default();
         frame(&ctx, vec![], true, true);
-        assert!(!frame(&ctx, vec![enter()], true, false), "多行输入框里的 Enter 是换行");
+        assert!(!frame(&ctx, enter().into(), true, false), "多行输入框里的 Enter 是换行");
+    }
+
+    #[test]
+    fn held_enter_presses_the_primary_button_once() {
+        let ctx = egui::Context::default();
+        // 按住不放：第一下提交，之后几帧只有自动重复，不再算按下，也不留给别的控件
+        assert!(frame(&ctx, vec![enter_key(true), enter_key(true)], false, false));
+        for _ in 0..2 {
+            let mut leftover = true;
+            let mut output =
+                ctx.run_ui(RawInput { events: vec![enter_key(true), enter_key(true)], ..Default::default() }, |ui| {
+                    assert!(!super::enter_pressed(ui));
+                    leftover = ui.input(|i| i.key_pressed(Key::Enter));
+                });
+            output.textures_delta.clear();
+            assert!(!leftover, "自动重复的 Enter 被吞掉");
+        }
+        assert!(!frame(&ctx, vec![enter_key(false)], false, false));
+        assert!(frame(&ctx, enter().into(), false, false), "松开后再按一次照常提交");
     }
 
     #[test]
     fn only_the_topmost_modal_takes_enter() {
         let ctx = egui::Context::default();
         let mut hits = (false, false);
-        for events in [vec![], vec![], vec![enter()]] {
+        for events in [vec![], vec![], enter().into()] {
             let mut output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
                 let ctx = ui.ctx().clone();
                 hits.0 = egui::Modal::new(egui::Id::new("lower")).show(&ctx, |ui| super::enter_pressed(ui)).inner;

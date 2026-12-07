@@ -283,7 +283,7 @@ impl SwoopApp {
             ctx.data_mut(|d| d.insert_temp(pos_key, pos));
             Some(pos)
         });
-        let builder = super::popup::builder(swoop_i18n::tr!("下载完成"), size, pos);
+        let builder = completed_window_builder(size, pos);
         let mut action = None;
         let mut close_clicked = false;
         let mut close = super::popup::show(ctx, id, builder, &p, |ui| {
@@ -348,9 +348,20 @@ impl SwoopApp {
     }
 }
 
+/// 完成窗口由下载完成触发，不抢焦点：用户正在别的窗口打字或按着 Enter 时，按键不会落到「打开」上
+fn completed_window_builder(size: egui::Vec2, pos: Option<egui::Pos2>) -> egui::ViewportBuilder {
+    super::popup::builder(swoop_i18n::tr!("下载完成"), size, pos).with_active(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_window_appears_without_taking_focus() {
+        assert_eq!(completed_window_builder(egui::vec2(440.0, 170.0), None).active, Some(false));
+    }
+
     #[test]
     fn toggling_scanning_retains_visible_program_arguments_and_timeout() {
         let settings = CompletionSettings {
