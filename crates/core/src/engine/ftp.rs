@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::{Engine, Inner, TaskShared, record_of};
+use crate::auth::system_proxy::resolve_with as resolve_system_proxy;
 use crate::network::{NetworkPolicy, NetworkRuntime, retryable, wait_retry};
 use crate::probe::{ProbeInfo, file_name_from_url};
 use crate::segment::SegmentState;
@@ -329,7 +330,7 @@ fn manual_proxy(proxy: &crate::network::ProxyConfig) -> Result<FtpProxy> {
 /// 保留域名下的主机，不会出现在用户的代理排除列表里。
 const PROXY_PROBE: &str = "https://proxy-probe.invalid/";
 
-/// 用与 HTTP 相同的来源（环境变量、Windows Internet 选项、macOS 系统配置）解析静态系统代理。
+/// 与 HTTP 共用同一个系统代理解析（环境变量、Windows Internet 选项、macOS 系统配置）。
 /// FTP 只能走 CONNECT 隧道或 SOCKS5，因此按 HTTPS 目标的规则取代理；目标在排除列表中或
 /// 系统未配置代理时返回 None（直连）。代理地址里自带的账号只交给该代理。只配置了自动配置
 /// 脚本时无法判断目标该走哪条路，除本机回环地址外报错。
@@ -338,14 +339,14 @@ fn system_proxy(
     url: &Url,
     pac_configured: bool,
 ) -> Result<Option<(FtpProxy, Option<FtpProxyCredentials>)>> {
-    let host = url.host_str().ok_or_else(|| Error::InvalidNetwork("FTP 地址无效".into()))?;
+    let invalid = || Error::InvalidNetwork("FTP 地址无效".into());
+    let host = url.host_str().ok_or_else(invalid)?;
     let port = url.port().unwrap_or(if url.scheme() == "ftps" { 990 } else { 21 });
-    let target: http::Uri =
-        format!("https://{host}:{port}/").parse().map_err(|_| Error::InvalidNetwork("FTP 地址无效".into()))?;
-    let Some(intercept) = matcher.intercept(&target) else {
+    let target = Url::parse(&format!("https://{host}:{port}/")).map_err(|_| invalid())?;
+    let Some(system) = resolve_system_proxy(matcher, &target) else {
         // 匹配器不区分“没有静态代理”和“目标在排除列表里”：拿一个不会被排除的主机再问一次，
         // 有代理就说明本目标是用户明确排除的，直连。本机回环地址任何代理都到不了，也直连。
-        let excluded = PROXY_PROBE.parse().is_ok_and(|probe| matcher.intercept(&probe).is_some());
+        let excluded = Url::parse(PROXY_PROBE).is_ok_and(|probe| resolve_system_proxy(matcher, &probe).is_some());
         let loopback = match url.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -359,8 +360,8 @@ fn system_proxy(
         }
         return Ok(None);
     };
-    let uri = intercept.uri();
     let unsupported = || Error::InvalidNetwork("系统代理类型不支持 FTP，请为 FTP 选择直连或指定代理".into());
+    let uri: http::Uri = system.address.parse().map_err(|_| unsupported())?;
     let kind = uri.scheme_str().and_then(proxy_kind).ok_or_else(unsupported)?;
     let proxy = FtpProxy {
         kind,
@@ -369,9 +370,9 @@ fn system_proxy(
         // 排除规则已由系统代理匹配器对本任务的主机判定过。
         bypass_hosts: Vec::new(),
     };
-    let login = intercept
-        .raw_auth()
-        .map(|(username, password)| FtpProxyCredentials::new(username, password, FtpProxyAuth::Basic))
+    let login = system
+        .embedded
+        .map(|(username, password)| FtpProxyCredentials::new(username.as_str(), password.as_str(), FtpProxyAuth::Basic))
         .transpose()?;
     Ok(Some((proxy, login)))
 }
@@ -616,6 +617,15 @@ mod tests {
         let socks = Matcher::builder().all("socks5h://user:secret-pass@127.0.0.1").build();
         let (proxy, login) = system_proxy(&socks, &target(), false).unwrap().unwrap();
         assert_eq!((proxy.kind, proxy.port), (FtpProxyKind::Socks5Hostname, 1080));
+        assert!(login.is_some());
+
+        // HTTP 隧道代理地址里自带的账号同样交给该代理，地址本身不带账号。
+        let tunnel = Matcher::builder().https("http://user:secret-pass@proxy.example.test:3128").build();
+        let (proxy, login) = system_proxy(&tunnel, &target(), false).unwrap().unwrap();
+        assert_eq!(
+            (proxy.kind, proxy.host.as_str(), proxy.port),
+            (FtpProxyKind::HttpTunnel, "proxy.example.test", 3128)
+        );
         assert!(login.is_some());
     }
 

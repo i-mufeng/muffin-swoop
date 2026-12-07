@@ -13,7 +13,7 @@ use crate::{Error, Result};
 
 mod http;
 pub(crate) mod proxy;
-mod system_proxy;
+pub(crate) mod system_proxy;
 pub(crate) mod transport;
 pub use http::{HttpResponse, ProxyHttpClient};
 pub use proxy::{ProxyAuthRule, ProxyAuthScheme, ProxyCredentials};

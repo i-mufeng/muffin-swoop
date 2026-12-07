@@ -22,7 +22,7 @@ pub(crate) fn resolve(url: &Url) -> Option<SystemProxy> {
     resolve_with(&Matcher::from_system(), url)
 }
 
-fn resolve_with(matcher: &Matcher, url: &Url) -> Option<SystemProxy> {
+pub(crate) fn resolve_with(matcher: &Matcher, url: &Url) -> Option<SystemProxy> {
     let intercept = matcher.intercept(&url.as_str().parse().ok()?)?;
     let address = intercept.uri().to_string().trim_end_matches('/').to_owned();
     let embedded = match (intercept.basic_auth(), intercept.raw_auth()) {
