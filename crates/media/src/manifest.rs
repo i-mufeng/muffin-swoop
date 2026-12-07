@@ -39,6 +39,8 @@ pub(crate) type Variables = HashMap<String, String>;
 /// Returns the playlist without its EXT-X-DEFINE tags and with every
 /// `{$NAME}` reference replaced, plus the variables this playlist defines.
 /// Substitution is not recursive; callers validate the resulting text.
+/// `limit` bounds both the output and the combined size of the variable
+/// values, so definitions that double each other cannot exhaust memory.
 pub(crate) fn substitute_variables(
     text: &str,
     base: &Url,
@@ -46,11 +48,12 @@ pub(crate) fn substitute_variables(
     limit: usize,
 ) -> Result<(String, Variables), MediaError> {
     let mut variables = Variables::new();
+    let mut defined = 0usize;
     let mut output = String::with_capacity(text.len());
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(raw) = trimmed.strip_prefix("#EXT-X-DEFINE:") {
-            let raw = expand(raw, &variables)?;
+            let raw = expand(raw, &variables, limit.saturating_sub(defined))?;
             let attrs = attributes(&raw)?;
             let get = |key| attrs.iter().find(|(name, _)| *name == key).map(|(_, value)| *value);
             let (name, value) = match (get("NAME"), get("IMPORT"), get("QUERYPARAM")) {
@@ -70,6 +73,10 @@ pub(crate) fn substitute_variables(
                 }
                 _ => return Err(MediaError::InvalidManifest),
             };
+            defined = defined.saturating_add(value.len());
+            if defined > limit {
+                return Err(MediaError::ManifestLimit);
+            }
             if name.is_empty()
                 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                 || variables.len() >= 256
@@ -80,7 +87,7 @@ pub(crate) fn substitute_variables(
             continue;
         }
         if trimmed.contains("{$") && (!trimmed.starts_with('#') || trimmed.starts_with("#EXT")) {
-            output.push_str(&expand(trimmed, &variables)?);
+            output.push_str(&expand(trimmed, &variables, limit.saturating_sub(output.len()))?);
         } else {
             output.push_str(line);
         }
@@ -92,8 +99,17 @@ pub(crate) fn substitute_variables(
     Ok((output, variables))
 }
 
-fn expand(line: &str, variables: &Variables) -> Result<String, MediaError> {
-    let mut result = String::with_capacity(line.len());
+/// Replaces `{$NAME}` references; fails with `ManifestLimit` before the
+/// result grows past `budget` bytes.
+fn expand(line: &str, variables: &Variables, budget: usize) -> Result<String, MediaError> {
+    fn push(result: &mut String, piece: &str, budget: usize) -> Result<(), MediaError> {
+        if result.len().saturating_add(piece.len()) > budget {
+            return Err(MediaError::ManifestLimit);
+        }
+        result.push_str(piece);
+        Ok(())
+    }
+    let mut result = String::with_capacity(line.len().min(budget));
     let mut remaining = line;
     while let Some(index) = remaining.find("{$") {
         let after = &remaining[index + 2..];
@@ -102,15 +118,15 @@ fn expand(line: &str, variables: &Variables) -> Result<String, MediaError> {
         });
         let Some(name) = name else {
             // Not a variable reference; keep the text for normal URL validation.
-            result.push_str(&remaining[..index + 2]);
+            push(&mut result, &remaining[..index + 2], budget)?;
             remaining = after;
             continue;
         };
-        result.push_str(&remaining[..index]);
-        result.push_str(variables.get(name).ok_or(MediaError::InvalidManifest)?);
+        push(&mut result, &remaining[..index], budget)?;
+        push(&mut result, variables.get(name).ok_or(MediaError::InvalidManifest)?, budget)?;
         remaining = &after[name.len() + 1..];
     }
-    result.push_str(remaining);
+    push(&mut result, remaining, budget)?;
     Ok(result)
 }
 
@@ -637,6 +653,40 @@ mod tests {
             Err(MediaError::InvalidUrl)
         ));
         assert!(parse_hls(&plain.replace("segment.ts", "file:///private/segment.ts"), &base()).is_err());
+    }
+
+    #[test]
+    fn variable_expansion_stays_within_the_manifest_limit() {
+        let limit = 64 * 1024;
+        // Each definition doubles the previous one: 2^40 bytes from a few KB.
+        let mut text = String::from("#EXTM3U\n#EXT-X-DEFINE:NAME=\"v0\",VALUE=\"x\"\n");
+        for index in 1..=40 {
+            text.push_str(&format!("#EXT-X-DEFINE:NAME=\"v{index}\",VALUE=\"{{$v{}}}{{$v{}}}\"\n", index - 1, index - 1));
+        }
+        assert!(text.len() < limit);
+        assert!(matches!(
+            substitute_variables(&text, &base(), &Variables::new(), limit),
+            Err(MediaError::ManifestLimit)
+        ));
+        // Values that each fit can still not be repeated past the limit on one line.
+        let mut text = format!("#EXTM3U\n#EXT-X-DEFINE:NAME=\"big\",VALUE=\"{}\"\n#EXTINF:1,\n", "x".repeat(limit / 2));
+        text.push_str(&"{$big}".repeat(1000));
+        assert!(matches!(
+            substitute_variables(&text, &base(), &Variables::new(), limit),
+            Err(MediaError::ManifestLimit)
+        ));
+        // Imported values count toward the same budget.
+        let imports = Variables::from([("big".to_owned(), "x".repeat(limit))]);
+        let text = "#EXTM3U\n#EXT-X-DEFINE:IMPORT=\"big\"\n#EXT-X-DEFINE:NAME=\"more\",VALUE=\"{$big}\"\n";
+        assert!(matches!(substitute_variables(text, &base(), &imports, limit), Err(MediaError::ManifestLimit)));
+        let (output, _) = substitute_variables(
+            "#EXTM3U\n#EXT-X-DEFINE:NAME=\"a\",VALUE=\"seg\"\n#EXTINF:1,\n{$a}-{$a}.ts\n",
+            &base(),
+            &Variables::new(),
+            limit,
+        )
+        .unwrap();
+        assert_eq!(output, "#EXTM3U\n#EXTINF:1,\nseg-seg.ts\n");
     }
 
     #[test]
