@@ -8,7 +8,7 @@ mod sitemap;
 mod srcset;
 mod text_encoding;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -343,6 +343,10 @@ pub struct Grabber {
     index: HashMap<String, usize>,
     /// Pending entries ordered by (`rank`, position); rebuilt when a run starts.
     frontier: BTreeSet<(u32, usize)>,
+    /// Saved entries whose links are read (again) before the run goes on: every
+    /// saved text entry when a run starts, and a saved entry once a link names
+    /// it a sitemap or manifest.
+    reread: VecDeque<usize>,
     persisted: Option<Instant>,
     published: Option<Instant>,
     proxy: UpstreamProxy,
@@ -355,6 +359,7 @@ impl Grabber {
             updates,
             index,
             frontier: BTreeSet::new(),
+            reread: VecDeque::new(),
             persisted: None,
             published: None,
             proxy: UpstreamProxy::default(),
@@ -640,22 +645,18 @@ impl Grabber {
         }
         self.state.skipped_links = 0;
         self.state.page_limit_reached = false;
+        // Seeded first, so a saved file the sitemaps name is read as one below.
+        if context.config.capture.sitemaps && !cancel.is_cancelled() {
+            self.seed_sitemaps(&context).await;
+        }
         // 从已完成 HTML/CSS 重建链接，以便提高预算后继续，无需重复下载。
-        let completed = (0..self.state.pages.len())
+        self.reread = (0..self.state.pages.len())
             .filter(|&index| {
                 let page = &self.state.pages[index];
                 page.state == PageState::Downloaded && is_text_resource(page)
             })
-            .collect::<Vec<_>>();
-        for index in completed {
-            if cancel.is_cancelled() {
-                break;
-            }
-            self.read_saved(index, &context)?;
-        }
-        if context.config.capture.sitemaps && !cancel.is_cancelled() {
-            self.seed_sitemaps(&context).await;
-        }
+            .collect();
+        self.read_queued(&context, &cancel)?;
         self.state.status = ProjectStatus::Running;
         self.save()?;
         self.frontier = self
@@ -690,7 +691,10 @@ impl Grabber {
             let (index, result) = result.map_err(|error| Error::Project(format!("抓取任务中断：{error}")))?;
             in_flight.remove(&index);
             match result {
-                Ok(fetched) => self.accept(index, fetched, &context)?,
+                Ok(fetched) => {
+                    self.accept(index, fetched, &context)?;
+                    self.read_queued(&context, &cancel)?;
+                }
                 Err(FetchError::Cancelled) => {}
                 Err(FetchError::Denied(error)) => self.state.pages[index].state = PageState::Skipped(error),
                 // A sitemap the site does not offer (often the guessed /sitemap.xml) is not a failure.
@@ -749,6 +753,18 @@ impl Grabber {
             page.encoding = Some(encoding.clone());
             if let Err(error) = self.discover(&text, &fetched.url, depth, kind, &encoding, context) {
                 self.state.pages[index].state = PageState::Failed(error.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the entries in `reread`, and those that reading them queues.
+    fn read_queued(&mut self, context: &Context, cancel: &CancellationToken) -> Result<()> {
+        while !cancel.is_cancelled()
+            && let Some(index) = self.reread.pop_front()
+        {
+            if self.state.pages[index].state == PageState::Downloaded {
+                self.read_saved(index, context)?;
             }
         }
         Ok(())
@@ -837,12 +853,16 @@ impl Grabber {
             }
             if let Some(&index) = self.index.get(url.as_str()) {
                 let page = &mut self.state.pages[index];
-                let queued = rank(page);
+                let (queued, kind) = (rank(page), (page.manifest, page.sitemap));
                 page.depth = page.depth.min(depth);
                 page.manifest |= link.manifest;
                 page.sitemap |= link.sitemap;
                 if rank(page) != queued && self.frontier.remove(&(queued, index)) {
                     self.frontier.insert((rank(page), index));
+                }
+                // A saved file now named a sitemap or manifest is read as one.
+                if page.state == PageState::Downloaded && (page.manifest, page.sitemap) != kind {
+                    self.reread.push_back(index);
                 }
                 if page.referrer_encoding.is_none() && page.state == PageState::Pending {
                     page.referrer_encoding = referrer.map(str::to_owned);

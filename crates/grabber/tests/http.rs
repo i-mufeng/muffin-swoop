@@ -1433,6 +1433,47 @@ async fn sitemap_pages_leave_room_for_the_start_page_resources() {
 }
 
 #[tokio::test]
+async fn saved_files_named_sitemaps_are_read_in_the_same_run() {
+    let index = b"<sitemapindex><sitemap><loc>/maps/child.xml</loc></sitemap></sitemapindex>";
+    let routes = |home: &str| {
+        HashMap::from([
+            ("/".into(), Reply::html(home)),
+            ("/sitemap.xml".into(), Reply::data("application/xml", index)),
+            (
+                "/maps/child.xml".into(),
+                Reply::data("application/xml", b"<urlset><url><loc>/orphan</loc></url></urlset>"),
+            ),
+            ("/orphan".into(), Reply::html("<p>orphan")),
+        ])
+    };
+    // Turned on for a project that already saved both files through ordinary links.
+    let server = serve(routes(r#"<a href="/sitemap.xml">map</a><a href="/maps/child.xml">child</a>"#)).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(&server, root.path());
+    let mut project = Grabber::create(cfg.clone()).unwrap();
+    let result = project.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(page(&result, "/maps/child.xml").state, PageState::Downloaded);
+    assert!(!result.pages.iter().any(|page| page.url.ends_with("/orphan")));
+    cfg.capture.sitemaps = true;
+    project.update_config(cfg).unwrap();
+    let result = project.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(result.status, ProjectStatus::Complete);
+    assert_eq!(page(&result, "/orphan").state, PageState::Downloaded);
+    assert!(page(&result, "/sitemap.xml").sitemap && page(&result, "/maps/child.xml").sitemap);
+
+    // A file saved earlier in the same run and then listed by a sitemap index.
+    let server = serve(routes(r#"<img src="/maps/child.xml">"#)).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(&server, root.path());
+    cfg.capture.sitemaps = true;
+    let result = Grabber::create(cfg).unwrap().run(CancellationToken::new()).await.unwrap();
+    assert_eq!(result.status, ProjectStatus::Complete);
+    assert_eq!(page(&result, "/orphan").state, PageState::Downloaded);
+    let child = paths(&server).iter().filter(|path| path.as_str() == "/maps/child.xml").count();
+    assert_eq!(child, 1, "the saved file is read, not fetched again");
+}
+
+#[tokio::test]
 async fn rendered_snapshots_cannot_replace_sitemaps() {
     let server = serve(HashMap::from([
         ("/".into(), Reply::html("<p>home")),
