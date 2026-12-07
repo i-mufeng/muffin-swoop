@@ -48,6 +48,25 @@ fn tokens(value: &str) -> impl Iterator<Item = &str> {
 
 impl CategoryRule {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_stored()?;
+        // 只接受子目录或完整路径：Windows 上 `D:x`、`\x` 会相对于某个盘的当前目录解析，`:`、`"` 不能出现在文件名里
+        let trimmed = self.directory.trim();
+        let directory = Path::new(trimmed);
+        let prefix = match directory.components().next() {
+            Some(Component::Prefix(prefix)) => prefix.as_os_str().len(),
+            _ => 0,
+        };
+        if (!directory.is_absolute() && (prefix > 0 || directory.has_root()))
+            || (cfg!(windows) && trimmed[prefix..].contains([':', '"']))
+        {
+            return Err(swoop_i18n::tr!("保存目录需要填写子目录或完整路径").into());
+        }
+        Ok(())
+    }
+
+    /// 读取已保存规则时的检查，不含后来才加的目录写法限制：早先保存的 `\Media`、`D:Video`
+    /// 照原样读出并继续生效，编辑后再次保存时才要求改成子目录或完整路径。
+    fn validate_stored(&self) -> Result<(), String> {
         if self.name.trim().is_empty() || self.name.chars().count() > 40 {
             return Err(swoop_i18n::tr!("分类名称需要 1–40 个字符").into());
         }
@@ -74,17 +93,6 @@ impl CategoryRule {
             || self.directory.contains(['<', '>', '|', '?', '*'])
         {
             return Err(swoop_i18n::tr!("保存目录无效，不能含 .. 或通配符").into());
-        }
-        // 只接受子目录或完整路径：Windows 上 `D:x`、`\x` 会相对于某个盘的当前目录解析，`:`、`"` 不能出现在文件名里
-        let trimmed = self.directory.trim();
-        let prefix = match directory.components().next() {
-            Some(Component::Prefix(prefix)) => prefix.as_os_str().len(),
-            _ => 0,
-        };
-        if (!directory.is_absolute() && (prefix > 0 || directory.has_root()))
-            || (cfg!(windows) && trimmed[prefix..].contains([':', '"']))
-        {
-            return Err(swoop_i18n::tr!("保存目录需要填写子目录或完整路径").into());
         }
         Ok(())
     }
@@ -120,12 +128,15 @@ fn canonical_domain(input: &str) -> Result<(String, bool), String> {
 
 impl Categories {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_rules(CategoryRule::validate)
+    }
+    fn validate_rules(&self, check: impl Fn(&CategoryRule) -> Result<(), String>) -> Result<(), String> {
         if self.rules.len() > 100 {
             return Err(swoop_i18n::tr!("最多支持 100 个分类").into());
         }
         let mut names = std::collections::HashSet::new();
         for rule in &self.rules {
-            rule.validate()?;
+            check(rule)?;
             if !names.insert(rule.name.trim().to_lowercase()) {
                 return Err(swoop_i18n::tr!("分类名称不能重复").into());
             }
@@ -138,7 +149,7 @@ impl Categories {
             .ok()
             .flatten()
             .and_then(|json| serde_json::from_str::<Self>(&json).ok())
-            .filter(|value| value.validate().is_ok())
+            .filter(|value| value.validate_rules(CategoryRule::validate_stored).is_ok())
             .unwrap_or_default()
     }
     pub fn save(&self, store: &Store) -> Result<(), String> {
@@ -286,6 +297,24 @@ mod tests {
         rules.rules[0].directory = "safe".into();
         rules.rules[0].domains = "good.test@bad.test".into();
         assert!(rules.validate().is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn rules_saved_before_the_directory_check_still_load_and_route() {
+        let store = Store::in_memory().unwrap();
+        let mut rules = Categories { enabled: true, ..Default::default() };
+        rules.rules[3].directory = r"\Downloads\Video".into();
+        rules.rules[4].directory = "D:Music".into();
+        store.set_setting("categories", &serde_json::to_string(&rules).unwrap()).unwrap();
+
+        let loaded = Categories::load(&store);
+        assert_eq!(loaded, rules, "旧写法的目录不能让整份配置回到默认值");
+        assert_eq!(
+            loaded.target(Path::new(r"C:\base"), "https://a.test/clip.mp4", None),
+            PathBuf::from(r"C:\Downloads\Video")
+        );
+        assert!(loaded.save(&store).is_err(), "再次保存前要求改成子目录或完整路径");
+        assert_eq!(Categories::load(&store), rules, "保存被拒绝时原配置还在");
     }
     #[test]
     fn fresh_install_enables_categories_and_creates_folders() {
