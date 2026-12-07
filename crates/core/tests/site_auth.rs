@@ -277,15 +277,23 @@ async fn sqlite_failure_preserves_rules_and_cleans_prepared_vault_secret() {
     let mut site = rule("http://localhost:12345", HttpAuthScheme::Digest, CredentialStorage::System);
     engine.set_site_auth(site.clone(), Some(AuthSecret::new("old-private-value".into()).unwrap())).unwrap();
     let before = store.get_setting("site_auth_rules").unwrap();
+    let saved_keys: Vec<String> = vault.0.lock().unwrap().keys().cloned().collect();
+    assert_eq!(saved_keys.len(), 1);
     let connection = rusqlite::Connection::open(&db).unwrap();
     connection
         .execute_batch(
-            "CREATE TRIGGER reject_auth BEFORE UPDATE ON settings BEGIN SELECT RAISE(FAIL, 'test reject'); END;",
+            // Only the rules row is rejected: the new password must reach the vault first, so
+            // that the failed save has something to take back.
+            "CREATE TRIGGER reject_auth BEFORE UPDATE ON settings WHEN NEW.key = 'site_auth_rules'
+             BEGIN SELECT RAISE(FAIL, 'test reject'); END;",
         )
         .unwrap();
     site.username = "changed-user".into();
     assert!(engine.set_site_auth(site, Some(AuthSecret::new("new-private-value".into()).unwrap())).is_err());
     assert_eq!(store.get_setting("site_auth_rules").unwrap(), before);
     assert_eq!(engine.site_auth_rules()[0].username, "user");
-    assert_eq!(vault.0.lock().unwrap().len(), 1);
+    let issued: Vec<String> =
+        serde_json::from_str(&store.get_setting("credential_refs_issued").unwrap().unwrap()).unwrap();
+    assert_eq!(issued.len(), 2, "the rejected save got as far as writing its password");
+    assert_eq!(vault.0.lock().unwrap().keys().cloned().collect::<Vec<_>>(), saved_keys);
 }

@@ -275,10 +275,15 @@ async fn failed_database_commit_preserves_network_and_removes_prepared_secret() 
     engine.set_credential_vault(vault.clone());
     engine.save_network_policy(server.policy("basic", CredentialStorage::System), secret("old-secret-marker")).unwrap();
     let before = engine.network_policy();
+    let saved_keys: Vec<String> = vault.0.lock().unwrap().keys().cloned().collect();
+    assert_eq!(saved_keys.len(), 1);
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute_batch(
-            "CREATE TRIGGER reject_proxy BEFORE UPDATE ON settings BEGIN SELECT RAISE(FAIL, 'test reject'); END;",
+            // Only the policy row is rejected: the new password must reach the vault first, so
+            // that the failed save has something to take back.
+            "CREATE TRIGGER reject_proxy BEFORE UPDATE ON settings WHEN NEW.key = 'network_policy'
+             BEGIN SELECT RAISE(FAIL, 'test reject'); END;",
         )
         .unwrap();
     assert!(
@@ -287,7 +292,10 @@ async fn failed_database_commit_preserves_network_and_removes_prepared_secret() 
             .is_err()
     );
     assert_eq!(engine.network_policy(), before);
-    assert_eq!(vault.0.lock().unwrap().len(), 1);
+    let issued: Vec<String> =
+        serde_json::from_str(&store.get_setting("credential_refs_issued").unwrap().unwrap()).unwrap();
+    assert_eq!(issued.len(), 2, "the rejected save got as far as writing its password");
+    assert_eq!(vault.0.lock().unwrap().keys().cloned().collect::<Vec<_>>(), saved_keys);
     let json = store.get_setting("network_policy").unwrap().unwrap();
     assert_eq!(serde_json::from_str::<NetworkPolicy>(&json).unwrap(), before);
     assert!(!json.contains("secret-marker"));
