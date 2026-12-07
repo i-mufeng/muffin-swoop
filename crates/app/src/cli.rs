@@ -2,10 +2,8 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use swoop_i18n::Language;
-
-use crate::browsers;
 use crate::instance::{self, Command, ConflictAction, RequestHeaders};
+use crate::{browsers, locale};
 
 /// Recognised only before the subcommand; afterwards every token belongs to the subcommand,
 /// so an option value that happens to read `--json` is never swallowed.
@@ -91,46 +89,10 @@ enum Invocation {
     Request { data: PathBuf, command: Command },
 }
 
-/// `--lang` and SWOOP_LANG: the stored language names and their short forms.
-fn parse_language(value: &str) -> Option<Language> {
-    match value.to_ascii_lowercase().as_str() {
-        "zh-cn" | "zh" => Some(Language::Chinese),
-        "en-us" | "en" => Some(Language::English),
-        _ => None,
-    }
-}
-
-/// The command line never opens the database, so the desktop's language setting is out of
-/// reach: SWOOP_LANG decides, then the operating system's display language.
-pub fn preferred_language() -> Language {
-    std::env::var("SWOOP_LANG").ok().and_then(|value| parse_language(&value)).unwrap_or_else(system_language)
-}
-
-#[cfg(windows)]
-fn system_language() -> Language {
-    // Primary language identifier of the user's display language; LANG_CHINESE is 0x04.
-    if unsafe { GetUserDefaultUILanguage() } & 0x3ff == 0x04 { Language::Chinese } else { Language::English }
-}
-
-#[cfg(not(windows))]
-fn system_language() -> Language {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .into_iter()
-        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()));
-    match locale.as_deref().map(|locale| locale.split(['.', '@']).next().unwrap_or_default().to_ascii_lowercase()) {
-        // Unset or the "C" locale says nothing about the user: keep the application default.
-        None => Language::default(),
-        Some(locale) if matches!(locale.as_str(), "c" | "posix") => Language::default(),
-        Some(locale) if locale.starts_with("zh") => Language::Chinese,
-        Some(_) => Language::English,
-    }
-}
-
-// Win32_Globalization is not among this crate's windows-sys features; both are kernel32 exports.
+// Win32_Globalization is not among this crate's windows-sys features; this is a kernel32 export.
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetUserDefaultUILanguage() -> u16;
     fn WideCharToMultiByte(
         code_page: u32,
         flags: u32,
@@ -222,7 +184,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
         } else if arg == "--lang" {
             let value = text(rest.next().ok_or(swoop_i18n::tr!("--lang 需要 zh-CN 或 en-US"))?)?;
             // Applies at once so that every later message, errors included, uses it.
-            swoop_i18n::set_language(parse_language(&value).ok_or(swoop_i18n::tr!("--lang 需要 zh-CN 或 en-US"))?);
+            swoop_i18n::set_language(locale::parse(&value).ok_or(swoop_i18n::tr!("--lang 需要 zh-CN 或 en-US"))?);
         } else {
             break text(arg)?;
         }
@@ -464,7 +426,8 @@ fn number<T: std::str::FromStr>(value: Option<OsString>) -> Result<Option<T>, St
 }
 
 pub fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
-    swoop_i18n::set_language(preferred_language());
+    // The command line never opens the database, so the desktop's language setting is out of reach.
+    swoop_i18n::set_language(locale::preferred_language());
     let invocation = match parse(args) {
         Ok(invocation) => invocation,
         Err(error) => {
@@ -738,14 +701,6 @@ mod tests {
         }
         for values in [vec!["--data-dir"], vec!["--data-dir", ""], vec!["--lang"], vec!["--lang", "fr-FR"]] {
             assert!(parse(args(&values)).is_err(), "{values:?}");
-        }
-        for (value, language) in [
-            ("zh-CN", Language::Chinese),
-            ("zh", Language::Chinese),
-            ("en-US", Language::English),
-            ("EN", Language::English),
-        ] {
-            assert_eq!(parse_language(value), Some(language));
         }
     }
     #[test]

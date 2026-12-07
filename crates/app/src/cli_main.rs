@@ -5,6 +5,8 @@ mod browsers;
 mod cli;
 #[allow(dead_code)] // The GUI owns the server half; this binary only uses its client.
 mod instance;
+#[allow(dead_code)] // The command line never opens the database, so it has no saved language to read.
+mod locale;
 
 fn main() -> std::process::ExitCode {
     cli::attach_parent_console();

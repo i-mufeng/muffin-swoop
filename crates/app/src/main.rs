@@ -103,7 +103,7 @@ fn main() -> eframe::Result {
         .init();
 
     // 界面语言存在数据库里；打开数据库之前的失败提示先按 SWOOP_LANG / 系统语言显示，系统语言与新装时的判断一致。
-    swoop_i18n::set_language(locale::env_language().unwrap_or_else(locale::system_language));
+    swoop_i18n::set_language(locale::preferred_language());
     let data = instance::data_dir();
     let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build() {
         Ok(rt) => rt,
