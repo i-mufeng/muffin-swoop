@@ -540,6 +540,8 @@ impl SwoopApp {
                 BridgeEvent::AskWithdrawn { token, reason } => {
                     if self.add_dialog.withdraw_from_browser(token) {
                         self.toasts.push_info(swoop_i18n::tr!("已交还浏览器下载"), reason);
+                        // 草稿可能随之关闭，同一批里的下一次询问又会打开新草稿
+                        self.retain_browse();
                     }
                 }
                 BridgeEvent::Media { source, auth } => {
@@ -548,6 +550,17 @@ impl SwoopApp {
                 }
             }
         }
+    }
+
+    /// 「浏览」的选择结果只交给仍开着的发起弹窗；弹窗关掉后作废，不写进之后的新草稿
+    fn retain_browse(&mut self) {
+        use crate::ui::browse::Field;
+        let (add, settings, completion) = (self.add_dialog.open, self.show_settings, self.completion_editor.is_some());
+        self.browse.retain(|field| match field {
+            Field::AddDir => add,
+            Field::DefaultDir => settings,
+            Field::Scanner => completion,
+        });
     }
 
     /// 菜单栏菜单的命令；窗口隐藏时也在 logic 里执行
@@ -837,6 +850,8 @@ impl eframe::App for SwoopApp {
             self.tasks.extend(crate::demo::tasks(&self.default_dir));
         }
         self.view.snapshot_changed();
+        // 要赶在本帧任何入口重新打开弹窗之前，看到上一帧 ui 里的关闭
+        self.retain_browse();
         self.poll_tray(ctx);
         self.poll_task_transfers(ctx);
         self.poll_import(ctx);

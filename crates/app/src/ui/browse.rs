@@ -17,12 +17,30 @@ pub enum Field {
 
 #[derive(Default)]
 pub struct Browse {
-    pending: Option<(Field, mpsc::Receiver<Option<PathBuf>>)>,
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    field: Field,
+    rx: mpsc::Receiver<Option<PathBuf>>,
+    /// 发起的输入框已随弹窗关闭：结果到了直接丢弃，不写进之后的新草稿
+    abandoned: bool,
 }
 
 impl Browse {
+    /// 系统选择对话框开着时为 true（同一时间只开一个）
     pub fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// 每帧调用：`open` 说明各输入框所在的弹窗是否还开着。发起的弹窗关掉后请求作废，
+    /// 系统对话框关闭时把它清掉，浏览按钮随即恢复可用
+    pub fn retain(&mut self, open: impl Fn(Field) -> bool) {
+        let Some(pending) = &mut self.pending else { return };
+        pending.abandoned |= !open(pending.field);
+        if pending.abandoned && !matches!(pending.rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            self.pending = None;
+        }
     }
 
     /// 选目录；`start` 是当前填的路径，存在时对话框从那里打开
@@ -57,18 +75,18 @@ impl Browse {
             ctx.request_repaint();
         });
         match spawned {
-            Ok(_) => self.pending = Some((field, rx)),
+            Ok(_) => self.pending = Some(Pending { field, rx, abandoned: false }),
             Err(error) => tracing::warn!(%error, "无法打开选择对话框"),
         }
     }
 
-    /// 取回 `field` 的选择结果；用户取消或别的输入框的请求返回 None
+    /// 取回 `field` 的选择结果；用户取消、别的输入框的请求或已作废的请求返回 None
     pub fn take(&mut self, field: Field) -> Option<PathBuf> {
-        let (owner, rx) = self.pending.as_ref()?;
-        if *owner != field {
+        let pending = self.pending.as_ref()?;
+        if pending.field != field || pending.abandoned {
             return None;
         }
-        let picked = match rx.try_recv() {
+        let picked = match pending.rx.try_recv() {
             Ok(picked) => picked,
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => None,
@@ -91,4 +109,49 @@ pub fn button(ui: &mut Ui, p: &Palette, browse: &Browse, folder: bool) -> Respon
 /// 留给浏览按钮的宽度（按钮 28 加间距）
 pub fn button_width(ui: &Ui) -> f32 {
     28.0 + ui.spacing().item_spacing.x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 模拟一个已打开的系统对话框；返回的发送端代表用户在对话框里的选择
+    fn pending(field: Field) -> (Browse, mpsc::Sender<Option<PathBuf>>) {
+        let (tx, rx) = mpsc::channel();
+        (Browse { pending: Some(Pending { field, rx, abandoned: false }) }, tx)
+    }
+
+    #[test]
+    fn picks_reach_the_field_that_asked_while_its_dialog_is_open() {
+        let (mut browse, tx) = pending(Field::AddDir);
+        browse.retain(|_| true);
+        assert_eq!(browse.take(Field::AddDir), None);
+        tx.send(Some(PathBuf::from("/picked"))).unwrap();
+        browse.retain(|_| true);
+        assert_eq!(browse.take(Field::DefaultDir), None, "别的输入框拿不到");
+        assert_eq!(browse.take(Field::AddDir), Some(PathBuf::from("/picked")));
+        assert!(!browse.busy());
+    }
+
+    #[test]
+    fn closing_the_asking_dialog_discards_the_pick_and_frees_the_buttons() {
+        let (mut browse, tx) = pending(Field::AddDir);
+        // 新建窗口关了，系统对话框还开着：按钮仍禁用，同一时间只开一个对话框
+        browse.retain(|field| field != Field::AddDir);
+        assert!(browse.busy());
+        // 新建窗口再次打开后，作废请求的结果不会写进新草稿
+        tx.send(Some(PathBuf::from("/stale"))).unwrap();
+        assert_eq!(browse.take(Field::AddDir), None);
+        browse.retain(|_| true);
+        assert!(!browse.busy(), "对话框关闭后其它浏览按钮恢复可用");
+        assert_eq!(browse.take(Field::AddDir), None);
+    }
+
+    #[test]
+    fn a_dialog_thread_that_died_does_not_keep_the_buttons_disabled() {
+        let (mut browse, tx) = pending(Field::Scanner);
+        drop(tx);
+        browse.retain(|field| field != Field::Scanner);
+        assert!(!browse.busy());
+    }
 }
