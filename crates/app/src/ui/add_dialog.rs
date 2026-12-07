@@ -14,6 +14,9 @@ pub struct AddDialog {
     pub dir: String,
     pub error: Option<String>,
     want_focus: bool,
+    /// aria2 RPC 调用在等用户确认；只含一个链接，提交时复用 `rpc_probe`
+    rpc_reply: Option<tokio::sync::oneshot::Sender<TaskId>>,
+    rpc_probe: Option<swoop_core::ProbeInfo>,
     /// 浏览器交来的链接各自携带的请求头（Cookie 等），只对完全相同的 URL 生效，不会带给手输的其它链接
     browser_headers: HashMap<String, Vec<(String, String)>>,
     browser_names: HashMap<String, String>,
@@ -112,6 +115,8 @@ impl AddDialog {
             dir: dir.display().to_string(),
             error: None,
             want_focus: false,
+            rpc_reply: None,
+            rpc_probe: None,
             browser_headers: HashMap::new(),
             browser_names: HashMap::new(),
             browser_note: None,
@@ -127,6 +132,24 @@ impl AddDialog {
             pos: None,
             raise: false,
         }
+    }
+
+    pub(crate) fn from_rpc(ask: crate::bridge::RpcAsk) -> Self {
+        let options = ask.options;
+        let mut draft = Self::new(&options.dir);
+        let file_name = options.file_name.unwrap_or_default();
+        let size = ask.probe.size.map(|size| format!(" · {}", super::format::bytes(size))).unwrap_or_default();
+        draft.browser_note = Some(swoop_i18n::trf!("来自 aria2 RPC：{file_name}{size}"));
+        draft.browser_names.insert(options.url.clone(), file_name);
+        draft.browser_headers.insert(options.url.clone(), options.headers);
+        draft.open_with(Some(options.url));
+        draft.rpc_reply = Some(ask.reply);
+        draft.rpc_probe = Some(ask.probe);
+        draft
+    }
+
+    fn urls(&self, limit: usize) -> Result<Vec<String>, String> {
+        if self.rpc_reply.is_some() { Ok(vec![self.text.clone()]) } else { crate::batch::parse(&self.text, limit) }
     }
 
     /// 询问模式：浏览器交来下载，Swoop 开始探测前就弹出对话框，预填链接并记住它的请求头
@@ -197,6 +220,8 @@ impl AddDialog {
         self.text.clear();
         self.preview = None;
         self.error = None;
+        self.rpc_reply = None;
+        self.rpc_probe = None;
         self.browser_headers.clear();
         self.browser_names.clear();
         self.browser_note = None;
@@ -343,6 +368,24 @@ impl SwoopApp {
     }
 
     pub fn add_dialog_ui(&mut self, ctx: &egui::Context) {
+        // 每个 RPC 调用单独确认，以便相同链接也能使用不同的请求头、文件名和目录。
+        self.rpc_dialogs.retain(|draft| draft.rpc_reply.as_ref().is_none_or(|reply| !reply.is_closed()));
+        if !self.add_dialog.open
+            && !self.add_dialog.shrinking()
+            && let Some(mut draft) = self.rpc_dialogs.pop_front()
+        {
+            std::mem::swap(&mut draft, &mut self.add_dialog);
+            self.draw_add_dialog(ctx);
+            std::mem::swap(&mut draft, &mut self.add_dialog);
+            if draft.open || draft.shrinking() {
+                self.rpc_dialogs.push_front(draft);
+            }
+        } else {
+            self.draw_add_dialog(ctx);
+        }
+    }
+
+    fn draw_add_dialog(&mut self, ctx: &egui::Context) {
         self.shrink_ui(ctx);
         if !self.add_dialog.open {
             return;
@@ -359,6 +402,7 @@ impl SwoopApp {
             ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus);
         }
         let pending = !self.add_dialog.browser_pending.is_empty();
+        let rpc = self.add_dialog.rpc_reply.is_some();
         let close = super::popup::show(ctx, viewport_id(), builder, &p, |ui| {
             if let Some(since) = self.add_dialog.shown_since.take() {
                 tracing::info!(elapsed_ms = since.elapsed().as_millis() as u64, "浏览器下载：新建下载窗口已显示");
@@ -368,7 +412,7 @@ impl SwoopApp {
                 &p,
                 egui_phosphor::regular::DOWNLOAD_SIMPLE,
                 swoop_i18n::tr!("新建下载"),
-                Some(swoop_i18n::tr!("每行一个链接，支持 {001..010}、{a..z} 批量展开")),
+                (!rpc).then_some(swoop_i18n::tr!("每行一个链接，支持 {001..010}、{a..z} 批量展开")),
             );
             if let Some(note) = &self.add_dialog.browser_note {
                 ui.label(RichText::new(note).size(12.5).color(p.accent));
@@ -378,6 +422,9 @@ impl SwoopApp {
             super::modal_body(ui, "add_dialog_body", 50.0, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(swoop_i18n::tr!("链接")).size(12.5).strong().color(p.text_muted));
+                    if rpc {
+                        return;
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(self.add_dialog.import.is_none(), |ui| {
                             if ui
@@ -402,7 +449,8 @@ impl SwoopApp {
                 });
                 let resp = ui.add(
                     egui::TextEdit::multiline(&mut self.add_dialog.text)
-                        .desired_rows(5)
+                        .interactive(!rpc)
+                        .desired_rows(if rpc { 2 } else { 5 })
                         .desired_width(f32::INFINITY)
                         .hint_text("https://example.com/file.zip")
                         .font(egui::TextStyle::Monospace)
@@ -418,10 +466,11 @@ impl SwoopApp {
 
                 if !self.add_dialog.text.trim().is_empty() {
                     if self.add_dialog.preview.is_none() || self.add_dialog.preview_limit != self.batch_limit {
-                        self.add_dialog.preview = Some(crate::batch::parse(&self.add_dialog.text, self.batch_limit));
+                        self.add_dialog.preview = Some(self.add_dialog.urls(self.batch_limit));
                         self.add_dialog.preview_limit = self.batch_limit;
                     }
                     match self.add_dialog.preview.as_ref().unwrap() {
+                        Ok(_) if rpc => {}
                         Ok(urls) => {
                             egui::CollapsingHeader::new(swoop_i18n::trf!("{} 个链接 · 查看预览", urls.len())).show(
                                 ui,
@@ -490,7 +539,7 @@ impl SwoopApp {
                     }
                 }
 
-                if self.categories.enabled {
+                if self.categories.enabled && !rpc {
                     ui.label(RichText::new(swoop_i18n::tr!("已启用分类保存规则")).size(12.0).color(p.text_muted));
                     if let Some(Ok(urls)) = &self.add_dialog.preview {
                         let base = expand_tilde(&self.add_dialog.dir);
@@ -582,7 +631,8 @@ impl SwoopApp {
                 return;
             }
         };
-        let urls = match crate::batch::parse(&self.add_dialog.text, self.batch_limit) {
+        let rpc = self.add_dialog.rpc_reply.is_some();
+        let urls = match self.add_dialog.urls(self.batch_limit) {
             Ok(urls) => urls,
             Err(error) => {
                 self.add_dialog.error = Some(error);
@@ -607,20 +657,29 @@ impl SwoopApp {
             }
             let headers = self.add_dialog.browser_headers.get(&url).cloned().unwrap_or_default();
             let file_name = self.add_dialog.browser_names.get(&url).cloned();
-            let (target_dir, route_base) = self.categories.placement(&dir, &url, file_name.as_deref());
-            let options = AddOptions { url: url.clone(), dir: target_dir, file_name, headers, route_base, sha256: None };
+            // RPC 交来的目录已按分类规则选好（或由调用方指定），这里不再归类
+            let (target_dir, route_base) =
+                if rpc { (dir.clone(), None) } else { self.categories.placement(&dir, &url, file_name.as_deref()) };
+            let options =
+                AddOptions { url: url.clone(), dir: target_dir, file_name, headers, route_base, sha256: None };
             let result = if crate::ftp_settings::is_ftp(&url) {
                 self.add_dialog.ftp.prepare(&url).and_then(|(ftp, credentials)| {
                     self.engine.enqueue_ftp(options, self.add_dialog.queue, ftp, credentials).map_err(|e| e.to_string())
                 })
-            } else if let Some(probed) = probed.first() {
+            } else if let Some(probe) =
+                probed.first().map(|probed| probed.probe.clone()).or_else(|| self.add_dialog.rpc_probe.take())
+            {
                 // 复用桥接刚做的探测：一次性或限次链接经不起再请求一次
-                self.engine.enqueue_probed(options, self.add_dialog.queue, probed.probe.clone()).map_err(|e| e.to_string())
+                self.engine.enqueue_probed(options, self.add_dialog.queue, probe).map_err(|e| e.to_string())
             } else {
                 self.engine.enqueue(options, self.add_dialog.queue).map_err(|e| e.to_string())
             };
             match result {
                 Ok(id) => {
+                    if let Some(reply) = self.add_dialog.rpc_reply.take() {
+                        // 调用方已断开也保留任务：用户在对话框里确认过
+                        let _ = reply.send(id);
+                    }
                     if hand_over(&self.engine, probed, id) {
                         started.push(id)
                     } else {
@@ -653,7 +712,7 @@ impl SwoopApp {
             [id] if queue_running => Some(id),
             _ => None,
         };
-        if self.default_dir != dir {
+        if !rpc && self.default_dir != dir {
             self.default_dir = dir;
             self.save_settings();
         }
@@ -741,6 +800,37 @@ impl SwoopApp {
 mod tests {
     use super::*;
     use swoop_core::{FtpProxyPolicy, FtpTlsMode};
+
+    #[test]
+    fn rpc_confirmation_preserves_one_uri_and_releases_caller_on_cancel() {
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        let url = "https://example.test/release?pattern={1..3}";
+        let mut draft = AddDialog::from_rpc(crate::bridge::RpcAsk {
+            options: AddOptions {
+                url: url.into(),
+                dir: PathBuf::from("/downloads"),
+                file_name: Some("v1.zip".into()),
+                headers: vec![("Cookie".into(), "session=sample".into())],
+                ..Default::default()
+            },
+            probe: swoop_core::ProbeInfo {
+                final_url: url.parse().unwrap(),
+                file_name: "release".into(),
+                size: Some(32),
+                resumable: true,
+                etag: None,
+                last_modified: None,
+                content_type: None,
+            },
+            reply,
+        });
+        assert_eq!(draft.urls(10).unwrap(), [url]);
+        assert_eq!(draft.dir, Path::new("/downloads").display().to_string());
+        assert_eq!(draft.browser_names[url], "v1.zip");
+        assert_eq!(draft.browser_headers[url][0].0, "Cookie");
+        draft.close();
+        assert_eq!(answer.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
+    }
 
     fn private_draft() -> AddDialog {
         let mut dialog = AddDialog::new(Path::new("."));

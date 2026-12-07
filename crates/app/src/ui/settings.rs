@@ -6,6 +6,7 @@ use super::{dialog, field, segmented, toggle};
 use crate::app::SwoopApp;
 use crate::bridge::BridgeMode;
 use crate::notifications::NotificationTiming;
+use crate::settings::parse_aria2_rpc_port;
 use crate::theme::Mode;
 
 /// 浏览器扩展的后台任务：扫描要枚举卸载注册表（MSIX 下还要同步扩展包），一键安装可能弹 UAC，
@@ -117,6 +118,8 @@ struct Changes {
     close: bool,
     dirty: bool,
     bridge: bool,
+    aria2_rpc: bool,
+    copy_aria2_rpc_address: bool,
 }
 
 impl SwoopApp {
@@ -188,6 +191,15 @@ impl SwoopApp {
         if changes.bridge {
             self.apply_bridge();
             changes.dirty = true;
+        }
+        if changes.aria2_rpc {
+            self.apply_aria2_rpc();
+            changes.dirty = true;
+        }
+        if changes.copy_aria2_rpc_address
+            && let Some(port) = self.aria2_rpc.port()
+        {
+            self.copy_link(ctx, aria2_rpc_address(port));
         }
         if changes.dirty {
             self.save_settings();
@@ -449,6 +461,21 @@ impl SwoopApp {
 
     fn settings_integration(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, changes: &mut Changes) {
         let p = self.palette;
+        dialog::group(ui, &p, Some(swoop_i18n::tr!("外部下载")), |ui| {
+            dialog::row(ui, &p, swoop_i18n::tr!("接收方式"), None, |ui| {
+                changes.dirty |= segmented(
+                    ui,
+                    &p,
+                    &mut self.bridge_mode,
+                    &[
+                        (BridgeMode::Silent, swoop_i18n::tr!("直接下载")),
+                        (BridgeMode::Ask, swoop_i18n::tr!("弹出确认")),
+                    ],
+                )
+                .changed();
+            });
+        });
+
         dialog::group(ui, &p, Some(swoop_i18n::tr!("浏览器")), |ui| {
             dialog::row(
                 ui,
@@ -458,18 +485,6 @@ impl SwoopApp {
                 |ui| changes.bridge |= toggle(ui, &p, &mut self.bridge_enabled).changed(),
             );
             if self.bridge_enabled {
-                dialog::row(ui, &p, swoop_i18n::tr!("接收方式"), None, |ui| {
-                    changes.dirty |= segmented(
-                        ui,
-                        &p,
-                        &mut self.bridge_mode,
-                        &[
-                            (BridgeMode::Silent, swoop_i18n::tr!("直接下载")),
-                            (BridgeMode::Ask, swoop_i18n::tr!("弹出确认")),
-                        ],
-                    )
-                    .changed();
-                });
                 dialog::row(ui, &p, swoop_i18n::tr!("端口"), None, |ui| {
                     // 输入中的文本放在 egui 内存里，失焦/回车时才生效，避免每敲一位就重绑一次端口
                     let id = ui.id().with("bridge_port_input");
@@ -491,6 +506,8 @@ impl SwoopApp {
                 });
             }
         });
+
+        self.settings_aria2_rpc(ui, changes);
 
         #[cfg(windows)]
         {
@@ -688,6 +705,57 @@ impl SwoopApp {
         });
     }
 
+    fn settings_aria2_rpc(&mut self, ui: &mut egui::Ui, changes: &mut Changes) {
+        use egui_phosphor::regular as icons;
+
+        let p = self.palette;
+        dialog::group(ui, &p, Some("aria2 JSON-RPC"), |ui| {
+            dialog::row(
+                ui,
+                &p,
+                swoop_i18n::tr!("启用兼容接口"),
+                Some(swoop_i18n::tr!("接收 aria2 客户端提交的下载")),
+                |ui| changes.aria2_rpc |= toggle(ui, &p, &mut self.aria2_rpc_enabled).changed(),
+            );
+            let address = aria2_rpc_address(self.aria2_rpc_port);
+            dialog::row(ui, &p, swoop_i18n::tr!("端口"), Some(&address), |ui| {
+                if let Some(text) = aria2_rpc_field(ui, "port", &self.aria2_rpc_port.to_string(), false) {
+                    if let Some(port) = parse_aria2_rpc_port(&text) {
+                        changes.aria2_rpc |= port != self.aria2_rpc_port;
+                        self.aria2_rpc_port = port;
+                    } else {
+                        self.toasts
+                            .push_error(swoop_i18n::tr!("端口无效"), swoop_i18n::tr!("请输入 1–65535 之间的端口"));
+                    }
+                }
+
+                if let Some(err) = &self.aria2_rpc_error {
+                    let detail = swoop_i18n::trf!("未运行：{err}");
+                    let resp = super::icon_button_colored(ui, &p, icons::WARNING_CIRCLE, &detail, p.danger, p.danger);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &detail));
+                    if resp.clicked() || (resp.has_focus() && !resp.hovered()) {
+                        resp.show_tooltip_text(detail);
+                    }
+                } else if self.aria2_rpc.port().is_some() {
+                    let label = swoop_i18n::tr!("复制 RPC 地址");
+                    let resp = super::icon_button(ui, &p, icons::COPY_SIMPLE, label);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+                    if resp.has_focus() && !resp.hovered() {
+                        resp.show_tooltip_text(label);
+                    }
+                    changes.copy_aria2_rpc_address |= resp.clicked();
+                }
+            });
+
+            dialog::row(ui, &p, swoop_i18n::tr!("RPC 密钥"), None, |ui| {
+                if let Some(secret) = aria2_rpc_field(ui, "secret", &self.aria2_rpc_secret, true) {
+                    self.aria2_rpc_secret = secret;
+                    changes.aria2_rpc = true;
+                }
+            });
+        });
+    }
+
     fn settings_about(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = self.palette;
         ui.add_space(4.0);
@@ -830,5 +898,76 @@ impl SwoopApp {
             },
         };
         ui.label(RichText::new(text).size(12.0).color(color));
+    }
+}
+
+fn aria2_rpc_address(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/jsonrpc")
+}
+
+fn aria2_rpc_field(ui: &mut egui::Ui, salt: &str, saved: &str, secret: bool) -> Option<String> {
+    let id = ui.make_persistent_id(("aria2_rpc", salt));
+    let active = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
+    let cancel = active && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let draft_id = id.with("draft");
+    let mut text = if active && !cancel {
+        ui.data(|d| d.get_temp::<String>(draft_id)).unwrap_or_else(|| saved.to_owned())
+    } else {
+        saved.to_owned()
+    };
+    let editor = field(&mut text).id(id).password(secret);
+    let editor = if secret {
+        editor.desired_width(158.0).hint_text(swoop_i18n::tr!("留空则无需认证"))
+    } else {
+        editor.desired_width(72.0)
+    };
+    let resp = ui.add(editor);
+    if ui.memory(|m| m.has_focus(id)) {
+        ui.data_mut(|d| d.insert_temp(draft_id, text));
+        None
+    } else {
+        ui.data_mut(|d| d.remove::<String>(draft_id));
+        (resp.lost_focus() && !cancel && text != saved).then_some(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::aria2_rpc_field;
+
+    #[test]
+    fn aria2_rpc_editor_commits_on_enter_and_discards_on_escape() {
+        let ctx = egui::Context::default();
+        let frame = |events, focus| {
+            let mut edit = None;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if focus {
+                        let id = ui.make_persistent_id(("aria2_rpc", "secret"));
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                    edit = aria2_rpc_field(ui, "secret", "", true);
+                });
+            });
+            output.textures_delta.clear();
+            edit
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        assert_eq!(frame(vec![], true), None);
+        assert_eq!(frame(vec![egui::Event::Text("saved".into())], false), None);
+        assert_eq!(frame(vec![key(egui::Key::Enter)], false).as_deref(), Some("saved"));
+
+        assert_eq!(frame(vec![], true), None);
+        assert_eq!(frame(vec![egui::Event::Text("discarded".into())], false), None);
+        assert_eq!(frame(vec![key(egui::Key::Escape)], false), None);
+        assert_eq!(frame(vec![], true), None);
+        assert_eq!(frame(vec![key(egui::Key::Enter)], false), None);
     }
 }

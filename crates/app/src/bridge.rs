@@ -19,7 +19,9 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use serde_json::json;
-use swoop_core::{AddOptions, Engine, ProbeInfo, TaskId};
+use swoop_core::{AddOptions, Engine, ProbeInfo, TaskId, TaskSnapshot, TaskStatus};
+
+use crate::aria2_rpc::protocol::{Action, AddUri, Backend, Download};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -74,10 +76,12 @@ pub enum BridgeEvent {
         /// 浏览器交来的 Cookie，只对清单所在源生效；只在内存里，不持久化
         auth: swoop_media::MediaSessionAuth,
     },
+    RpcAsk(RpcAsk),
     /// 静默模式：任务已加入引擎
     Added {
-        id: swoop_core::TaskId,
+        id: TaskId,
         file_name: String,
+        rpc: bool,
     },
     /// 询问模式：开始探测前先让 UI 弹出新建对话框，文件信息稍后由 `Ask` / `AskWithdrawn` 补上
     AskPending {
@@ -97,6 +101,82 @@ pub enum BridgeEvent {
         token: u64,
         reason: String,
     },
+}
+
+/// 询问模式下 aria2 RPC 交来的下载：对话框确认后经 `reply` 回传任务编号，丢弃即视为取消
+pub struct RpcAsk {
+    pub options: AddOptions,
+    /// 提交时复用，不再请求一次
+    pub probe: ProbeInfo,
+    pub reply: oneshot::Sender<TaskId>,
+}
+
+pub struct RpcBackend {
+    shared: Arc<Shared>,
+    removed: Mutex<RemovedHistory>,
+}
+
+#[derive(Default)]
+struct RemovedHistory {
+    tasks: std::collections::VecDeque<TaskSnapshot>,
+    evicted: u64,
+}
+
+impl Backend for RpcBackend {
+    async fn add_uri(&self, request: AddUri) -> Result<TaskId, String> {
+        receive_rpc(&self.shared, request).await
+    }
+
+    fn snapshots(&self) -> Vec<Download> {
+        let removed = self.removed.lock().unwrap();
+        self.shared
+            .engine
+            .snapshot()
+            .into_iter()
+            .map(Download::from)
+            .chain(removed.tasks.iter().cloned().map(|task| Download { task, removed: true }))
+            .collect()
+    }
+
+    fn snapshot(&self, id: TaskId) -> Option<Download> {
+        let removed = self.removed.lock().unwrap();
+        self.shared.engine.snapshot_one(id).map(Download::from).or_else(|| {
+            removed.tasks.iter().find(|task| task.id == id).cloned().map(|task| Download { task, removed: true })
+        })
+    }
+
+    fn waiting_order(&self) -> Vec<TaskId> {
+        self.shared.engine.queues().into_iter().flat_map(|queue| queue.task_ids).collect()
+    }
+
+    fn evicted_results(&self) -> u64 {
+        self.removed.lock().unwrap().evicted
+    }
+
+    fn control(&self, id: TaskId, action: Action) -> Result<(), String> {
+        let engine = &self.shared.engine;
+        let mut task = engine.snapshot_one(id).ok_or("GID not found")?;
+        let result = match action {
+            Action::Pause if task.status.is_active() => engine.pause(id),
+            Action::Unpause if task.status == TaskStatus::Paused => engine.resume(id),
+            Action::Remove if !matches!(task.status, TaskStatus::Completed | TaskStatus::Failed(_)) => {
+                let mut removed = self.removed.lock().unwrap();
+                engine.remove(id, false).map_err(|error| error.to_string())?;
+                task.completed_at = Some(SystemTime::now());
+                task.speed_bps = 0.0;
+                task.active_connections = 0;
+                task.segments = Vec::new();
+                if removed.tasks.len() == 1000 {
+                    removed.tasks.pop_front();
+                    removed.evicted += 1;
+                }
+                removed.tasks.push_back(task);
+                Ok(())
+            }
+            _ => return Err("Operation unavailable for current download status".into()),
+        };
+        result.map_err(|error| error.to_string())
+    }
 }
 
 /// UI 线程与服务共享的状态
@@ -252,6 +332,10 @@ impl Bridge {
 
     pub fn port(&self) -> Option<u16> {
         self.running.as_ref().map(|r| r.port)
+    }
+
+    pub fn rpc_backend(&self) -> RpcBackend {
+        RpcBackend { shared: self.shared.clone(), removed: Mutex::default() }
     }
 
     pub fn set_mode(&self, mode: BridgeMode) {
@@ -626,7 +710,7 @@ async fn post_task(shared: &Shared, stopped: &CancellationToken, req: Request<In
             let options = AddOptions { url: task.url, dir, headers, ..Default::default() };
             match shared.engine.add_probed(options, info.clone()) {
                 Ok(id) => {
-                    shared.emit(BridgeEvent::Added { id, file_name: info.file_name.clone() });
+                    shared.emit(BridgeEvent::Added { id, file_name: info.file_name.clone(), rpc: false });
                     reply(StatusCode::OK, json!({ "id": id.0, "file_name": info.file_name, "size": info.size }))
                 }
                 Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
@@ -667,6 +751,40 @@ async fn post_task(shared: &Shared, stopped: &CancellationToken, req: Request<In
     }
 }
 
+/// aria2 RPC 交来的下载：与浏览器交接共用探测、分类和询问模式，但调用方不持有下载，
+/// 没有 MIME / 大小可核对，也不需要"交回浏览器"；询问模式下等用户在新建对话框里确认。
+async fn receive_rpc(shared: &Shared, request: AddUri) -> Result<TaskId, String> {
+    let AddUri { url, headers, dir, out } = request;
+    let probed = tokio::time::timeout(PROBE_TIMEOUT, shared.engine.probe_url(&url, &headers)).await;
+    let info = match probed {
+        Ok(Ok(info)) => info,
+        Ok(Err(e)) => return Err(swoop_i18n::trf!("探测失败：{e}")),
+        Err(_) => return Err(swoop_i18n::tr!("探测超时").to_string()),
+    };
+    let name = out.clone().unwrap_or_else(|| info.file_name.clone());
+    tracing::info!(name = %name, size = ?info.size, "收到 aria2 RPC 下载");
+    // 文件名已由探测或 out 确定，直接在这里归类，不需要引擎再按响应选目录
+    let dir = dir.unwrap_or_else(|| {
+        let base = shared.dir.lock().unwrap().clone();
+        shared.categories.lock().unwrap().target(&base, &url, Some(&name))
+    });
+    let mode = *shared.mode.lock().unwrap();
+    match mode {
+        BridgeMode::Silent => {
+            let options = AddOptions { url, dir, file_name: out, headers, ..Default::default() };
+            let id = shared.engine.add_probed(options, info).map_err(|e| e.to_string())?;
+            shared.emit(BridgeEvent::Added { id, file_name: name, rpc: true });
+            Ok(id)
+        }
+        BridgeMode::Ask => {
+            let options = AddOptions { url, dir, file_name: Some(name), headers, ..Default::default() };
+            let (reply, answer) = oneshot::channel();
+            shared.emit(BridgeEvent::RpcAsk(RpcAsk { options, probe: info, reply }));
+            answer.await.map_err(|_| "Download cancelled".to_string())
+        }
+    }
+}
+
 fn reply(status: StatusCode, body: serde_json::Value) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
@@ -698,7 +816,10 @@ mod tests {
             ("https://bad.example/".to_string(), "a=1\r\nX: y".to_string()),
         ];
         let headers = redirect_cookie_headers("https://download.oracle.com/otn/jdk.zip", &cookies);
-        assert_eq!(headers, vec![(swoop_core::network::REDIRECT_COOKIE.into(), "https://edelivery.oracle.com s=1".into())]);
+        assert_eq!(
+            headers,
+            vec![(swoop_core::network::REDIRECT_COOKIE.into(), "https://edelivery.oracle.com s=1".into())]
+        );
     }
 
     #[test]
@@ -1275,6 +1396,77 @@ mod tests {
         }
         let task = f.engine.snapshot_one(id).unwrap();
         assert_eq!(task.path.parent().unwrap(), f.dir.path().join("Documents"));
+    }
+
+    #[test]
+    fn rpc_handoff_uses_requested_name_categories_and_explicit_directory() {
+        use crate::aria2_rpc::protocol::{AddUri, Backend};
+        let f = fixture(BridgeMode::Silent);
+        f.bridge.set_categories(crate::categories::Categories { enabled: true, ..Default::default() });
+        let url = file_server(b"rpc download");
+        let backend = f.bridge.rpc_backend();
+        for explicit in [false, true] {
+            let custom = f.dir.path().join("chosen");
+            let id =
+                f.rt.block_on(backend.add_uri(AddUri {
+                    url: url.clone(),
+                    out: Some("manual.zip".into()),
+                    dir: explicit.then(|| custom.clone()),
+                    headers: vec![("Cookie".into(), "token=1".into())],
+                }))
+                .unwrap();
+            let expected = if explicit { custom } else { f.dir.path().join("Archives") }.join("manual.zip");
+            let started = Instant::now();
+            while backend.snapshot(id).unwrap().task.status != TaskStatus::Completed {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(std::fs::read(expected).unwrap(), b"rpc download");
+        }
+    }
+
+    #[test]
+    fn rpc_waits_for_confirmation_and_cancellation_creates_no_task() {
+        use crate::aria2_rpc::protocol::{AddUri, Backend};
+        let f = fixture(BridgeMode::Ask);
+        let backend = f.bridge.rpc_backend();
+        let request = AddUri {
+            url: file_server(b"rpc ask"),
+            out: Some("review.pdf".into()),
+            dir: None,
+            headers: vec![("Cookie".into(), "token=1".into())],
+        };
+        let response = f.rt.spawn(async move { backend.add_uri(request).await });
+        let event = f.bridge.events.recv_timeout(Duration::from_secs(5)).unwrap();
+        let BridgeEvent::RpcAsk(ask) = event else { panic!("expected RPC confirmation") };
+        assert_eq!(ask.options.file_name.as_deref(), Some("review.pdf"));
+        assert_eq!(ask.options.dir, f.dir.path());
+        assert!(f.engine.snapshot().is_empty());
+        assert!(!response.is_finished());
+        drop(ask);
+        assert!(f.rt.block_on(response).unwrap().is_err());
+        assert!(f.engine.snapshot().is_empty());
+    }
+
+    #[test]
+    fn rpc_controls_desktop_task_and_keeps_removed_status_for_polling() {
+        use crate::aria2_rpc::protocol::{Action, Backend};
+        let f = fixture(BridgeMode::Silent);
+        f.engine.stop_queue(swoop_core::MAIN_QUEUE_ID).unwrap();
+        let backend = f.bridge.rpc_backend();
+        let id = f
+            .engine
+            .add(AddOptions { url: "https://example.test/item".into(), dir: f.dir.path().into(), ..Default::default() })
+            .unwrap();
+        backend.control(id, Action::Pause).unwrap();
+        assert_eq!(f.engine.snapshot_one(id).unwrap().status, TaskStatus::Paused);
+        backend.control(id, Action::Unpause).unwrap();
+        assert_eq!(f.engine.snapshot_one(id).unwrap().status, TaskStatus::Queued);
+        backend.control(id, Action::Remove).unwrap();
+        assert!(f.engine.snapshot_one(id).is_none());
+        assert!(backend.snapshot(id).unwrap().removed);
+        assert_eq!(backend.snapshots().len(), 1);
+        assert!(backend.control(id, Action::Unpause).is_err());
     }
 
     #[test]
