@@ -15,8 +15,10 @@ pub struct TaskEditor {
 
 impl SwoopApp {
     /// 继续任务。需要重新登录的 FTP 任务改为打开属性并把焦点放到密码框，回车即登录并继续。
-    pub fn resume_task(&mut self, id: TaskId) -> swoop_core::Result<()> {
+    /// 属性弹窗在主窗口里，从卡片或进度窗口点「继续」时主窗口可能藏在托盘或被挡住，要先调出来。
+    pub fn resume_task(&mut self, ctx: &egui::Context, id: TaskId) -> swoop_core::Result<()> {
         if self.engine.ftp_auth_required(id).unwrap_or(false) {
+            self.show_window(ctx);
             self.edit_task(id);
             if let Some(editor) = &mut self.task_editor
                 && let Some(ftp) = &mut editor.ftp

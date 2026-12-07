@@ -54,11 +54,11 @@ impl SwoopApp {
             self.add_dialog.open_with(None);
         }
         for a in actions {
-            self.apply(a);
+            self.apply(ui.ctx(), a);
         }
     }
 
-    fn apply(&mut self, action: RowAction) {
+    fn apply(&mut self, ctx: &egui::Context, action: RowAction) {
         match action {
             RowAction::Toggle(id, selected) => {
                 if selected {
@@ -85,7 +85,7 @@ impl SwoopApp {
                 }
                 Err(error) => self.toasts.push_error(swoop_i18n::tr!("暂停失败"), error.to_string()),
             },
-            RowAction::Resume(id) => match self.resume_task(id) {
+            RowAction::Resume(id) => match self.resume_task(ctx, id) {
                 Ok(()) => {
                     self.task_transfer.selected.remove(&id);
                 }
