@@ -1520,8 +1520,22 @@ async fn run_task(
     {
         // 各连接从自己的区段起点写入；Windows 上先标成稀疏文件，高位写入才不用同步补零前面的空洞。
         // 不支持稀疏文件的卷（FAT32、exFAT）照旧整块预分配。
-        if let Err(error) = crate::platform::set_sparse(&file, true) {
+        let sparse = crate::platform::set_sparse(&file, true);
+        if let Err(error) = &sparse {
             tracing::debug!(task = id.0, "无法使用稀疏文件，按普通方式预分配: {error}");
+        }
+        // Windows 上稀疏文件的 set_len 不占用任何簇，空间不够也会成功：先和卷上的可用空间比一比，
+        // 免得下载到磁盘写满才失败。查不到可用空间时不拦，留给写入时报错。
+        let missing = size.saturating_sub(shared.downloaded.load(Ordering::Relaxed));
+        if sparse.is_ok()
+            && let Some(free) = crate::platform::available_space(&shared.dir())
+            && free < missing
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                format!("无法为下载预留 {size} 字节的磁盘空间: 磁盘可用空间只有 {free} 字节"),
+            )
+            .into());
         }
         // 失败原因（磁盘空间不足、FAT32 单文件 4 GB 上限等）原样带给用户；腾出空间后可直接继续。
         file.set_len(size).map_err(|error| {

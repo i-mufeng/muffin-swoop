@@ -522,6 +522,28 @@ fn part_files_are_sparse_while_downloading_and_ordinary_once_published() {
     assert!(std::fs::read(target).unwrap() == *data);
 }
 
+/// Windows：稀疏文件的预分配不占空间，放不下的下载要在开始时就失败，而不是写满磁盘之后。
+#[cfg(windows)]
+#[test]
+fn a_download_larger_than_the_free_space_fails_before_any_data_is_requested() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // 8 TiB：小于 NTFS 的单文件上限（稀疏预分配本身会成功），大于测试机的可用空间。
+    const SIZE: u64 = 1 << 43;
+    let server = serve(|range, _| match range {
+        Some((0, Some(0))) => {
+            Reply::new("206 Partial Content", vec![0]).header(format!("Content-Range: bytes 0-0/{SIZE}"))
+        }
+        _ => Reply::new("500 Internal Server Error", Vec::new()),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&rt, 4);
+    let id = add(&engine, &server, dir.path());
+    let status = settled(&engine, id);
+    assert!(matches!(&status, TaskStatus::Failed(error) if error.contains("磁盘空间")), "{status:?}");
+    assert_eq!(server.requests.lock().unwrap().len(), 1, "只有探测请求");
+    assert_eq!(std::fs::metadata(dir.path().join("file.bin.swoop")).unwrap().len(), 0);
+}
+
 /// Windows：下载完成的文件带“来自互联网”标记，同步替换后的新文件也带；关掉选项后不再写，选项会持久化。
 #[cfg(windows)]
 #[test]
