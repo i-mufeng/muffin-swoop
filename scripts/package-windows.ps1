@@ -13,7 +13,9 @@ pwsh -File scripts/package-windows.ps1 -Profile debug -OutputDir "target/desktop
 param(
     [ValidateSet('release', 'debug')]
     [string]$Profile = 'release',
-    [string]$OutputDir = ''
+    [string]$OutputDir = '',
+    # Fail instead of signing the CRX with a throwaway key when the release key is missing.
+    [switch]$RequireExtensionKey
 )
 
 Set-StrictMode -Version Latest
