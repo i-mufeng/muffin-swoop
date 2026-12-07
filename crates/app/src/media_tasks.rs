@@ -64,15 +64,7 @@ pub enum MediaNetworkMode {
 }
 impl Default for MediaPreferences {
     fn default() -> Self {
-        #[allow(unused_mut)]
-        let mut config = MediaConfig::default();
-        #[cfg(target_os = "macos")]
-        if let Some(path) = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).is_file())
-        {
-            config.ffmpeg_path = path.into();
-        }
+        let config = MediaConfig::default();
         Self {
             ffmpeg: config.ffmpeg_path,
             concurrency: config.max_concurrent,

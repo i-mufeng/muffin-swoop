@@ -956,6 +956,10 @@ pub struct Cleanup {
 /// they are.
 pub fn cleanup(updates: &Path, executable: &Path, current: &str) -> Cleanup {
     let mut report = Cleanup::default();
+    // 计划里记的是规范路径；更新目录经过符号链接（例如 macOS 的 /var → /private/var）时，
+    // 按原样遍历出的暂存目录与计划对不上，会把仍要用的更新包当成孤儿删掉。
+    let updates = canonical(updates).unwrap_or_else(|_| updates.to_owned());
+    let updates = updates.as_path();
     let executable = canonical(executable).ok();
     let current = semver::Version::parse(current).ok();
     let mut retained_archives = HashSet::new();
