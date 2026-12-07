@@ -24,6 +24,9 @@ pub struct FtpTaskOptions {
     /// Some 表示必须有匹配的会话凭据；恢复任务时不得退回匿名登录。
     pub username: Option<String>,
     pub proxy: FtpProxyPolicy,
+    /// 地址原文写明了 `ftp://` 的默认端口 `:21`。URL 规范化会丢掉它，隐式 TLS 据此连 21
+    /// 而不是 990。由引擎按任务地址维护，调用方传入的值不起作用。
+    pub default_port_written: bool,
 }
 
 /// 把传输错误归类成用户能据此操作的提示。只使用 libcurl 结果码与 FTP 状态码，

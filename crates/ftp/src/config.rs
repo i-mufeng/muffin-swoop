@@ -329,6 +329,19 @@ impl FtpRequest {
         }
     }
 
+    /// Whether an `ftp://` address was written with its default port `:21`.
+    pub fn default_port_written(&self) -> bool {
+        self.explicit_default_port
+    }
+
+    /// For callers that only kept the normalized URL: restores what
+    /// [`Self::default_port_written`] reported for the address as the user wrote it.
+    pub fn with_default_port_written(mut self, written: bool) -> Self {
+        self.explicit_default_port |=
+            written && self.url.scheme() == "ftp" && self.url.port().is_none();
+        self
+    }
+
     pub fn with_credentials(mut self, credentials: FtpCredentials) -> Self {
         self.credentials = Some(credentials);
         self
@@ -416,6 +429,24 @@ mod tests {
         }
         for tls in [FtpTlsMode::Plain, FtpTlsMode::Explicit] {
             assert_eq!(url("ftp://host.test:21/a", tls), "ftp://host.test/a");
+        }
+        // A caller that stored the normalized URL carries the written port separately.
+        assert!(FtpRequest::new("ftp://host.test:21/a").unwrap().default_port_written());
+        let normalized = |value: &str, written| {
+            FtpRequest::new(value)
+                .unwrap()
+                .with_default_port_written(written)
+                .with_tls(FtpTlsMode::Implicit)
+                .unwrap()
+                .connection_url()
+        };
+        for (value, written, expected) in [
+            ("ftp://host.test/a", true, "ftps://host.test:21/a"),
+            ("ftp://host.test/a", false, "ftps://host.test/a"),
+            ("ftp://host.test:2121/a", true, "ftps://host.test:2121/a"),
+            ("ftps://host.test/a", true, "ftps://host.test/a"),
+        ] {
+            assert_eq!(normalized(value, written), expected);
         }
     }
 

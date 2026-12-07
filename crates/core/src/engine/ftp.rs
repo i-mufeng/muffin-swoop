@@ -24,10 +24,11 @@ impl Engine {
     }
 
     /// 默认配置不得携带站点用户名，密码也不存在于该类型中；只影响以后创建的任务。
-    pub fn set_ftp_defaults(&self, options: FtpTaskOptions) -> Result<()> {
+    pub fn set_ftp_defaults(&self, mut options: FtpTaskOptions) -> Result<()> {
         if options.username.is_some() {
             return Err(Error::InvalidTaskUpdate("FTP 默认配置不能包含用户名".into()));
         }
+        options.default_port_written = false;
         options.validate("ftp://localhost/default")?;
         options.check_ca()?;
         let mut defaults = self.inner.ftp_defaults.lock().unwrap();
@@ -88,6 +89,8 @@ impl Engine {
             .unwrap()
             .clone()
             .ok_or_else(|| Error::InvalidTaskUpdate("不是 FTP 任务".into()))?;
+        // 端口写法属于地址，不随这里的配置改动；之后切到隐式 TLS 仍连用户写明的 21。
+        options.default_port_written = previous.default_port_written;
         let credentials = credentials.or_else(|| {
             (previous.username == options.username && previous.tls == options.tls)
                 .then(|| task.shared.ftp_credentials.lock().unwrap().clone())
@@ -156,6 +159,16 @@ impl Engine {
     }
 }
 
+/// 地址原文是否写明了 `ftp://` 的默认端口 `:21`；记入任务的 [`FtpTaskOptions`]。
+pub(super) fn default_port_written(address: &str) -> bool {
+    FtpRequest::new(address.trim()).is_ok_and(|request| request.default_port_written())
+}
+
+/// 任务地址已规范化，写明的 `:21` 由配置带回，隐式 TLS 才不会改连 990。
+fn request_for(url: &Url, options: &FtpTaskOptions) -> Result<FtpRequest> {
+    Ok(FtpRequest::new(url.as_str())?.with_default_port_written(options.default_port_written).with_tls(options.tls)?)
+}
+
 /// 续传前与本地尾部逐字节比对的重叠长度；本地进度不超过它时直接从头下载。
 const RESUME_OVERLAP: u64 = 64 * 1024;
 
@@ -212,7 +225,7 @@ impl Runtime {
         if let Some(credentials) = proxy_credentials {
             client = client.with_proxy_credentials(credentials)?;
         }
-        let mut request = FtpRequest::new(url.as_str())?.with_tls(options.tls)?;
+        let mut request = request_for(url, options)?;
         if let Some(credentials) = credentials {
             request = request.with_credentials(credentials);
         }
@@ -550,6 +563,25 @@ mod tests {
 
     fn target() -> Url {
         Url::parse("ftp://files.example.test/pub/a.bin").unwrap()
+    }
+
+    #[test]
+    fn implicit_tls_connects_to_the_port_written_in_the_address() {
+        use crate::FtpTlsMode::{Explicit, Implicit};
+        let connect = |address: &str, tls, written| {
+            let options = FtpTaskOptions { tls, default_port_written: written, ..Default::default() };
+            request_for(&Url::parse(address).unwrap(), &options).unwrap().connection_url()
+        };
+        assert!(default_port_written(" ftp://files.example.test:21/a.bin "));
+        for address in
+            ["ftp://files.example.test/a.bin", "ftp://files.example.test:2121/a.bin", "ftps://files.example.test:21/a.bin"]
+        {
+            assert!(!default_port_written(address), "{address}");
+        }
+        let address = "ftp://files.example.test/a.bin";
+        assert_eq!(connect(address, Implicit, true), "ftps://files.example.test:21/a.bin");
+        assert_eq!(connect(address, Implicit, false), "ftps://files.example.test/a.bin");
+        assert_eq!(connect(address, Explicit, true), address);
     }
 
     #[test]

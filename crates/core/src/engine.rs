@@ -733,11 +733,15 @@ impl Engine {
         &self,
         opts: AddOptions,
         queue: QueueId,
-        ftp_options: Option<FtpTaskOptions>,
+        mut ftp_options: Option<FtpTaskOptions>,
         ftp_credentials: Option<FtpCredentials>,
         prefetched_probe: Option<(Instant, ProbeInfo)>,
     ) -> Result<TaskId> {
         let url = parse_download_url(&opts.url)?;
+        if let Some(ftp) = &mut ftp_options {
+            // 所有添加入口都经过这里；下面存的是规范化地址，写明的 :21 只能在此记下。
+            ftp.default_port_written = ftp::default_port_written(&opts.url);
+        }
         if is_ftp(&url) && !opts.headers.is_empty() {
             return Err(Error::InvalidTaskUpdate("FTP 认证必须使用独立凭据，不能设置 HTTP 请求头".into()));
         }
@@ -833,13 +837,16 @@ impl Engine {
 
     /// 不建任务，只探测一次（文件名、大小、是否可续传）。供浏览器桥接在接管下载前确认链接可用。
     pub async fn probe_url(&self, url: &str, headers: &[(String, String)]) -> Result<ProbeInfo> {
+        let port_written = ftp::default_port_written(url);
         let url = parse_download_url(url)?;
         let network = self.inner.network.lock().unwrap().clone();
         if is_ftp(&url) {
             if !headers.is_empty() {
                 return Err(Error::InvalidTaskUpdate("FTP 不接受 HTTP 请求头".into()));
             }
-            let ftp = ftp::Runtime::new(&url, &self.ftp_options_for_url(&url)?, None, &network).await?;
+            let mut options = self.ftp_options_for_url(&url)?;
+            options.default_port_written = port_written;
+            let ftp = ftp::Runtime::new(&url, &options, None, &network).await?;
             ftp.probe_with_retry(&network.policy, &CancellationToken::new()).await
         } else {
             probe_with_retry(&network, &url, &build_headers(headers)?, &CancellationToken::new()).await
@@ -982,6 +989,7 @@ impl Engine {
     /// 仅等待或暂停/失败且旧运行完全退出的任务可换地址。改变 URL 默认移除所有旧请求头。
     /// 已有片段需在下次探测时通过强 ETag + 已知文件大小核验，否则从零开始。
     pub fn update_task_url(&self, id: TaskId, url: &str, headers: Option<Vec<(String, String)>>) -> Result<()> {
+        let port_written = ftp::default_port_written(url);
         let url = parse_download_url(url)?;
         let mut tasks = self.inner.tasks.lock().unwrap();
         let entry = tasks.get_mut(&id).ok_or(Error::TaskNotFound)?;
@@ -1010,6 +1018,8 @@ impl Engine {
                 // 隐式 TLS 来自旧的 ftps:// 地址；改回 ftp:// 即回到明文 21 端口。
                 options.tls = crate::FtpTlsMode::Plain;
             }
+            // 界面回填的是规范化地址：原样保存时沿用此前记下的端口写法。
+            options.default_port_written = port_written || (!changed && options.default_port_written);
             options.validate(url.as_str())?;
             Some(options)
         } else {

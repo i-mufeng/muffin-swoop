@@ -712,6 +712,31 @@ fn changing_the_address_keeps_tls_port_and_saved_defaults_consistent() {
             .unwrap();
         assert_eq!(engine.snapshot_one(id).unwrap().url, stored);
     }
+    // 其余入口存的是规范化后的 ftp:// 地址，写明的 :21 记在任务配置里，之后改配置、
+    // 原样保存地址都不丢；换成没写端口的地址才清除。
+    let written = |id| engine.ftp_task_options(id).unwrap().unwrap().default_port_written;
+    let id = engine.add(add("ftp://127.0.0.1:21/e.bin", "e.bin")).unwrap();
+    assert_eq!(engine.snapshot_one(id).unwrap().url, "ftp://127.0.0.1/e.bin");
+    assert!(written(id));
+    let mut options = implicit.clone();
+    options.default_port_written = false;
+    engine.configure_ftp_task(id, options, None).unwrap();
+    assert!(written(id) && tls(id) == FtpTlsMode::Implicit);
+    engine.update_task_url(id, "ftp://127.0.0.1/e.bin", None).unwrap();
+    assert!(written(id));
+    engine.update_task_url(id, "ftp://127.0.0.1/f.bin", None).unwrap();
+    assert!(!written(id));
+    engine.update_task_url(id, "ftp://127.0.0.1:21/g.bin", None).unwrap();
+    assert!(written(id) && tls(id) == FtpTlsMode::Implicit);
+    // FTP 默认配置为隐式 TLS 时，普通添加入口同样保留端口；默认配置本身不带这个标记。
+    let mut defaults = implicit.clone();
+    defaults.default_port_written = true;
+    engine.set_ftp_defaults(defaults).unwrap();
+    assert!(!engine.ftp_defaults().default_port_written);
+    let id = engine.add(add("ftp://127.0.0.1:21/h.bin", "h.bin")).unwrap();
+    assert!(written(id) && tls(id) == FtpTlsMode::Implicit);
+    let id = engine.add(add("ftp://127.0.0.1/i.bin", "i.bin")).unwrap();
+    assert!(!written(id));
 }
 
 /// 用配额把任务停在 `written` 字节处并暂停，返回任务与部分文件路径。
