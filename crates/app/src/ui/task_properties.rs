@@ -114,14 +114,7 @@ impl SwoopApp {
                         } else {
                             swoop_i18n::tr!("暂停下载后可更新地址")
                         }),
-                        |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add(super::field(&mut editor.url).desired_width(ui.available_width() - 110.0));
-                                ui.add_enabled_ui(editable && editor.url.trim() != task.url, |ui| {
-                                    update_url = super::ghost_button(ui, &p, swoop_i18n::tr!("更新地址")).clicked();
-                                });
-                            });
-                        },
+                        |ui| update_url = url_row(ui, &p, &mut editor.url, &task.url, editable),
                     );
                 });
 
@@ -207,6 +200,56 @@ impl SwoopApp {
         }
         if close || modal.should_close() {
             self.task_editor = None;
+        }
+    }
+}
+
+/// 下载地址输入框和「更新地址」按钮；返回 true 表示要更新地址（点按钮，或在改过的地址里按 Enter）。
+/// 这个输入框里的 Enter 由它自己用掉，不会变成底部的「保存属性」
+fn url_row(ui: &mut egui::Ui, p: &crate::theme::Palette, url: &mut String, current: &str, editable: bool) -> bool {
+    ui.horizontal(|ui| {
+        let field = ui.add(super::field(url).desired_width(ui.available_width() - 110.0));
+        let entered = field.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let can_update = editable && url.trim() != current;
+        let clicked =
+            ui.add_enabled_ui(can_update, |ui| super::ghost_button(ui, p, swoop_i18n::tr!("更新地址")).clicked()).inner;
+        clicked || (entered && can_update)
+    })
+    .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Event, Key, Modifiers, RawInput};
+
+    /// 一帧：地址行和底部 Enter 判断；返回（要更新地址，触发了「保存属性」）
+    fn frame(ctx: &egui::Context, url: &mut String, events: Vec<Event>) -> (bool, bool) {
+        let palette = crate::theme::Palette::light();
+        let mut seen = (false, false);
+        let mut output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+            seen.0 = super::url_row(ui, &palette, url, "https://old.test/a.zip", true);
+            seen.1 = crate::ui::dialog::enter_pressed(ui);
+        });
+        output.textures_delta.clear();
+        seen
+    }
+
+    fn tap(key: Key) -> Vec<Event> {
+        [true, false]
+            .map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE })
+            .into()
+    }
+
+    #[test]
+    fn enter_in_the_address_field_updates_the_address_instead_of_saving_properties() {
+        for (url, update) in [("https://new.test/a.zip", true), ("https://old.test/a.zip", false)] {
+            let ctx = egui::Context::default();
+            let mut url = String::from(url);
+            frame(&ctx, &mut url, vec![]);
+            // Tab 把焦点交给地址框
+            frame(&ctx, &mut url, tap(Key::Tab));
+            assert!(ctx.memory(|m| m.focused().is_some()));
+            assert_eq!(frame(&ctx, &mut url, tap(Key::Enter)), (update, false), "{url}");
         }
     }
 }

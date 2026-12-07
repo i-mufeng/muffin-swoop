@@ -157,7 +157,7 @@ impl FtpEditor {
         engine.set_ftp_defaults(options).map_err(|e| e.to_string())
     }
 
-    /// 返回 true 表示在密码框里按了回车。
+    /// 返回 true 表示在密码框里按了回车；这个回车由密码框用掉，不再触发弹窗的主按钮。
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &crate::theme::Palette, implicit: bool) -> bool {
         let mut submitted = false;
         ui.horizontal(|ui| {
@@ -169,7 +169,8 @@ impl FtpEditor {
                 password.request_focus();
                 password.scroll_to_me(Some(egui::Align::Center));
             }
-            submitted = password.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            submitted = password.lost_focus()
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         });
         egui::CollapsingHeader::new(swoop_i18n::tr!("FTP 连接设置")).default_open(self.connection_open).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -352,5 +353,29 @@ mod tests {
         assert!(editor.prepare("ftp://one.test/a").is_err());
         assert_eq!(pasted_path(" 'C:\\a b\\ca.pem' "), "C:\\a b\\ca.pem");
         assert_eq!(pasted_path("\"unbalanced"), "\"unbalanced");
+    }
+    #[test]
+    fn enter_in_the_password_field_logs_in_without_pressing_the_dialog_button() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::Palette::light();
+        let mut editor = FtpEditor { username: "user".into(), focus_password: true, ..Default::default() };
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut seen = (false, false);
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                seen.0 = editor.ui(ui, &palette, false);
+                seen.1 = crate::ui::dialog::enter_pressed(ui);
+            });
+            output.textures_delta.clear();
+            seen
+        };
+        frame(vec![]);
+        let enter = [true, false].map(|pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        assert_eq!(frame(enter.into()), (true, false), "只登录，不同时保存属性");
     }
 }
