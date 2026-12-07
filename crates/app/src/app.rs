@@ -983,8 +983,8 @@ impl eframe::App for SwoopApp {
             return;
         }
         self.handle_shortcuts(&ctx);
-        // 输入框、下拉菜单在本帧开始时占着 Esc 的话，Esc 归它们（输入框处理 Esc 时会交出焦点，帧末已看不出来）
-        let esc_owned = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(&ctx);
+        // 输入框、下拉菜单占着 Esc 的话，Esc 归它们
+        let esc_owned = crate::ui::dialog::esc_owned(&ctx);
 
         // 面板顺序决定布局：侧栏占满左侧，状态栏横跨右侧，详情面板在状态栏之上贴右，顶栏只占列表宽度
         self.sidebar(ui);
@@ -1018,6 +1018,7 @@ impl eframe::App for SwoopApp {
         {
             self.selected = None;
         }
+        crate::ui::dialog::remember_keyboard(&ctx);
     }
 }
 

@@ -160,6 +160,28 @@ pub fn enter_pressed(ui: &Ui) -> bool {
     })
 }
 
+/// 本帧的 Esc 是否归输入框或下拉菜单：在画任何控件之前调用，为 true 时 Esc 只用来退出编辑、收起菜单，
+/// 不再关窗或收起面板。输入框按 Esc 时 egui 在帧开始前就清掉了焦点，所以还要看上一帧结束时
+/// （由 [`remember_keyboard`] 记下）有没有控件占着键盘；下拉菜单要到画它时才关，本帧开始时还开着。
+pub fn esc_owned(ctx: &egui::Context) -> bool {
+    let id = keyboard_id(ctx);
+    let last = ctx.data(|d| d.get_temp::<(u64, bool)>(id));
+    egui::Popup::is_any_open(ctx)
+        || ctx.egui_wants_keyboard_input()
+        || last.is_some_and(|(pass, owned)| owned && pass + 1 == ctx.cumulative_pass_nr())
+}
+
+/// 帧末（控件都画完后）调用，记下此刻有没有控件占着键盘，供下一帧的 [`esc_owned`] 判断
+pub fn remember_keyboard(ctx: &egui::Context) {
+    let (id, entry) = (keyboard_id(ctx), (ctx.cumulative_pass_nr(), ctx.egui_wants_keyboard_input()));
+    ctx.data_mut(|d| d.insert_temp(id, entry));
+}
+
+/// 各窗口（视口）分别记
+fn keyboard_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new("swoop_keyboard_owner").with(ctx.viewport_id())
+}
+
 /// 底部按钮区：上方一条分隔线，按钮右对齐。`add` 在右到左布局里执行，先加的在最右（主按钮先加）。
 pub fn footer(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui)) {
     let top = ui.cursor().top();
@@ -444,6 +466,45 @@ mod tests {
         }
         assert!(!frame(&ctx, vec![enter_key(false)], false, false));
         assert!(frame(&ctx, enter().into(), false, false), "松开后再按一次照常提交");
+    }
+
+    fn escape() -> Vec<Event> {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .into()
+    }
+
+    /// 一帧：开头判断 Esc 归属，再画一个单行输入框，帧末记下键盘占用；返回（Esc 是否归控件，帧开头输入框是否还有焦点）
+    fn esc_frame(ctx: &egui::Context, events: Vec<Event>, focus: bool) -> (bool, bool) {
+        let mut seen = (false, false);
+        let mut text = String::new();
+        let mut output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+            seen = (super::esc_owned(ui.ctx()), ui.ctx().egui_wants_keyboard_input());
+            let response = ui.text_edit_singleline(&mut text);
+            if focus {
+                response.request_focus();
+            }
+            super::remember_keyboard(ui.ctx());
+        });
+        output.textures_delta.clear();
+        seen
+    }
+
+    #[test]
+    fn esc_that_leaves_a_text_field_belongs_to_the_field() {
+        let ctx = egui::Context::default();
+        assert_eq!(esc_frame(&ctx, escape(), false), (false, false), "没有焦点时 Esc 交给窗口");
+        esc_frame(&ctx, vec![], true);
+        esc_frame(&ctx, vec![], false);
+        // egui 在帧开始前就因 Esc 清掉了焦点，只能靠上一帧的记录
+        assert_eq!(esc_frame(&ctx, escape(), false), (true, false), "第一下 Esc 只退出输入框");
+        assert_eq!(esc_frame(&ctx, escape(), false), (false, false), "再按一次才交给窗口");
     }
 
     #[test]
