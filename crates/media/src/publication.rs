@@ -355,6 +355,28 @@ impl RecoveryFile {
     }
 }
 
+/// Keeps a finished output that cannot be installed at `target` next to it,
+/// as `<name>.swoop-<id>.<ext>`, instead of deleting it with the staged file:
+/// a live recording cannot be downloaded again. Never replaces a file.
+fn keep_output(mut temporary: TempPath, target: &Path) -> Option<PathBuf> {
+    let stem = target.file_stem().unwrap_or_default();
+    for _ in 0..4 {
+        let mut name = stem.to_os_string();
+        name.push(format!(".swoop-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        if let Some(extension) = target.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+        let kept = target.with_file_name(name);
+        match temporary.persist_noclobber(&kept) {
+            Ok(()) => return Some(kept),
+            Err(error) => temporary = error.path,
+        }
+    }
+    // Leave the staged file itself rather than delete the only copy.
+    temporary.keep().ok()
+}
+
 impl Publication {
     pub async fn prepare(
         requested: PathBuf,
@@ -469,7 +491,17 @@ impl Publication {
                 // A final path check followed by persist() is insufficient:
                 // another application can atomically save between them. Move
                 // the actual occupant aside first, then inspect what we moved.
-                let recovery = RecoveryFile::take(&self.target)?;
+                // A player that opened the old file after prepare() blocks the
+                // move; the finished output is then kept under its own name.
+                let recovery = match RecoveryFile::take(&self.target) {
+                    Ok(recovery) => recovery,
+                    Err(error) => {
+                        return Err(match keep_output(temporary, &self.target) {
+                            Some(kept) => MediaError::OutputKept(display_path(&kept)),
+                            None => error,
+                        });
+                    }
+                };
                 let ready = (|| {
                     self.check_parent()?;
                     let moved = recovery.verify(original, &cancel)?;
@@ -591,6 +623,46 @@ mod tests {
         drop(player);
         Publication::prepare(target.clone(), true, CancellationToken::new()).await.unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"original");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn output_is_kept_when_the_old_file_is_opened_during_the_download() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("show.mp4");
+        fs::write(&target, b"yesterday").unwrap();
+        let publication = Publication::prepare(target.clone(), true, CancellationToken::new()).await.unwrap();
+        let staged = publication.stage().unwrap();
+        fs::write(staged.path(), b"recording").unwrap();
+        // A player opens the old file after the start-of-download check.
+        let player = fs::OpenOptions::new().read(true).share_mode(1).open(&target).unwrap();
+        let result = publication.publish(staged, CancellationToken::new()).await;
+        drop(player);
+        let Err(MediaError::OutputKept(kept)) = result else {
+            panic!("expected the output to be kept, got {result:?}");
+        };
+        assert_eq!(fs::read(&kept).unwrap(), b"recording");
+        assert_eq!(fs::canonicalize(kept.parent().unwrap()).unwrap(), fs::canonicalize(dir.path()).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"yesterday");
+        assert_eq!(leftovers(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_kept_output_gets_its_own_name_and_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("show.mp4");
+        fs::write(&target, b"yesterday").unwrap();
+        let mut kept = Vec::new();
+        for bytes in [b"first".as_slice(), b"second"] {
+            let path = keep_output(stage(dir.path(), bytes), &target).unwrap();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with("show.swoop-") && name.ends_with(".mp4"), "{name}");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            kept.push(path);
+        }
+        assert_ne!(kept[0], kept[1]);
+        assert_eq!(fs::read(&target).unwrap(), b"yesterday");
     }
 
     #[tokio::test]

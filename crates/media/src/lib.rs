@@ -214,6 +214,8 @@ pub enum MediaError {
     DestinationBusy,
     #[error("原文件已保留在恢复路径：{0}")]
     RecoveryRequired(PathBuf),
+    #[error("目标文件被占用或无法替换，下载结果已另存为：{0}")]
+    OutputKept(PathBuf),
     #[error("目标不是普通文件，不能覆盖目录或符号链接")]
     UnsafeDestination,
     #[error("无法启动 FFmpeg，请检查可执行文件路径")]

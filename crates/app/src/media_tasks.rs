@@ -943,8 +943,9 @@ impl MediaTasks {
                                     .unwrap_or_default();
                                 notices.push((true, name, kept, Some(job.destination.clone())));
                             }
-                            // Recovery evidence must remain visible even if cancellation raced publication.
-                            Err(error @ MediaError::RecoveryRequired(_)) => {
+                            // Recovery evidence and a kept output must remain
+                            // visible even if cancellation raced publication.
+                            Err(error @ (MediaError::RecoveryRequired(_) | MediaError::OutputKept(_))) => {
                                 let error = error.to_string();
                                 job.status = MediaStatus::Failed(error.clone());
                                 notices.push((false, name, error, None));
@@ -1310,12 +1311,12 @@ mod tests {
         assert_eq!(notices[0].3.as_deref(), Some(dir.path().join("video.mp4").as_path()));
     }
     #[test]
-    fn recovery_required_survives_cancellation_and_history_reload() {
+    fn recovery_and_kept_output_survive_cancellation_and_history_reload() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let recovery = dir.path().join(".swoop-recovery-原件 空格.mp4");
         std::fs::write(&recovery, b"external saved bytes").unwrap();
-        for cancelled in [false, true] {
+        for (cancelled, kept_output) in [(false, false), (true, false), (false, true), (true, true)] {
             let store = Arc::new(Store::in_memory().unwrap());
             let mut tasks = MediaTasks::load(rt.handle().clone(), store.clone(), TargetRegistry::default());
             tasks.jobs.push(MediaJob {
@@ -1336,7 +1337,12 @@ mod tests {
                 token.cancel();
             }
             tasks.running.insert(1, token);
-            tasks.tx.send(Update::Finished(1, Err(MediaError::RecoveryRequired(recovery.clone())), cancelled)).unwrap();
+            let error = if kept_output {
+                MediaError::OutputKept(recovery.clone())
+            } else {
+                MediaError::RecoveryRequired(recovery.clone())
+            };
+            tasks.tx.send(Update::Finished(1, Err(error), cancelled)).unwrap();
             let notices = tasks.poll();
             assert!(!tasks.active());
             let MediaStatus::Failed(message) = &tasks.jobs[0].status else {
