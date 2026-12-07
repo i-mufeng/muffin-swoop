@@ -56,7 +56,7 @@ pub struct SiteAuthRule {
 
 impl SiteAuthRule {
     pub fn new(origin: &str, scheme: HttpAuthScheme, username: String, storage: CredentialStorage) -> Result<Self> {
-        let url = Url::parse(origin).map_err(|_| Error::Authentication("站点地址无效".into()))?;
+        let url = Url::parse(origin).map_err(|_| Error::Authentication(swoop_i18n::tr!("站点地址无效").into()))?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()
             || !url.username().is_empty()
@@ -66,7 +66,7 @@ impl SiteAuthRule {
             || url.fragment().is_some()
         {
             return Err(Error::Authentication(
-                "站点需填写 http/https 来源（协议、主机和可选端口），不能带路径或凭据".into(),
+                swoop_i18n::tr!("站点需填写 http/https 来源（协议、主机和可选端口），不能带路径或凭据").into(),
             ));
         }
         Ok(Self {
@@ -86,24 +86,24 @@ impl SiteAuthRule {
             || self.username.contains(['\0', '\r', '\n'])
             || (self.scheme == HttpAuthScheme::Basic && self.username.contains(':'))
         {
-            return Err(Error::Authentication("站点来源或用户名无效".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("站点来源或用户名无效").into()));
         }
         if self.origin.starts_with("http:") && !self.allow_insecure_http {
-            return Err(Error::Authentication("HTTP 站点认证需明确允许非加密连接；建议使用 HTTPS".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("HTTP 站点认证需明确允许非加密连接；建议使用 HTTPS").into()));
         }
         if self.storage == CredentialStorage::CurrentUser {
             if !matches!(self.scheme, HttpAuthScheme::Negotiate | HttpAuthScheme::Ntlm) || !self.username.is_empty() {
-                return Err(Error::Authentication("当前系统身份仅适用于 Negotiate/NTLM，用户名应留空".into()));
+                return Err(Error::Authentication(swoop_i18n::tr!("当前系统身份仅适用于 Negotiate/NTLM，用户名应留空").into()));
             }
         } else if self.username.is_empty() {
-            return Err(Error::Authentication("请输入站点用户名".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("请输入站点用户名").into()));
         }
         if self.credential_ref.as_deref().is_some_and(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
         {
-            return Err(Error::Authentication("系统凭据引用无效".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("系统凭据引用无效").into()));
         }
         if self.storage != CredentialStorage::System && self.credential_ref.is_some() {
-            return Err(Error::Authentication("会话或当前身份不能带系统凭据引用".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("会话或当前身份不能带系统凭据引用").into()));
         }
         Ok(())
     }
@@ -111,14 +111,14 @@ impl SiteAuthRule {
     pub(crate) fn check_capability(&self) -> Result<()> {
         let caps = auth_capabilities();
         if self.scheme == HttpAuthScheme::Ntlm && !caps.ntlm {
-            return Err(Error::Authentication("当前 libcurl 不支持 NTLM".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("当前 libcurl 不支持 NTLM").into()));
         }
         if self.scheme == HttpAuthScheme::Negotiate && !caps.negotiate {
-            return Err(Error::Authentication("当前 libcurl 不支持 SPNEGO/Kerberos；无法使用 Negotiate".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("当前 libcurl 不支持 SPNEGO/Kerberos；无法使用 Negotiate").into()));
         }
         if self.storage == CredentialStorage::CurrentUser && self.scheme == HttpAuthScheme::Ntlm && !caps.sspi {
             return Err(Error::Authentication(
-                "当前系统身份的 NTLM 登录需要 Windows SSPI；此构建仅支持显式 NTLM 账号密码".into(),
+                swoop_i18n::tr!("当前系统身份的 NTLM 登录需要 Windows SSPI；此构建仅支持显式 NTLM 账号密码").into(),
             ));
         }
         Ok(())
@@ -132,7 +132,7 @@ impl AuthSecret {
     pub fn new(value: String) -> Result<Self> {
         let value = Zeroizing::new(value);
         if value.len() > 2048 || value.contains('\0') {
-            return Err(Error::Authentication("密码长度不得超过 2048 字节，且不能包含空字符".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("密码长度不得超过 2048 字节，且不能包含空字符").into()));
         }
         Ok(Self(value))
     }
@@ -204,13 +204,13 @@ impl AuthRuntime {
     pub fn load(&mut self, json: &str) -> Result<()> {
         let rules: Vec<SiteAuthRule> = serde_json::from_str(json)?;
         if rules.len() > 128 {
-            return Err(Error::Authentication("站点认证最多保存 128 项".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("站点认证最多保存 128 项").into()));
         }
         let mut origins = std::collections::BTreeSet::new();
         for rule in &rules {
             rule.validate()?;
             if !origins.insert(rule.origin.clone()) {
-                return Err(Error::Authentication("站点认证来源重复".into()));
+                return Err(Error::Authentication(swoop_i18n::tr!("站点认证来源重复").into()));
             }
         }
         self.leases = rules
@@ -238,22 +238,22 @@ impl AuthRuntime {
                 .get(&rule.origin)
                 .cloned()
                 .map(Some)
-                .ok_or_else(|| Error::Authentication("等待站点认证：请重新输入会话密码".into())),
+                .ok_or_else(|| Error::Authentication(swoop_i18n::tr!("等待站点认证：请重新输入会话密码").into())),
             CredentialStorage::System => {
                 let key = rule
                     .credential_ref
                     .clone()
-                    .ok_or_else(|| Error::Authentication("系统凭据引用缺失，请重新保存密码".into()))?;
+                    .ok_or_else(|| Error::Authentication(swoop_i18n::tr!("系统凭据引用缺失，请重新保存密码").into()))?;
                 let lease = self
                     .leases
                     .get(&key)
                     .cloned()
-                    .ok_or_else(|| Error::Authentication("系统凭据生命周期缺失".into()))?;
+                    .ok_or_else(|| Error::Authentication(swoop_i18n::tr!("系统凭据生命周期缺失").into()))?;
                 lease
                     .secret()
                     .await?
                     .map(Some)
-                    .ok_or_else(|| Error::Authentication("系统凭据已失效或被移除，请重新保存密码".into()))
+                    .ok_or_else(|| Error::Authentication(swoop_i18n::tr!("系统凭据已失效或被移除，请重新保存密码").into()))
             }
         }
     }
@@ -309,7 +309,7 @@ impl VaultLease {
         let lease = self.clone();
         let secret = tokio::task::spawn_blocking(move || lease.vault.get(&lease.key))
             .await
-            .map_err(|_| Error::Authentication("读取系统凭据失败".into()))??
+            .map_err(|_| Error::Authentication(swoop_i18n::tr!("读取系统凭据失败").into()))??
             .map(Arc::new);
         if let Some(secret) = &secret {
             *recent = Some((tokio::time::Instant::now(), secret.clone()));

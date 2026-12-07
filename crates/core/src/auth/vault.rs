@@ -18,22 +18,31 @@ impl CredentialVault for SystemCredentialVault {
         match generic_password(PasswordOptions::new_generic_password(SERVICE, key)) {
             Ok(bytes) => {
                 let bytes = zeroize::Zeroizing::new(bytes);
-                let text = std::str::from_utf8(&bytes).map_err(|_| Error::Authentication("系统凭据编码无效".into()))?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| Error::Authentication(swoop_i18n::tr!("系统凭据编码无效").into()))?;
                 Ok(Some(AuthSecret::new(text.to_owned())?))
             }
             Err(error) if error.code() == -25300 => Ok(None),
-            Err(error) => Err(Error::Authentication(format!("钥匙串读取失败（系统错误 {}）", error.code()))),
+            Err(error) => {
+                let code = error.code();
+                Err(Error::Authentication(swoop_i18n::trf!("钥匙串读取失败（系统错误 {code}）")))
+            }
         }
     }
     fn set(&self, key: &str, secret: &AuthSecret) -> Result<()> {
-        security_framework::passwords::set_generic_password(SERVICE, key, secret.expose().as_bytes())
-            .map_err(|error| Error::Authentication(format!("钥匙串保存失败（系统错误 {}）", error.code())))
+        security_framework::passwords::set_generic_password(SERVICE, key, secret.expose().as_bytes()).map_err(|error| {
+            let code = error.code();
+            Error::Authentication(swoop_i18n::trf!("钥匙串保存失败（系统错误 {code}）"))
+        })
     }
     fn delete(&self, key: &str) -> Result<()> {
         match security_framework::passwords::delete_generic_password(SERVICE, key) {
             Ok(()) => Ok(()),
             Err(error) if error.code() == -25300 => Ok(()),
-            Err(error) => Err(Error::Authentication(format!("钥匙串删除失败（系统错误 {}）", error.code()))),
+            Err(error) => {
+                let code = error.code();
+                Err(Error::Authentication(swoop_i18n::trf!("钥匙串删除失败（系统错误 {code}）")))
+            }
         }
     }
 }
@@ -64,7 +73,11 @@ mod credential_manager {
         // CredRead allocates the record and blob together; CredFree owns both.
         if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
             let code = std::io::Error::last_os_error().raw_os_error().unwrap_or_default();
-            return if code == 1168 { Ok(None) } else { Err(vault_error("读取", code)) };
+            return if code == 1168 {
+                Ok(None)
+            } else {
+                Err(Error::Authentication(swoop_i18n::trf!("Windows 凭据读取失败（系统错误 {code}）")))
+            };
         }
         let bytes = unsafe {
             let record = &*credential;
@@ -80,7 +93,7 @@ mod credential_manager {
             CredFree(credential.cast());
             zeroize::Zeroizing::new(bytes)
         };
-        let text = std::str::from_utf8(&bytes).map_err(|_| Error::Authentication("系统凭据编码无效".into()))?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| Error::Authentication(swoop_i18n::tr!("系统凭据编码无效").into()))?;
         Ok(Some(AuthSecret::new(text.to_owned())?))
     }
     pub(super) fn write(service: &str, key: &str, secret: &AuthSecret) -> Result<()> {
@@ -98,7 +111,8 @@ mod credential_manager {
             ..unsafe { std::mem::zeroed() }
         };
         if unsafe { CredWriteW(&record, 0) } == 0 {
-            return Err(vault_error("保存", std::io::Error::last_os_error().raw_os_error().unwrap_or_default()));
+            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or_default();
+            return Err(Error::Authentication(swoop_i18n::trf!("Windows 凭据保存失败（系统错误 {code}）")));
         }
         Ok(())
     }
@@ -107,16 +121,13 @@ mod credential_manager {
         if unsafe { CredDeleteW(target(service, key).as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
             let code = std::io::Error::last_os_error().raw_os_error().unwrap_or_default();
             if code != 1168 {
-                return Err(vault_error("删除", code));
+                return Err(Error::Authentication(swoop_i18n::trf!("Windows 凭据删除失败（系统错误 {code}）")));
             }
         }
         Ok(())
     }
     fn target(service: &str, key: &str) -> Vec<u16> {
         format!("{service}/{key}\0").encode_utf16().collect()
-    }
-    fn vault_error(action: &str, code: i32) -> Error {
-        Error::Authentication(format!("Windows 凭据{action}失败（系统错误 {code}）"))
     }
 
     #[cfg(test)]
@@ -181,5 +192,5 @@ impl CredentialVault for SystemCredentialVault {
 #[cfg(not(any(target_os = "macos", windows)))]
 fn unsupported() -> Error {
     let _ = SERVICE;
-    Error::Authentication("此平台未配置系统凭据库，请使用会话凭据".into())
+    Error::Authentication(swoop_i18n::tr!("此平台未配置系统凭据库，请使用会话凭据").into())
 }

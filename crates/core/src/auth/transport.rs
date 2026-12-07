@@ -39,7 +39,7 @@ impl CurlResponse {
             return Ok(Some(chunk));
         }
         if let Some(done) = self.done.take() {
-            done.await.map_err(|_| Error::Authentication("认证请求工作线程异常退出".into()))??;
+            done.await.map_err(|_| Error::Authentication(swoop_i18n::tr!("认证请求工作线程异常退出").into()))??;
         }
         Ok(None)
     }
@@ -239,7 +239,7 @@ pub(crate) async fn get_with_idle_timeout(
             let _ = done_tx.send(Ok(()));
         }
     });
-    let (status, headers) = head_rx.await.map_err(|_| Error::Authentication("认证请求工作线程异常退出".into()))??;
+    let (status, headers) = head_rx.await.map_err(|_| Error::Authentication(swoop_i18n::tr!("认证请求工作线程异常退出").into()))??;
     // Do not cancel the live response when transferring ownership from the pre-header guard.
     guard.0 = None;
     Ok(CurlResponse { status, headers, url, chunks: chunks_rx, done: Some(done_rx), cancel })
@@ -264,7 +264,7 @@ fn configure(
             easy.username("").map_err(curl_error)?;
             easy.password("").map_err(curl_error)?;
         } else {
-            let secret = secret.as_ref().ok_or_else(|| Error::Authentication("等待站点认证密码".into()))?;
+            let secret = secret.as_ref().ok_or_else(|| Error::Authentication(swoop_i18n::tr!("等待站点认证密码").into()))?;
             easy.username(&rule.username).map_err(curl_error)?;
             easy.password(secret.expose()).map_err(curl_error)?;
         }
@@ -334,7 +334,7 @@ fn proxy_login(easy: &mut Easy2<Receiver>, rule: &super::ProxyAuthRule, secret: 
         easy.proxy_username("").map_err(curl_error)?;
         easy.proxy_password("").map_err(curl_error)?;
     } else {
-        let secret = secret.ok_or_else(|| Error::Authentication("等待代理认证密码".into()))?;
+        let secret = secret.ok_or_else(|| Error::Authentication(swoop_i18n::tr!("等待代理认证密码").into()))?;
         easy.proxy_username(&rule.username).map_err(curl_error)?;
         easy.proxy_password(secret.expose()).map_err(curl_error)?;
     }

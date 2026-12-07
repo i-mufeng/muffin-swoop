@@ -49,16 +49,16 @@ impl ProxyAuthRule {
     }
     pub fn validate(&self) -> Result<()> {
         if canonical_endpoint(&self.endpoint)? != self.endpoint {
-            return Err(Error::Authentication("代理认证端点必须使用规范地址".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("代理认证端点必须使用规范地址").into()));
         }
         let socks = self.endpoint.starts_with("socks5:") || self.endpoint.starts_with("socks5h:");
         if socks != (self.scheme == ProxyAuthScheme::Socks5) {
-            return Err(Error::Authentication("SOCKS5 代理必须选择 SOCKS5 用户名密码认证".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("SOCKS5 代理必须选择 SOCKS5 用户名密码认证").into()));
         }
         if socks
             && (self.username.is_empty() || self.username.len() > 255 || self.storage == CredentialStorage::CurrentUser)
         {
-            return Err(Error::Authentication("SOCKS5 用户名需为 1–255 字节，且不支持当前系统身份".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("SOCKS5 用户名需为 1–255 字节，且不支持当前系统身份").into()));
         }
         self.site_shape().validate()
     }
@@ -104,7 +104,7 @@ pub(crate) fn applicable<'a>(policy: &'a crate::NetworkPolicy, url: &Url) -> Opt
 }
 
 pub(crate) fn canonical_endpoint(value: &str) -> Result<String> {
-    let url = Url::parse(value.trim()).map_err(|_| Error::Authentication("代理认证地址无效".into()))?;
+    let url = Url::parse(value.trim()).map_err(|_| Error::Authentication(swoop_i18n::tr!("代理认证地址无效").into()))?;
     if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
         || url.host_str().is_none()
         || !url.username().is_empty()
@@ -113,7 +113,7 @@ pub(crate) fn canonical_endpoint(value: &str) -> Result<String> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(Error::Authentication("代理地址只能包含协议、主机和端口；密码需单独填写".into()));
+        return Err(Error::Authentication(swoop_i18n::tr!("代理地址只能包含协议、主机和端口；密码需单独填写").into()));
     }
     Ok(url.to_string())
 }
@@ -138,20 +138,20 @@ impl AuthRuntime {
             CredentialStorage::Session => self
                 .proxy_secret
                 .clone()
-                .ok_or_else(|| Error::Authentication("等待代理认证：请重新输入会话密码".into()))?,
+                .ok_or_else(|| Error::Authentication(swoop_i18n::tr!("等待代理认证：请重新输入会话密码").into()))?,
             CredentialStorage::System => {
                 let lease = self
                     .proxy_lease
                     .clone()
-                    .ok_or_else(|| Error::Authentication("代理系统凭据引用缺失，请重新保存密码".into()))?;
+                    .ok_or_else(|| Error::Authentication(swoop_i18n::tr!("代理系统凭据引用缺失，请重新保存密码").into()))?;
                 lease
                     .secret()
                     .await?
-                    .ok_or_else(|| Error::Authentication("代理系统凭据已失效，请重新保存密码".into()))?
+                    .ok_or_else(|| Error::Authentication(swoop_i18n::tr!("代理系统凭据已失效，请重新保存密码").into()))?
             }
         };
         if rule.scheme == ProxyAuthScheme::Socks5 && !(1..=255).contains(&secret.expose().len()) {
-            return Err(Error::Authentication("SOCKS5 密码需为 1–255 字节".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("SOCKS5 密码需为 1–255 字节").into()));
         }
         Ok(Some(secret))
     }
@@ -172,13 +172,13 @@ impl std::fmt::Debug for ProxyCredentials {
 impl ProxyCredentials {
     pub fn session(mut rule: ProxyAuthRule, password: AuthSecret) -> Result<Self> {
         if rule.storage != CredentialStorage::Session {
-            return Err(Error::Authentication("独立代理凭据只支持本次会话".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("独立代理凭据只支持本次会话").into()));
         }
         rule.credential_ref = None;
         rule.validate()?;
         rule.check_capability()?;
         if rule.scheme == ProxyAuthScheme::Socks5 && !(1..=255).contains(&password.expose().len()) {
-            return Err(Error::Authentication("SOCKS5 密码需为 1–255 字节".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("SOCKS5 密码需为 1–255 字节").into()));
         }
         let runtime = AuthRuntime { proxy_secret: Some(Arc::new(password)), ..Default::default() };
         Ok(Self { rule, runtime })
@@ -198,13 +198,13 @@ impl ProxyCredentials {
         store: &crate::Store,
     ) -> Result<Self> {
         if rule.storage != CredentialStorage::System {
-            return Err(Error::Authentication("只有系统凭据库方式可以保存代理密码".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("只有系统凭据库方式可以保存代理密码").into()));
         }
         rule.credential_ref = None;
         rule.validate()?;
         rule.check_capability()?;
         if rule.scheme == ProxyAuthScheme::Socks5 && !(1..=255).contains(&password.expose().len()) {
-            return Err(Error::Authentication("SOCKS5 密码需为 1–255 字节".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("SOCKS5 密码需为 1–255 字节").into()));
         }
         let key = crate::engine::issue_recorded(store, vault.as_ref(), &rule.endpoint, password)?;
         rule.credential_ref = Some(key);
@@ -214,14 +214,14 @@ impl ProxyCredentials {
     /// is read from the vault when a request first needs it.
     pub fn system(rule: ProxyAuthRule, vault: Arc<dyn super::CredentialVault>) -> Result<Self> {
         if rule.storage != CredentialStorage::System {
-            return Err(Error::Authentication("代理凭据不是系统凭据库方式".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("代理凭据不是系统凭据库方式").into()));
         }
         rule.validate()?;
         rule.check_capability()?;
         let key = rule
             .credential_ref
             .clone()
-            .ok_or_else(|| Error::Authentication("代理系统凭据引用缺失，请重新保存密码".into()))?;
+            .ok_or_else(|| Error::Authentication(swoop_i18n::tr!("代理系统凭据引用缺失，请重新保存密码").into()))?;
         let runtime = AuthRuntime {
             vault: vault.clone(),
             proxy_lease: Some(Arc::new(VaultLease::new(key, vault))),

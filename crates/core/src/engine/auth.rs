@@ -127,7 +127,7 @@ impl Engine {
             if rule.scheme == crate::ProxyAuthScheme::Socks5
                 && password.as_ref().is_some_and(|secret| !(1..=255).contains(&secret.expose().len()))
             {
-                return Err(Error::Authentication("SOCKS5 密码需为 1–255 字节".into()));
+                return Err(Error::Authentication(swoop_i18n::tr!("SOCKS5 密码需为 1–255 字节").into()));
             }
             match rule.storage {
                 CredentialStorage::Session => {
@@ -136,7 +136,7 @@ impl Engine {
                         password
                             .map(Arc::new)
                             .or_else(|| matching.and(kept_session))
-                            .ok_or_else(|| Error::Authentication("请输入代理会话密码".into()))?,
+                            .ok_or_else(|| Error::Authentication(swoop_i18n::tr!("请输入代理会话密码").into()))?,
                     );
                 }
                 CredentialStorage::System => {
@@ -148,19 +148,19 @@ impl Engine {
                     } else {
                         rule.credential_ref = matching.and_then(|old| old.credential_ref.clone());
                         if rule.credential_ref.is_none() {
-                            return Err(Error::Authentication("请输入要保存至系统凭据库的代理密码".into()));
+                            return Err(Error::Authentication(swoop_i18n::tr!("请输入要保存至系统凭据库的代理密码").into()));
                         }
                     }
                 }
                 CredentialStorage::CurrentUser => {
                     if password.is_some() {
-                        return Err(Error::Authentication("当前系统身份不接受代理密码".into()));
+                        return Err(Error::Authentication(swoop_i18n::tr!("当前系统身份不接受代理密码").into()));
                     }
                     rule.credential_ref = None;
                 }
             }
         } else if password.is_some() {
-            return Err(Error::Authentication("请先启用代理认证".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("请先启用代理认证").into()));
         }
         // The vault work above ran without the network lock. Commit only if the proxy identity
         // it was decided against is still the current one.
@@ -222,7 +222,7 @@ impl Engine {
             let auth = &network.auth;
             let previous = auth.rules.iter().find(|old| old.origin == rule.origin).cloned();
             if previous.is_none() && auth.rules.len() >= 128 {
-                return Err(Error::Authentication("站点认证最多保存 128 项".into()));
+                return Err(Error::Authentication(swoop_i18n::tr!("站点认证最多保存 128 项").into()));
             }
             (auth.vault.clone(), previous, auth.secrets.get(&rule.origin).cloned())
         };
@@ -237,7 +237,7 @@ impl Engine {
                     password
                         .map(Arc::new)
                         .or_else(|| matching.and(kept_session))
-                        .ok_or_else(|| Error::Authentication("请输入会话密码".into()))?,
+                        .ok_or_else(|| Error::Authentication(swoop_i18n::tr!("请输入会话密码").into()))?,
                 )
             }
             CredentialStorage::System => {
@@ -248,14 +248,14 @@ impl Engine {
                 } else {
                     rule.credential_ref = matching.and_then(|old| old.credential_ref.clone());
                     if rule.credential_ref.is_none() {
-                        return Err(Error::Authentication("请输入要保存至系统凭据库的密码".into()));
+                        return Err(Error::Authentication(swoop_i18n::tr!("请输入要保存至系统凭据库的密码").into()));
                     }
                 }
                 None
             }
             CredentialStorage::CurrentUser => {
                 if password.is_some() {
-                    return Err(Error::Authentication("当前系统身份不接受密码".into()));
+                    return Err(Error::Authentication(swoop_i18n::tr!("当前系统身份不接受密码").into()));
                 }
                 rule.credential_ref = None;
                 None

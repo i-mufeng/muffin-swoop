@@ -20,7 +20,7 @@ impl ProxyHttpClient {
     pub fn new(policy: NetworkPolicy, user_agent: &str, credentials: Option<ProxyCredentials>) -> Result<Self> {
         policy.validate()?;
         if policy.proxy_auth.as_ref() != credentials.as_ref().map(ProxyCredentials::rule) {
-            return Err(Error::Authentication("代理身份与凭据快照不匹配".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("代理身份与凭据快照不匹配").into()));
         }
         if let Some(rule) = &policy.proxy_auth {
             rule.check_capability()?;
@@ -46,7 +46,7 @@ impl ProxyHttpClient {
             || !url.username().is_empty()
             || url.password().is_some()
         {
-            return Err(Error::Authentication("HTTP 适配器拒绝 URL 凭据或代理认证请求头".into()));
+            return Err(Error::Authentication(swoop_i18n::tr!("HTTP 适配器拒绝 URL 凭据或代理认证请求头").into()));
         }
         let bypass = self.policy.proxy.as_ref().is_some_and(|proxy| proxy.bypasses(url));
         let inner = if let Some(credentials) = &self.credentials {
