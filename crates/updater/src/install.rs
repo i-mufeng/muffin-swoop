@@ -756,6 +756,8 @@ fn rename_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
 
 /// How long the helper waits for the application to release its instance lock.
 const EXIT_WAIT: Duration = Duration::from_secs(120);
+/// Locked by a running helper, in its staging directory, until its result is recorded.
+const HELPER_LOCK: &str = "helper.lock";
 
 pub fn run_helper(plan_path: &Path, token: &str) -> Result<()> {
     run_helper_inner(plan_path, token, None, EXIT_WAIT)
@@ -794,6 +796,22 @@ fn run_helper_inner(plan_path: &Path, token: &str, ready_path: Option<&Path>, ex
     }
     let lock = OpenOptions::new().read(true).write(true).open(lock_path).map_err(|e| e.to_string())?;
     let mut acquired = try_instance_lock(&lock)?;
+    // Held until the result is recorded. Another Swoop process can take the instance lock
+    // first; its cleanup must leave this directory alone while the helper still needs it.
+    let helper_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(plan_path.with_file_name(HELPER_LOCK))
+        .map_err(|e| e.to_string())?;
+    match helper_lock.try_lock_exclusive() {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            return Err("另一个更新助手正在处理此更新".into());
+        }
+        Err(error) => return Err(format!("无法锁定更新助手：{error}")),
+    }
     if let Some(ready_path) = ready_path {
         write_new_json(ready_path, &serde_json::json!({"token":token}))?;
     }
@@ -828,6 +846,9 @@ fn run_helper_inner(plan_path: &Path, token: &str, ready_path: Option<&Path>, ex
     let report_result = write_new_json(&report_path, &report);
     FileExt::unlock(&lock).map_err(|e| e.to_string())?;
     drop(lock);
+    // Recorded: the restarted application may clean this directory up right away.
+    let _ = FileExt::unlock(&helper_lock);
+    drop(helper_lock);
     if restart_safe {
         // The helper's own output goes to installer.log; the application must not inherit it.
         std::process::Command::new(&plan.executable)
@@ -915,7 +936,8 @@ pub struct Cleanup {
 /// Backups go only when `executable` is the installation the plan updated and it now runs
 /// `current` at or above the plan's version. Every file removed from an installation
 /// directory is first matched against the hash the journal recorded for it. Interrupted or
-/// manually recoverable updates are left exactly as they are.
+/// manually recoverable updates, and those a helper is still working on, are left exactly as
+/// they are.
 pub fn cleanup(updates: &Path, executable: &Path, current: &str) -> Cleanup {
     let mut report = Cleanup::default();
     let executable = canonical(executable).ok();
@@ -970,6 +992,11 @@ fn settle(
     let plan = read_json::<InstallPlan>(&directory.join("plan.json"))
         .ok()
         .filter(|plan| validate_shape(plan).is_ok() && same_path(&plan.journal_path, &journal_path));
+    // A helper still waiting for the instance lock (another Swoop process took it first) has
+    // not written its journal yet but installs from this directory and archive later.
+    if helper_running(directory) {
+        return (None, plan.and_then(|plan| plan.archive.file_name().map(|name| name.to_owned())));
+    }
     let Some(plan) = plan else {
         // Without a usable plan nothing outside this directory can be identified. Staging
         // that never reached the installation is disposable; a journal is kept for a person.
@@ -978,6 +1005,21 @@ fn settle(
     let archive = plan.archive.file_name().map(|name| name.to_owned());
     let verdict = if has_journal { settle_journal(&plan, executable, current) } else { settle_unapplied(&plan) };
     (verdict, archive)
+}
+/// Whether a helper started from this staging directory has not yet recorded its result.
+/// Anything but a free lock counts as running: deleting a live helper's files loses the update.
+fn helper_running(directory: &Path) -> bool {
+    let file = match OpenOptions::new().read(true).write(true).open(directory.join(HELPER_LOCK)) {
+        Ok(file) => file,
+        // Never started, or a helper from before this lock existed.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if file.try_lock_exclusive().is_err() {
+        return true;
+    }
+    let _ = FileExt::unlock(&file);
+    false
 }
 /// Never applied, or failed before the journal: only replacements named by this plan's
 /// random token can exist.

@@ -177,6 +177,53 @@ fn helper_waits_for_the_instance_lock_then_replaces_and_restarts_the_new_version
     assert_eq!(installed, ["build-info.txt", "swoop-cli.exe", "swoop.exe"]);
 }
 
+/// 应用收到就绪后退出，另一个 Swoop 进程抢先拿到实例锁：它启动时的清理不能删掉
+/// 助手还要用的暂存目录和更新包；助手拿到锁后照常安装。
+#[test]
+fn cleanup_keeps_what_a_helper_waiting_for_the_instance_lock_still_needs() {
+    if relaunched() {
+        return;
+    }
+    let new_executable = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    let fixture = fixture(&new_executable);
+    let updates = fixture.data.join("updates");
+    let staging = fixture.plan.parent().unwrap().to_owned();
+    let archive =
+        serde_json::from_slice::<swoop_updater::InstallPlan>(&std::fs::read(&fixture.plan).unwrap()).unwrap().archive;
+    let other = hold_instance_lock(&fixture.data);
+    let ready = fixture.plan.with_file_name("helper-ready.json");
+    let helper = {
+        let (plan, token, ready) = (fixture.plan.clone(), fixture.token.clone(), ready.clone());
+        std::thread::spawn(move || swoop_updater::run_helper_ready_within(&plan, &token, &ready, Duration::from_secs(60)))
+    };
+    wait_for(&ready, Duration::from_secs(10));
+
+    let report = swoop_updater::cleanup(&updates, &fixture.executable, env!("CARGO_PKG_VERSION"));
+    assert!(report.removed.is_empty() && report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.kept, std::slice::from_ref(&staging));
+    assert!(fixture.plan.exists() && ready.exists() && archive.exists());
+    assert!(!helper.is_finished());
+
+    FileExt::unlock(&other).unwrap();
+    drop(other);
+    helper.join().unwrap().unwrap();
+    assert_eq!(std::fs::read(&fixture.executable).unwrap(), new_executable);
+    wait_for(&fixture.data.join("restarted.txt"), Duration::from_secs(60));
+    assert!(swoop_updater::take_outcome(&updates).unwrap().installed);
+    // 助手记录结果后放开了自己的锁：同样的清理这次把暂存目录和更新包一并删除。
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let report = swoop_updater::cleanup(&updates, &fixture.executable, &feed_version());
+        if report.errors.is_empty() {
+            assert!(report.kept.is_empty(), "{report:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{report:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(!staging.exists() && !archive.exists());
+}
+
 #[test]
 fn helper_gives_up_without_touching_files_when_the_app_keeps_its_lock() {
     if relaunched() {
@@ -195,4 +242,8 @@ fn helper_gives_up_without_touching_files_when_the_app_keeps_its_lock() {
     assert!(!outcome.installed && outcome.original_restored, "{outcome:?}");
     assert_eq!(outcome.version, feed_version());
     assert_eq!(outcome.error.as_deref(), Some(error.as_str()));
+    // 放弃的助手已放开自己的锁：暂存目录与更新包不再有人要用。
+    let report = swoop_updater::cleanup(&fixture.data.join("updates"), &fixture.executable, env!("CARGO_PKG_VERSION"));
+    assert!(report.kept.is_empty() && report.errors.is_empty(), "{report:?}");
+    assert_eq!(std::fs::read_dir(fixture.data.join("updates")).unwrap().count(), 0);
 }
