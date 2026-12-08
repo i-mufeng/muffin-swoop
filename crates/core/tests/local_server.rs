@@ -329,10 +329,13 @@ fn overwrite_checks_sha256_before_replacing_original() {
     let status = wait_done(&engine, id, Duration::from_secs(10));
     let TaskStatus::Failed(message) = &status else { panic!("校验不符应失败，实际为 {status:?}") };
     let actual = format!("{:x}", Sha256::digest(body.as_slice()));
-    assert_eq!(message, &format!("SHA-256 校验不符：实际为 {actual}，文件已保留"));
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert_eq!(std::fs::read(previous).unwrap(), b"earlier copy");
     let saved = dir.path().join("checked.bin (1).sha256-mismatch").canonicalize().unwrap();
+    let kept = message
+        .strip_prefix(&format!("SHA-256 校验不符：实际为 {actual}，文件已保留于 "))
+        .unwrap_or_else(|| panic!("{message}"));
+    assert_eq!(std::path::Path::new(kept).canonicalize().unwrap(), saved);
     assert_eq!(std::fs::read(&saved).unwrap(), *body);
     rt.block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {

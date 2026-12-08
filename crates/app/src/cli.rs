@@ -29,6 +29,7 @@ fn help() -> String {
         ("add URL [--dir PATH] [--name NAME] [--queue ID]", tr!("将 HTTP(S)/FTP(S) 链接加入已有实例")),
         ("    [--header 'Name: Value']... [--header-file FILE]", tr!("附加 HTTP 请求头，可重复；文件中每行一个")),
         ("    [--cookie STRING] [--referer URL] [--user-agent STRING]", tr!("对应 Cookie、Referer、User-Agent 请求头")),
+        ("    [--sha256 HASH]", tr!("下载完成后校验 SHA-256，64 位十六进制")),
         ("pause ID", tr!("暂停任务")),
         ("resume ID", tr!("继续任务")),
         ("queue-start ID", tr!("启动队列")),
@@ -251,7 +252,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
         "add" => {
             let url = text(rest.next().ok_or(swoop_i18n::tr!("add 需要 HTTP(S)/FTP(S) 链接"))?)?;
             instance::download_url(&url)?;
-            let (mut directory, mut name, mut queue) = (None, None, None);
+            let (mut directory, mut name, mut queue, mut sha256) = (None, None, None, None);
             let mut headers = RequestHeaders::default();
             while let Some(option) = rest.next() {
                 let option = text(option)?;
@@ -264,6 +265,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                     "--cookie",
                     "--referer",
                     "--user-agent",
+                    "--sha256",
                 ];
                 if !known.contains(&option.as_str()) {
                     return Err(unknown_option(&option));
@@ -286,10 +288,13 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                     "--cookie" => headers.push("Cookie".into(), text(value)?),
                     "--referer" => headers.push("Referer".into(), text(value)?),
                     "--user-agent" => headers.push("User-Agent".into(), text(value)?),
+                    "--sha256" if sha256.is_none() => sha256 = Some(text(value)?),
                     _ => return Err(unknown_option(&option)),
                 }
             }
-            let command = Command::Add { url, directory, name, queue, headers };
+            let sha256 = crate::checksum::normalize_sha256(sha256.as_deref().unwrap_or_default())
+                .map_err(|_| swoop_i18n::tr!("SHA-256 需为 64 位十六进制"))?;
+            let command = Command::Add { url, directory, name, queue, headers, sha256 };
             command.validate()?;
             return Ok(Invocation::Request { data: data()?, command });
         }
@@ -632,6 +637,27 @@ mod tests {
     }
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+    #[test]
+    fn add_forwards_optional_sha256_and_rejects_missing_or_repeated_values() {
+        let url = "https://example.test/file.zip";
+        let checksum = format!(" {}\n{} ", "AB".repeat(16), "CD".repeat(16));
+        let canonical = "ab".repeat(16) + &"cd".repeat(16);
+        for (value, expected) in [(checksum.as_str(), Some(canonical.as_str())), (" \t ", None)] {
+            let Invocation::Request { command, .. } = parse(args(&["add", url, "--sha256", value])).unwrap() else {
+                panic!("add request");
+            };
+            let body = serde_json::to_value(command).unwrap();
+            assert_eq!(body.get("sha256").map(|value| value.as_str().unwrap()), expected);
+        }
+        let Invocation::Request { command, .. } = parse(args(&["add", url])).unwrap() else {
+            panic!("add request");
+        };
+        assert!(serde_json::to_value(command).unwrap().get("sha256").is_none());
+        assert!(parse(args(&["add", url, "--sha256"])).is_err());
+        assert!(parse(args(&["add", url, "--sha256", "", "--sha256", &checksum])).is_err());
+        assert!(parse(args(&["add", url, "--sha256", "ab12"])).is_err());
+        assert!(parse(args(&["add", url, "--sha256", &"zz".repeat(32)])).is_err());
     }
     #[test]
     fn strict_parser_and_absolute_paths() {

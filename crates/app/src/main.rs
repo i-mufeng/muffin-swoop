@@ -7,6 +7,7 @@ mod brand;
 mod bridge;
 mod browsers;
 mod categories;
+mod checksum;
 mod cli;
 mod clipboard;
 mod completion;

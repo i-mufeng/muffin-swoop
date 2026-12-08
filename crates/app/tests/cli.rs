@@ -1,6 +1,8 @@
 //! Runs the real `swoop-cli` executable as a child process against a control service hosted
 //! by this test process: the instance lock, the locator and the loopback HTTP channel are
 //! the production ones, and stdout is a pipe, as it is for any script.
+#[path = "../src/checksum.rs"]
+mod checksum;
 #[allow(dead_code)] // Only the server half and a few commands are exercised here.
 #[path = "../src/instance.rs"]
 mod instance;
