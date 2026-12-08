@@ -45,8 +45,8 @@ const messages = {
       items: [
         { tag: 'core', title: 'Rust 原生', desc: '内存安全、零运行时依赖，一个小巧二进制即可运行，启动快、占用低。' },
         { tag: '1–32 conn', title: '多线程分段加速', desc: '默认 8 连接，最高 32 连接分段下载；动态分段再平衡，慢连接绝不拖垮整体速度。' },
-        { tag: 'MV3', title: '浏览器接管 · 网页嗅探', desc: 'Chromium / Firefox 扩展在浏览器弹窗之前接管下载；被动嗅探页面音视频，随取随用。' },
-        { tag: 'byte-exact', title: '断点续传', desc: '分段进度持续持久化，暂停、退出、重启后从断点字节精确恢复，ETag 变更自动校验。' },
+        { tag: 'MV3', title: '浏览器接管 · 网页嗅探', desc: 'Chromium / Firefox 扩展在浏览器弹窗之前接管下载，配对令牌保护本机桥接；被动嗅探页面音视频。另有可选的 aria2 RPC 兼容接口，网盘助手等工具可直接投递任务。' },
+        { tag: 'byte-exact', title: '断点续传', desc: '分段进度持续持久化，暂停、退出、重启后从断点字节精确恢复；ETag 变更自动校验，完成后可按 SHA-256 核对文件，链接过期可从浏览器刷新地址续传。' },
         { tag: 'ffmpeg', title: '流媒体录制', desc: 'HLS / DASH / MMS 录制与直播时长上限，画质、音轨、字幕可选，转封装 MP4 / MKV。' },
         { tag: 'grabber', title: '整站镜像', desc: '按域名、深度、类型过滤抓取整站，支持 robots.txt 与预算上限，项目可断点续抓。' },
       ],
@@ -107,8 +107,8 @@ const messages = {
       items: [
         { tag: 'core', title: 'Native Rust', desc: 'Memory-safe with zero runtime dependencies. One small binary — fast to launch, light on resources.' },
         { tag: '1–32 conn', title: 'Multi-connection acceleration', desc: '8 connections by default, up to 32 per task. Dynamic segment rebalancing so one slow connection never stalls the file.' },
-        { tag: 'MV3', title: 'Browser takeover & sniffing', desc: 'Chromium / Firefox extension intercepts downloads before the browser dialog; passive media sniffing on any page.' },
-        { tag: 'byte-exact', title: 'Resumable downloads', desc: 'Per-segment progress is persisted continuously. Pause, quit, reboot — resume from the exact byte, with ETag revalidation.' },
+        { tag: 'MV3', title: 'Browser takeover & sniffing', desc: 'Chromium / Firefox extension intercepts downloads before the browser dialog, with a pairing token guarding the local bridge; passive media sniffing on any page. An optional aria2-compatible RPC endpoint accepts downloads from existing tools.' },
+        { tag: 'byte-exact', title: 'Resumable downloads', desc: 'Per-segment progress is persisted continuously. Pause, quit, reboot — resume from the exact byte, with ETag revalidation, optional SHA-256 verification, and expired links refreshed from the browser.' },
         { tag: 'ffmpeg', title: 'Stream recording', desc: 'HLS / DASH / MMS recording with live duration caps; quality, audio track and subtitle selection; remux to MP4 / MKV.' },
         { tag: 'grabber', title: 'Site mirroring', desc: 'Mirror whole sites with domain, depth and type filters, robots.txt support, budget limits and resumable projects.' },
       ],

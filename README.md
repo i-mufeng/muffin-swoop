@@ -56,6 +56,7 @@ Grab the latest build from [GitHub Releases](https://github.com/i-mufeng/muffin-
 - **Dynamic segment rebalancing** — a connection that finishes early steals half of the largest remaining segment, so a single slow connection never holds the whole file hostage.
 - **Resumable HTTP downloads** — per-segment progress is persisted continuously; pause, quit, and continue from the exact byte. Before resuming, Swoop re-validates ETag and file size and restarts cleanly if the remote file changed.
 - **Safe in-place writes** — files are pre-allocated and written through `.swoop` temporary files; removing an unfinished task cleans up its partial data. On Windows, finished downloads are marked as coming from the internet (Mark-of-the-Web, can be turned off).
+- **Integrity & resilience** — optional SHA-256 verification (a mismatch fails the task and keeps the file); free disk space is checked before starting; `Retry-After` is honoured when a server throttles with 429/503.
 - **FTP / FTPS** with the same queues, speed limits, quotas, and name-collision handling as HTTP; pause and retry resume with `REST` after checking size, modification time, and a 64 KiB overlap, and follow the manual or system proxy. See [FTP](docs/ftp.md).
 
 ### Media & sites
@@ -68,6 +69,8 @@ Grab the latest build from [GitHub Releases](https://github.com/i-mufeng/muffin-
 - **Chromium & Firefox extension (MV3)** intercepts downloads *before* the browser's download panel appears — on Chromium at the filename-determination stage, with automatic fallback to the browser if Swoop can't take over or you cancel Swoop's confirmation dialog. See [protocol & security](docs/browser-extension.md).
   Edge users can install it in one click from the [Edge Add-ons store](https://microsoftedge.microsoft.com/addons/detail/swoop/ecoapkmgaijhekboiplkojnpefddffkh); other Chromium-based browsers (360 Extreme/Secure, QQ, etc.) can drag the `.crx` from Releases onto the extensions page (360 Secure: `se://extensions/`; 360 Extreme: `chrome://myextensions/`).
 - **Passive media detection** records video/audio candidates on the page for you to pick; nothing downloads automatically.
+- A **pairing token** guards the local bridge; include/exclude takeover by file extension, Alt/Option-click leaves a download to the browser, and a task whose link expired (403/410) can be refreshed from the browser.
+- **aria2-compatible RPC** (off by default, 127.0.0.1 only) lets tools that send downloads to aria2 hand them to Swoop instead. See [aria2 RPC](docs/aria2-rpc.md).
 - Right-click any link, image, or video to send it to Swoop; the popup lists all links on the current page.
 
 ### Organization & control
