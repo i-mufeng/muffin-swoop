@@ -1227,7 +1227,17 @@ fn ensure_real_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn project_lock(private: &Path) -> Result<std::fs::File> {
+
+struct ProjectLock(std::fs::File);
+
+impl Drop for ProjectLock {
+    fn drop(&mut self) {
+        // Unix 上子进程仍可能短暂持有同一文件描述，不能只靠最后一次 close 释放 flock。
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+fn project_lock(private: &Path) -> Result<ProjectLock> {
     ensure_real_dir(private)?;
     let path = private.join("run.lock");
     if let Ok(metadata) = std::fs::symlink_metadata(&path)
@@ -1238,7 +1248,7 @@ fn project_lock(private: &Path) -> Result<std::fs::File> {
     let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
     fs2::FileExt::try_lock_exclusive(&file)
         .map_err(|error| Error::Project(format!("项目已在运行或无法取得独占锁：{error}")))?;
-    Ok(file)
+    Ok(ProjectLock(file))
 }
 fn verified_object(private: &Path, page: &PageRecord) -> Result<Vec<u8>> {
     ensure_real_dir(&private.join("objects"))?;
@@ -1290,6 +1300,8 @@ fn write_unique_or_same(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
+type OriginPace = Arc<Mutex<tokio::time::Instant>>;
+
 struct Context {
     config: GrabberConfig,
     start: Url,
@@ -1301,7 +1313,7 @@ struct Context {
     /// Per origin: parsed robots.txt, or why the origin is treated as disallowed.
     robots: Mutex<HashMap<String, std::result::Result<Arc<robots::Robots>, String>>>,
     /// Per origin: earliest start of the next request under its Crawl-delay.
-    pace: std::sync::Mutex<HashMap<String, Instant>>,
+    pace: std::sync::Mutex<HashMap<String, OriginPace>>,
     renders: tokio::sync::Semaphore,
     /// Parent of the temporary browser profiles of this project.
     profiles: PathBuf,
@@ -1510,18 +1522,23 @@ async fn fetch_robots(context: &Context, origin: &str) -> std::result::Result<ro
 }
 /// Spaces requests to one origin by its robots Crawl-delay.
 async fn pace(context: &Context, url: &Url, delay: Duration) -> std::result::Result<(), FetchError> {
-    let wait = {
-        let mut next = context.pace.lock().expect("crawl-delay lock poisoned");
-        let now = Instant::now();
-        let slot = next.entry(url.origin().ascii_serialization()).or_insert(now);
-        let start = (*slot).max(now);
-        *slot = start + delay;
-        start - now
+    let origin = url.origin().ascii_serialization();
+    let clock = {
+        let mut clocks = context.pace.lock().expect("crawl-delay lock poisoned");
+        clocks.entry(origin).or_insert_with(|| Arc::new(Mutex::new(tokio::time::Instant::now()))).clone()
     };
-    if wait.is_zero() {
-        return Ok(());
+    // 只排队等本源的锁。按实际放行时间推进，避免执行器晚唤醒时积压的请求一起发出。
+    tokio::select! {
+        biased;
+        _ = context.stop.cancelled() => Err(FetchError::Cancelled),
+        _ = async {
+            let mut next = clock.lock().await;
+            if *next > tokio::time::Instant::now() {
+                tokio::time::sleep_until(*next).await;
+            }
+            *next = tokio::time::Instant::now() + delay;
+        } => Ok(()),
     }
-    tokio::select! { biased; _ = context.stop.cancelled() => Err(FetchError::Cancelled), _ = tokio::time::sleep(wait) => Ok(()) }
 }
 /// `sitemap`: the entry is a sitemap, so a page in its place means the site has none.
 async fn fetch(context: &Arc<Context>, raw: &str, sitemap: bool) -> std::result::Result<Fetched, FetchError> {
@@ -1583,4 +1600,77 @@ async fn fetch(context: &Arc<Context>, raw: &str, sitemap: bool) -> std::result:
         return Ok(Fetched { source: PageSource::Network, url, content_type, charset, body: bytes });
     }
     Err(FetchError::Failed(format!("重定向超过 {} 次", context.config.max_redirects)))
+}
+
+#[cfg(test)]
+impl Context {
+    fn for_test(start: Url) -> Self {
+        let config = crate::GrabberConfig { start_url: start.to_string(), ..Default::default() };
+        Self {
+            config,
+            start,
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            stop: CancellationToken::new(),
+            used: Default::default(),
+            rendered_used: Default::default(),
+            limited: Default::default(),
+            robots: Default::default(),
+            pace: Default::default(),
+            renders: tokio::sync::Semaphore::new(renderer::MAX_RENDERS),
+            profiles: std::env::temp_dir(),
+            tunnel: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn project_lock_ends_with_the_operation_even_with_a_shared_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = project_lock(dir.path()).unwrap();
+        // 模拟并发创建的子进程尚未关闭继承的描述符。
+        let inherited = guard.0.try_clone().unwrap();
+        assert!(project_lock(dir.path()).is_err());
+        drop(guard);
+        let next = project_lock(dir.path()).unwrap();
+        drop(inherited);
+        assert!(project_lock(dir.path()).is_err());
+        drop(next);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_wake_does_not_compress_the_crawl_delay() {
+        let context = Context::for_test(Url::parse("https://example.test/").unwrap());
+        let delay = Duration::from_secs(1);
+        let wait = || pace(&context, &context.start, delay);
+        assert!(wait().await.is_ok());
+        let released = || async {
+            assert!(wait().await.is_ok());
+            tokio::time::Instant::now()
+        };
+        // 等两个请求都在排队后跨过多个间隔，模拟执行器迟迟没能唤醒它们。
+        let (first, second, ()) = tokio::join!(biased; released(), released(), tokio::time::advance(delay * 3));
+        assert!(second >= first + delay);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn crawl_delay_is_per_origin_and_all_waiters_can_cancel() {
+        let context = Context::for_test(Url::parse("https://example.test/").unwrap());
+        let delay = Duration::from_secs(1);
+        let wait = || pace(&context, &context.start, delay);
+        assert!(wait().await.is_ok());
+        let now = tokio::time::Instant::now();
+        let (first, second, ()) = tokio::join!(biased; wait(), wait(), async {
+            let other = Url::parse("https://other.test/").unwrap();
+            assert!(pace(&context, &other, delay).await.is_ok());
+            context.stop.cancel();
+        });
+        assert!(matches!(first, Err(FetchError::Cancelled)));
+        assert!(matches!(second, Err(FetchError::Cancelled)));
+        assert_eq!(tokio::time::Instant::now(), now);
+    }
 }
