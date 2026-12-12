@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -13,6 +13,9 @@ pub struct AddDialog {
     pub text: String,
     pub dir: String,
     pub error: Option<String>,
+    sha256: String,
+    sha256_open: bool,
+    imported_urls: HashSet<String>,
     want_focus: bool,
     /// aria2 RPC 调用在等用户确认；只含一个链接，提交时复用 `rpc_probe`
     rpc_reply: Option<tokio::sync::oneshot::Sender<TaskId>>,
@@ -114,6 +117,9 @@ impl AddDialog {
             text: String::new(),
             dir: dir.display().to_string(),
             error: None,
+            sha256: String::new(),
+            sha256_open: false,
+            imported_urls: HashSet::new(),
             want_focus: false,
             rpc_reply: None,
             rpc_probe: None,
@@ -224,11 +230,13 @@ impl AddDialog {
         self.rpc_probe = None;
         self.browser_headers.clear();
         self.browser_names.clear();
+        self.imported_urls.clear();
         self.browser_note = None;
         self.browser_pending.clear();
         // 丢弃还在等的应答：用户取消了，浏览器继续自己下载
         self.browser_probed.clear();
         self.shown_since = None;
+        self.clear_checksum();
         self.ftp.clear_credentials();
     }
 
@@ -236,6 +244,53 @@ impl AddDialog {
         self.ftp.clear_credentials();
         self.preview = None;
         self.error = None;
+    }
+
+    fn refresh_preview(&mut self, limit: usize) {
+        if self.preview.is_none() || self.preview_limit != limit {
+            let preview = self.urls(limit);
+            if preview.as_ref().is_ok_and(|urls| !self.accepts_checksum(urls)) {
+                self.clear_checksum();
+            }
+            self.preview = Some(preview);
+            self.preview_limit = limit;
+        }
+    }
+
+    fn clear_checksum(&mut self) {
+        self.sha256.clear();
+        self.sha256_open = false;
+    }
+
+    fn accepts_checksum(&self, urls: &[String]) -> bool {
+        matches!(urls, [url] if !self.browser_headers.contains_key(url) && !self.imported_urls.contains(url))
+    }
+
+    fn checksum_for_links(&self, urls: &[String]) -> swoop_core::Result<Option<String>> {
+        if self.accepts_checksum(urls) { crate::checksum::normalize_sha256(&self.sha256) } else { Ok(None) }
+    }
+
+    fn checksum_ui(&mut self, ui: &mut egui::Ui, p: &crate::theme::Palette) -> bool {
+        let mut valid = crate::checksum::normalize_sha256(&self.sha256).is_ok();
+        let title = if valid {
+            RichText::new(swoop_i18n::tr!("SHA-256（可选）"))
+        } else {
+            RichText::new(swoop_i18n::tr!("SHA-256 需为 64 位十六进制")).color(p.danger)
+        };
+        let header = egui::CollapsingHeader::new(title)
+            .id_salt("add_sha256")
+            .open(Some(self.sha256_open))
+            .show(ui, |ui| {
+                let field =
+                    super::field(&mut self.sha256).font(egui::FontId::monospace(12.0)).desired_width(f32::INFINITY);
+                if ui.add(field).changed() {
+                    valid = crate::checksum::normalize_sha256(&self.sha256).is_ok();
+                }
+            });
+        if header.header_response.clicked() {
+            self.sha256_open = !self.sha256_open;
+        }
+        valid
     }
 
     fn retain_failed(&mut self, retry: Vec<String>, failed: Vec<String>) {
@@ -250,6 +305,19 @@ impl AddDialog {
         self.shrink.is_some()
     }
 
+    /// 截图用：预填一个链接并展开 SHA-256
+    #[cfg(feature = "screenshot")]
+    pub fn open_with_checksum(&mut self, url: String, sha256: &str) {
+        self.open_with(Some(url));
+        self.sha256 = sha256.into();
+        self.sha256_open = true;
+    }
+
+    fn open_import(&mut self, text: String) {
+        self.imported_urls.extend(text.lines().map(str::to_owned));
+        self.open_with(Some(text));
+    }
+
     pub fn open_with(&mut self, prefill: Option<String>) {
         self.open = true;
         self.want_focus = true;
@@ -258,6 +326,7 @@ impl AddDialog {
         self.preview = None;
         if let Some(t) = prefill {
             // A newly supplied target must never inherit a login typed for an earlier draft.
+            self.clear_checksum();
             self.ftp.clear_credentials();
             if self.text.trim().is_empty() {
                 self.text = t;
@@ -360,7 +429,7 @@ impl SwoopApp {
         if let Some(result) = result {
             self.add_dialog.import = None;
             match result {
-                Ok(Some(text)) => self.add_dialog.open_with(Some(text)),
+                Ok(Some(text)) => self.add_dialog.open_import(text),
                 Ok(None) => {}
                 Err(error) => self.toasts.push_error(swoop_i18n::tr!("导入失败"), error),
             }
@@ -393,6 +462,7 @@ impl SwoopApp {
         let p = self.palette;
         let mut submit = false;
         let mut cancel = false;
+        let mut checksum_valid = true;
 
         if self.add_dialog.pos.is_none() {
             self.add_dialog.pos = super::popup::centered(ctx, SIZE, 0, self.hidden);
@@ -465,10 +535,7 @@ impl SwoopApp {
                 }
 
                 if !self.add_dialog.text.trim().is_empty() {
-                    if self.add_dialog.preview.is_none() || self.add_dialog.preview_limit != self.batch_limit {
-                        self.add_dialog.preview = Some(self.add_dialog.urls(self.batch_limit));
-                        self.add_dialog.preview_limit = self.batch_limit;
-                    }
+                    self.add_dialog.refresh_preview(self.batch_limit);
                     match self.add_dialog.preview.as_ref().unwrap() {
                         Ok(_) if rpc => {}
                         Ok(urls) => {
@@ -485,6 +552,9 @@ impl SwoopApp {
                                     });
                                 },
                             );
+                            if self.add_dialog.accepts_checksum(urls) {
+                                checksum_valid = self.add_dialog.checksum_ui(ui, &p);
+                            }
                         }
                         Err(error) => {
                             ui.label(RichText::new(error).size(12.0).color(p.danger));
@@ -597,8 +667,9 @@ impl SwoopApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        let start =
-                            ui.add_enabled_ui(!pending, |ui| primary_button(ui, &p, swoop_i18n::tr!("开始下载")));
+                        let start = ui.add_enabled_ui(!pending && checksum_valid, |ui| {
+                            primary_button(ui, &p, swoop_i18n::tr!("开始下载"))
+                        });
                         if start.inner.clicked() {
                             submit = true;
                         }
@@ -608,7 +679,7 @@ impl SwoopApp {
                     });
                 });
             });
-            if !pending && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+            if !pending && checksum_valid && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
                 submit = true;
             }
         });
@@ -640,6 +711,10 @@ impl SwoopApp {
             }
         };
 
+        let Ok(mut sha256) = self.add_dialog.checksum_for_links(&urls) else {
+            self.add_dialog.sha256_open = true;
+            return;
+        };
         if let Err(error) = self.add_dialog.ftp.validate_batch(&urls) {
             self.add_dialog.error = Some(error);
             return;
@@ -660,8 +735,8 @@ impl SwoopApp {
             // RPC 交来的目录已按分类规则选好（或由调用方指定），这里不再归类
             let (target_dir, route_base) =
                 if rpc { (dir.clone(), None) } else { self.categories.placement(&dir, &url, file_name.as_deref()) };
-            let options =
-                AddOptions { url: url.clone(), dir: target_dir, file_name, headers, route_base, sha256: None };
+            let sha256 = sha256.take();
+            let options = AddOptions { url: url.clone(), dir: target_dir, file_name, headers, route_base, sha256 };
             let result = if crate::ftp_settings::is_ftp(&url) {
                 self.add_dialog.ftp.prepare(&url).and_then(|(ftp, credentials)| {
                     self.engine.enqueue_ftp(options, self.add_dialog.queue, ftp, credentials).map_err(|e| e.to_string())
@@ -869,6 +944,66 @@ mod tests {
         {
             assert_eq!(expand_tilde(r"~\Downloads"), home.join("Downloads"));
             assert!(expand_tilde(r"~\Downloads").starts_with(&home), "不能变成盘符根下的 \\Downloads");
+        }
+    }
+
+    #[test]
+    fn sha256_is_limited_to_one_resolved_download() {
+        let mut draft = private_draft();
+        draft.sha256 = "aB ".repeat(32);
+        let urls = [draft.text.clone(), "https://other.test/file".into()];
+        assert_eq!(draft.checksum_for_links(&urls[..1]).unwrap(), Some("ab".repeat(32)));
+        assert_eq!(draft.checksum_for_links(&urls).unwrap(), None);
+        draft.sha256 = "typo".into();
+        assert!(draft.checksum_for_links(&urls[..1]).is_err());
+    }
+
+    #[test]
+    fn sha256_stays_unset_for_single_browser_or_file_import() {
+        let mut draft = AddDialog::new(Path::new("."));
+        let url = "https://first.test/file".to_owned();
+        draft.begin_from_browser(1, url.clone(), vec![]);
+        draft.finish_from_browser(1, probe("file"), None);
+        draft.sha256 = "aB".repeat(32);
+        assert_eq!(draft.checksum_for_links(std::slice::from_ref(&url)).unwrap(), None);
+        draft.close();
+        draft.open_import(url.clone());
+        draft.sha256 = "aB".repeat(32);
+        assert_eq!(draft.checksum_for_links(std::slice::from_ref(&url)).unwrap(), None);
+        assert_eq!(draft.checksum_for_links(&["https://other.test/file".into()]).unwrap(), Some("ab".repeat(32)));
+        draft.close();
+        draft.open_with(Some(url.clone()));
+        draft.sha256 = "cd".repeat(32);
+        assert_eq!(draft.checksum_for_links(&[url]).unwrap(), Some("cd".repeat(32)));
+    }
+
+    #[test]
+    fn sha256_survives_manual_url_edits_but_not_a_batch_or_new_draft() {
+        let mut draft = private_draft();
+        draft.sha256 = "ab".repeat(32);
+        draft.sha256_open = true;
+        for text in ["", "https://", "https://mirror.test/file"] {
+            draft.text = text.into();
+            draft.text_changed();
+            draft.refresh_preview(10);
+            assert_eq!(draft.sha256, "ab".repeat(32));
+            assert!(draft.sha256_open);
+        }
+        draft.text = "https://mirror.test/{1..2}".into();
+        draft.text_changed();
+        draft.refresh_preview(10);
+        assert!(draft.sha256.is_empty());
+        assert!(!draft.sha256_open);
+        let changes: [fn(&mut AddDialog); 2] = [AddDialog::close, |draft| {
+            draft.open_with(Some("https://other.test/file".into()));
+        }];
+        for change in changes {
+            let mut draft = private_draft();
+            draft.sha256 = "ab".repeat(32);
+            draft.sha256_open = true;
+            change(&mut draft);
+            assert!(draft.sha256.is_empty());
+            assert!(!draft.sha256_open);
         }
     }
 

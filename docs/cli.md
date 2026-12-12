@@ -10,7 +10,7 @@ macOS 可使用 `swoop` 的命令参数或包内的 `swoop-cli`；Windows 自动
 swoop-cli --help
 swoop-cli --version
 swoop-cli status
-swoop-cli add https://example.com/archive.zip --dir "$HOME/Downloads" --name archive.zip
+swoop-cli add https://example.com/archive.zip --dir "$HOME/Downloads" --name archive.zip --sha256 "${EXPECTED_SHA256:?}"
 swoop-cli pause 12
 swoop-cli resume 12
 swoop-cli queue-stop 1
@@ -44,6 +44,8 @@ swoop-cli --data-dir '/path/to/isolated data' status
 
 `exit`（别名 `quit`）让桌面应用按托盘菜单「退出」的同一路径退出：取消“全部完成后”倒计时和更新，停止媒体、抓取与浏览器桥，等后台工作收尾后关闭窗口并释放实例锁。成功响应为 `{"ok":true,"data":{"accepted":true}}`，只表示退出请求已被接受；需要确认进程已结束时，轮询 `status` 直到返回 3。Windows 安装包与卸载程序先用它请求退出，十秒后仍在运行才结束进程；退出码不是 0（请求没有送达）时立即结束。
 
+`add --sha256 HASH` 可指定预期文件指纹，值为 64 位十六进制字符，接受大小写并忽略空白；省略或留空时跳过校验。下载完成后校验文件，不符时任务标记为 `failed` 并保留文件：普通下载留在目标路径；覆盖同名文件或同步更新时原文件不动，下载结果另存为同目录的 `<原文件名>.sha256-mismatch`，桌面详情面板显示其路径。
+
 ## 输出与退出码
 
 控制命令始终输出一条 JSON；`--json` 还可让 help/version 输出 JSON。成功为 `{"ok":true,"data":...}`，失败为 `{"ok":false,"error":{"code":"...","message":"..."}}`，输出均在 stdout。无参数的 `swoop-cli` 显示帮助，无参数的 `swoop` 启动或唤醒桌面。
@@ -73,7 +75,7 @@ Windows 上输出到控制台时按 UTF-16 写入，任何代码页都能正确�
 
 控制请求是 `POST /v1/control`，要求精确的 loopback Host、`Content-Type: application/json` 及 `Authorization: Bearer TOKEN`。所有 `Origin`（包括浏览器扩展）以及 `Sec-Fetch-Site` 请求均拒绝，不提供 CORS。请求体上限 64 KiB，连接限时 5 秒，同时最多 16 条连接。客户端禁用代理和重定向，令牌只发到指定 loopback 端口，不写日志。
 
-请求示例结构：`{"command":"status"}`、`{"command":"quit"}`、`{"command":"pause","id":12}`、`{"command":"add","url":"https://example.com/a.zip","directory":"/absolute/path","name":null,"queue":null}`。`add` 可带可选字段 `"headers":[["Name","Value"],…]`，服务端按与 CLI 相同的规则校验；省略即无附加请求头。控制服务 accept 出错（如握手中断、句柄耗尽）时记日志并退避重试（50 ms 起，最长 1 秒），不会停止服务。控制文件属于本机用户身份凭据，不应复制或共享。
+请求示例结构：`{"command":"status"}`、`{"command":"quit"}`、`{"command":"pause","id":12}`、`{"command":"add","url":"https://example.com/a.zip","directory":"/absolute/path","name":null,"queue":null}`。`add` 可带可选字段 `"headers":[["Name","Value"],…]`，服务端按与 CLI 相同的规则校验；省略即无附加请求头；`add` 还可带 `"sha256"` 字符串，校验规则同 `--sha256`，默认省略。控制服务 accept 出错（如握手中断、句柄耗尽）时记日志并退避重试（50 ms 起，最长 1 秒），不会停止服务。控制文件属于本机用户身份凭据，不应复制或共享。
 
 Unix 控制目录权限为 `0700`，控制文件为 `0600`，拒绝其他用户可写的数据目录及控制文件符号链接。Windows 安装受保护 DACL，只允许当前用户账户（按 SID）和 SYSTEM 访问，并对新文件继承；不使用“所有者权限”，因为提权启动创建的文件归 Administrators 组所有，同一账户随后的普通启动会被锁在外面。每次启动都重新写入该 DACL。旧版本由提权启动建立的控制目录，普通令牌无权改写其 DACL：此时启动会弹出“无法使用数据目录”的错误对话框，需以管理员身份运行一次新版 Swoop 完成替换。ACL 设置失败则拒绝启动。自定义数据目录应位于当前用户拥有的本地目录；不支持把锁目录放到不能保证操作系统文件锁/ACL语义的共享文件系统。
 

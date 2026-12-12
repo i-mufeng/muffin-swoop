@@ -38,7 +38,10 @@ pub const VIEWS: &[&str] = &[
     "add",
     "add-ftp",
     "add-pending",
+    "add-sha256",
+    "add-sha256-invalid",
     "task-window",
+    "detail-checksum",
     "cards",
     "completed",
     "toast-error",
@@ -145,6 +148,18 @@ fn open_view(app: &mut SwoopApp, ctx: &egui::Context, view: &str) -> bool {
             "https://releases.ubuntu.com/24.04/ubuntu-24.04.3-desktop-amd64.iso".into(),
             Vec::new(),
         ),
+        // 展开 SHA-256：合法值，以及原地提示的非法值
+        "add-sha256" | "add-sha256-invalid" => {
+            let typed = "4c0a1dbd8a2f3e7b56d9c0e18f4a27b3d6e5c91f0a8b72d4e3c6f15a9b08d27e";
+            let typed = if view == "add-sha256" { typed } else { &typed[..40] };
+            app.add_dialog.open_with_checksum("https://download.example.com/tools/archive-2.4.1.zip".into(), typed);
+        }
+        // 覆盖时校验不符的失败任务：详情面板显示期望值、实际值和另存的文件
+        "detail-checksum" => {
+            app.toasts.items.clear();
+            app.selected = Some(swoop_core::TaskId(9009));
+            app.filter = crate::ui::Filter::Failed;
+        }
         // 演示模式下默认选中的那条假任务
         "task-window" => app.task_windows.open(ctx, crate::demo::SELECTED),
         // 自下而上：已完成、失败、下载中，再多一张排队的，看「+1」

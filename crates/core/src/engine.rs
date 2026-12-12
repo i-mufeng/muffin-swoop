@@ -1358,12 +1358,8 @@ fn spawn_run(inner: Arc<Inner>, shared: Arc<TaskShared>, cancel: CancellationTok
             Err(e) => {
                 // run_lock 保证这里清理的还是旧运行的区段，新运行尚未创建 worker。
                 shared.segments.lock().unwrap().reset_active();
-                // 快照保留可识别的校验结果，失败事件另带下载副本的位置。
-                let reason = match &e {
-                    Error::RetainedDownload { mismatch, .. } => mismatch.to_string(),
-                    _ => e.to_string(),
-                };
-                let failed = shared.set_run_status(generation, TaskStatus::Failed(reason));
+                // 校验不符另存的副本位置也写进快照，详情面板据此指出保留文件，重启后仍在。
+                let failed = shared.set_run_status(generation, TaskStatus::Failed(e.to_string()));
                 persist(&inner, &shared);
                 if failed {
                     tracing::warn!(task = id.0, "下载失败: {e}");
