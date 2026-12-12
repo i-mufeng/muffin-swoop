@@ -211,7 +211,13 @@ mod tests {
             error,
             crate::Error::InsufficientSpace { needed, available } if needed == 3 << 20 && available == (1 << 20) + 5
         ));
-        assert_eq!(error.to_string(), "磁盘空间不足：还需 3 MiB，可用 1 MiB");
+        {
+            let _locale = crate::test_locale(swoop_i18n::Language::Chinese);
+            assert_eq!(error.to_string(), "磁盘空间不足：还需 3 MiB，可用 1 MiB");
+        }
+        let _locale = crate::test_locale(swoop_i18n::Language::English);
+        let rounded = ensure_space((2 << 20) + 1, (2 << 20) - 1).unwrap_err();
+        assert_eq!(rounded.to_string(), "Not enough disk space. Need 3 MiB, 1 MiB available.");
     }
 
     #[test]

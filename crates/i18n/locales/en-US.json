@@ -185,6 +185,7 @@
   "Swoop 已在运行，但没有响应。请稍后再试，或结束已有的 Swoop 进程后重新启动。": "Swoop is already running but is not responding. Try again shortly, or end the existing Swoop process and start it again.",
   "Swoop 无法打开数据库：{error}": "Swoop could not open its database: {error}",
   "Swoop 界面无法启动：{error}": "The Swoop window could not start: {error}",
+  "磁盘空间不足：还需 {needed} MiB，可用 {available} MiB": "Not enough disk space. Need {needed} MiB, {available} MiB available.",
   "SHA-256（可选）": "SHA-256 (optional)",
   "SHA-256 需为 64 位十六进制": "Enter a 64-digit hexadecimal SHA-256 checksum",
   "下载完成后校验 SHA-256，64 位十六进制": "Verify the SHA-256 checksum (64 hex digits) when the download completes",

@@ -1,5 +1,11 @@
 use thiserror::Error;
 
+fn disk_space_message(needed: u64, available: u64) -> String {
+    let needed = needed.div_ceil(1 << 20);
+    let available = available / (1 << 20);
+    swoop_i18n::trf!("磁盘空间不足：还需 {needed} MiB，可用 {available} MiB")
+}
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("站点认证错误: {0}")]
@@ -34,7 +40,7 @@ pub enum Error {
     RangeMismatch,
     #[error("下载期间远端文件发生了变化；重新开始任务会按新版本从头下载")]
     RemoteChanged,
-    #[error("磁盘空间不足：还需 {} MiB，可用 {} MiB", .needed.div_ceil(1 << 20), .available / (1 << 20))]
+    #[error("{}", disk_space_message(*.needed, *.available))]
     InsufficientSpace { needed: u64, available: u64 },
     #[error("SHA-256 需为 64 位十六进制")]
     InvalidChecksum,
