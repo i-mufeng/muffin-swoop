@@ -58,7 +58,7 @@ button {
 }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 button:hover { filter: brightness(1.05); }
-input[type="number"], textarea, select {
+input[type="number"], input[type="text"], input[type="password"], textarea, select {
   font: inherit;
   color: var(--text);
   background: var(--bg);

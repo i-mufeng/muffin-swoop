@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +44,7 @@ pub struct SwoopApp {
     pub add_dialog: AddDialog,
     /// 路径输入框旁「浏览」打开的系统选择对话框
     pub browse: crate::ui::browse::Browse,
+    pub refresh_prompts: VecDeque<crate::ui::detail::RefreshPrompt>,
     pub show_settings: bool,
     pub default_dir: PathBuf,
     pub limit_enabled: bool,
@@ -60,7 +62,7 @@ pub struct SwoopApp {
     pub aria2_rpc_secret: String,
     pub aria2_rpc_error: Option<String>,
     pub(crate) aria2_rpc: crate::aria2_rpc::Server<crate::bridge::RpcBackend>,
-    pub(crate) rpc_dialogs: std::collections::VecDeque<AddDialog>,
+    pub(crate) rpc_dialogs: VecDeque<AddDialog>,
     /// 最近一次启动桥接失败的原因（端口被占用等），设置页展示
     pub bridge_error: Option<String>,
     pub toasts: Toasts,
@@ -203,6 +205,7 @@ impl SwoopApp {
             // 演示模式默认选中第一条，方便截图看到详情面板
             selected: crate::demo::enabled().then_some(crate::demo::SELECTED),
             detail_last: None,
+            refresh_prompts: VecDeque::new(),
             add_dialog,
             browse: Default::default(),
             show_settings: false,
@@ -282,6 +285,13 @@ impl SwoopApp {
             return;
         }
         if self.bridge.port() == Some(self.bridge_port) {
+            return;
+        }
+        if let Err(error) = self.bridge.load_pairing_token(&self.store) {
+            self.bridge.stop();
+            let reason = swoop_i18n::trf!("无法读取或保存配对令牌：{error}");
+            self.toasts.push_error(swoop_i18n::tr!("浏览器集成未启动"), &reason);
+            self.bridge_error = Some(reason);
             return;
         }
         match self.bridge.start(self.bridge_port) {
@@ -568,9 +578,9 @@ impl SwoopApp {
                         self.rpc_dialogs.push_back(draft);
                     }
                 }
-                BridgeEvent::AskPending { token, url, headers } => {
+                BridgeEvent::AskPending { token, url, headers, source } => {
                     // 新建对话框是独立窗口，主窗口隐藏时也不必调出来
-                    self.add_dialog.begin_from_browser(token, url, headers);
+                    self.add_dialog.begin_from_browser(token, url, headers, source);
                 }
                 BridgeEvent::Ask { token, probe, reply } => {
                     self.add_dialog.finish_from_browser(token, probe, reply);
@@ -580,6 +590,28 @@ impl SwoopApp {
                         self.toasts.push_info(swoop_i18n::tr!("已交还浏览器下载"), reason);
                         // 草稿可能随之关闭，同一批里的下一次询问又会打开新草稿
                         self.retain_browse();
+                    }
+                }
+                BridgeEvent::RefreshProposed { id, token, url, filename, size, deadline } => {
+                    if self.quitting || self.updates.installing() {
+                        self.bridge.respond_refresh(id, token, false);
+                    } else {
+                        self.refresh_prompts.push_back(crate::ui::detail::RefreshPrompt {
+                            id,
+                            token,
+                            url,
+                            filename,
+                            size,
+                            deadline,
+                        });
+                        self.completion.countdown.cancel();
+                        self.show_window(ctx);
+                    }
+                }
+                BridgeEvent::RefreshFinished { id, token, result } => {
+                    self.refresh_prompts.retain(|prompt| (prompt.id, prompt.token) != (id, token));
+                    if let Some(Err(error)) = result {
+                        self.toasts.push_error(swoop_i18n::tr!("刷新地址失败"), error);
                     }
                 }
                 BridgeEvent::Media { source, auth } => {
@@ -718,6 +750,7 @@ impl SwoopApp {
             && !self.completion.busy()
             && !self.startup.busy()
             && self.file_conflict.is_none()
+            && self.refresh_prompts.is_empty()
             && !self.site_auth_editor.as_ref().is_some_and(|editor| editor.busy())
             && !self.network_editor.as_ref().is_some_and(|editor| editor.busy())
             && !self.task_transfer.busy()
@@ -1048,6 +1081,7 @@ impl eframe::App for SwoopApp {
         self.grabber_ui(&ctx);
         self.completion_ui(&ctx);
         self.file_conflict_ui(&ctx);
+        self.link_refresh_ui(&ctx);
         self.toasts_ui(&ctx);
         self.popups_ui(&ctx);
         #[cfg(windows)]

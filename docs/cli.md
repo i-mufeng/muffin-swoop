@@ -69,7 +69,7 @@ Windows 上输出到控制台时按 UTF-16 写入，任何代码页都能正确�
 
 ## 本机控制协议
 
-浏览器桥的 `GET /ping` 和 `POST /tasks` 保持原协议，见 `browser-extension.md`。CLI 不使用浏览器桥，不因关闭浏览器集成或修改其端口而失效。
+浏览器扩展可通过 `GET /ping` 检测桌面端，提交 `POST /tasks` 时须携带浏览器配对令牌。CLI 使用独立的本机控制端口与凭据，关闭浏览器集成或更改桥接端口后仍可使用。[浏览器桥接协议](browser-extension.md)
 
 实例另外绑定 `127.0.0.1` 的随机端口，将 `{protocol:1,port,token}` 写入数据目录下 `.swoop-control/locator.json`。该文件不用于判断所有权；客户端先检查 `.swoop-control/instance.lock` 的操作系统文件锁。正常退出清除 locator；启动持有锁后先清理崩溃留下的 locator。锁文件不删除，避免多个 inode 产生双实例。Windows 上旧版以管理员身份启动时建的控制目录归 Administrators 组所有，同一账户的普通令牌连权限都改不了；启动时把它移到同级的 `.swoop-control.unusable-*` 再重建。目录里有文件仍被打开（例如提权运行的实例持有锁）时系统拒绝移动，启动照常报错。
 

@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ fn make_body(len: usize) -> Vec<u8> {
 struct Server {
     url: String,
     range_requests: Arc<AtomicUsize>,
+    failure_status: Arc<AtomicU16>,
     /// 收到的每个请求的全部头部行（小写、去掉行尾）
     requests: Arc<Mutex<Vec<Vec<String>>>>,
 }
@@ -71,16 +72,19 @@ fn start_server_with(body: Arc<Vec<u8>>, opts: ServerOpts) -> Server {
         Some(_) => format!("http://{addr}/dl.php?id=1"),
         None => format!("http://{addr}/files/{}", opts.file_name),
     };
+    let failure_status = Arc::new(AtomicU16::new(0));
+    let failure = failure_status.clone();
     let (counter2, requests2) = (counter.clone(), requests.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { break };
             let (body, opts) = (body.clone(), opts.clone());
             let (counter, requests) = (counter2.clone(), requests2.clone());
-            std::thread::spawn(move || handle(stream, body, &opts, &counter, &requests));
+            let status = failure.load(Ordering::Relaxed);
+            std::thread::spawn(move || handle(stream, body, &opts, &counter, &requests, status));
         }
     });
-    Server { url, range_requests: counter, requests }
+    Server { url, range_requests: counter, requests, failure_status }
 }
 
 fn handle(
@@ -89,6 +93,7 @@ fn handle(
     opts: &ServerOpts,
     counter: &AtomicUsize,
     requests: &Mutex<Vec<Vec<String>>>,
+    failure_status: u16,
 ) {
     let (support_range, file_name, chunk_delay) = (opts.support_range, opts.file_name.as_str(), opts.chunk_delay);
     let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -116,6 +121,10 @@ fn handle(
         requests.push(lines);
         requests.len()
     };
+    if failure_status != 0 {
+        let _ = write!(stream, "HTTP/1.1 {failure_status} Expired\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
     if seen <= opts.throttle_first {
         let _ = stream.write_all(
             b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1242,6 +1251,7 @@ fn refreshed_urls_resume_only_with_matching_strong_etag_and_size_after_restart()
     let body = Arc::new(make_body(1024 * 1024));
     for (old_etag, new_etag, same_size, preserve) in [
         (None, None, true, false),
+        (Some("\""), Some("\""), true, false),
         (Some("W/\"same\""), Some("W/\"same\""), true, false),
         (Some("\"old\""), Some("\"new\""), true, false),
         (Some("\"same\""), Some("\"same\""), false, false),
@@ -1318,6 +1328,192 @@ fn refreshed_urls_resume_only_with_matching_strong_etag_and_size_after_restart()
         );
         assert!(!store.load_tasks().unwrap()[0].source_changed);
     }
+}
+
+#[test]
+fn browser_refreshes_expired_tasks_and_only_resumes_the_same_entity() {
+    use sha2::{Digest, Sha256};
+    use swoop_core::{BrowserDownload, MAIN_QUEUE_ID, Store};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let old_body = Arc::new(make_body(1024 * 1024));
+    let source_page = "https://example.test/releases/download?page=2";
+    let opts = ServerOpts {
+        support_range: true,
+        file_name: "remote.bin".into(),
+        chunk_delay: Duration::from_millis(20),
+        require: Some("cookie: old".into()),
+        etag: Some(r#""original""#.into()),
+        script_type: None,
+        throttle_first: 0,
+    };
+    for (status, same_entity) in [(403, true), (410, false)] {
+        let old = start_server_with(old_body.clone(), opts.clone());
+        let new_body =
+            if same_entity { old_body.clone() } else { Arc::new(old_body.iter().map(|byte| byte ^ 0xff).collect()) };
+        let new = start_server_with(
+            new_body.clone(),
+            ServerOpts {
+                require: Some("cookie: fresh".into()),
+                etag: if same_entity { opts.etag.clone() } else { Some(r#""replacement""#.into()) },
+                ..opts.clone()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::in_memory().unwrap());
+        let config = Config { connections: 1, ..Config::default() };
+        let engine = Engine::with_store(rt.handle().clone(), config.clone(), store.clone());
+        let headers = vec![
+            ("Cookie".into(), "old".into()),
+            ("Authorization".into(), "old-secret".into()),
+            ("Referer".into(), "https://example.test/".into()),
+        ];
+        let probe = rt.block_on(engine.probe_url(&old.url, &headers)).unwrap();
+        let id = engine
+            .enqueue_browser_download(
+                AddOptions {
+                    url: old.url.clone(),
+                    headers,
+                    dir: dir.path().into(),
+                    file_name: Some("saved-as.bin".into()),
+                    ..Default::default()
+                },
+                MAIN_QUEUE_ID,
+                BrowserDownload {
+                    source_page: Some(source_page.into()),
+                    file_name: Some("browser-name.bin".into()),
+                    ..Default::default()
+                },
+                Some(probe),
+            )
+            .unwrap();
+        wait_until("部分文件已落盘", || engine.snapshot_one(id).unwrap().downloaded >= 65536);
+        engine.pause(id).unwrap();
+        wait_until("下载已暂停", || engine.queues()[0].active_count == 0);
+        old.failure_status.store(status, Ordering::Relaxed);
+        engine.resume(id).unwrap();
+        assert!(wait_done(&engine, id, Duration::from_secs(3)).is_expired_link());
+        wait_until("失效任务已退出", || engine.queues()[0].active_count == 0);
+        drop(engine);
+        if !same_entity {
+            // 旧任务将未完成区段直接写入目标文件；换源重下也要覆盖其中的旧字节。
+            let mut record = store.load_tasks().unwrap().remove(0);
+            assert!(record.part_file);
+            std::fs::rename(dir.path().join("saved-as.bin.swoop"), dir.path().join("saved-as.bin")).unwrap();
+            record.part_file = false;
+            store.save_task(&record).unwrap();
+        }
+        let engine = Engine::with_store(rt.handle().clone(), config, store);
+        engine.load(false).unwrap();
+        let mut properties = engine.task_properties(id).unwrap();
+        properties.sha256 = Some(format!("{:x}", Sha256::digest(new_body.as_slice())));
+        engine.set_task_properties(id, properties.clone()).unwrap();
+        let target = engine.link_refresh_target(id).unwrap();
+        assert_eq!(target.file_name, "browser-name.bin");
+        assert_eq!(target.referrer.as_deref(), Some(source_page));
+        assert_eq!(target.size, Some(old_body.len() as u64));
+        assert_eq!(target.url, old.url);
+        assert!(engine.refresh_task_url(&target, &new.url, vec![("Cookie".into(), "bad\nheader".into())]).is_err());
+        assert_eq!(engine.link_refresh_target(id).as_ref(), Some(&target));
+        engine.refresh_task_url(&target, &new.url, vec![("Cookie".into(), "fresh".into())]).unwrap();
+        assert!(engine.refresh_task_url(&target, &old.url, vec![]).is_err());
+        assert_eq!(wait_done(&engine, id, Duration::from_secs(10)), TaskStatus::Completed);
+        assert_eq!(engine.snapshot().len(), 1);
+        assert_eq!(engine.task_properties(id).unwrap(), properties);
+        assert_eq!(std::fs::read(dir.path().join("saved-as.bin")).unwrap(), *new_body);
+        let requests = new.requests.lock().unwrap();
+        assert!(requests.iter().flatten().all(|h| !h.starts_with("authorization:") && !h.starts_with("referer:")));
+        let range =
+            requests.iter().flatten().find(|h| h.starts_with("range: bytes=") && *h != "range: bytes=0-0").unwrap();
+        assert_eq!(range.starts_with("range: bytes=0-"), !same_entity, "{range}");
+    }
+}
+
+#[test]
+fn browser_refresh_preserves_queue_routing_and_overwrite_checksum_after_restart() {
+    use swoop_core::{BrowserDownload, FileConflictPolicy, Store};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let body = Arc::new(make_body(64 * 1024));
+    let old = script_server(body.clone(), "application/pdf", Duration::ZERO);
+    old.failure_status.store(403, Ordering::Relaxed);
+    let new = script_server(body.clone(), "application/pdf", Duration::ZERO);
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let documents = base.join("Documents");
+    std::fs::create_dir(&documents).unwrap();
+    std::fs::write(documents.join("dl.pdf"), b"original").unwrap();
+    let store = Arc::new(Store::in_memory().unwrap());
+    let engine = Engine::with_store(rt.handle().clone(), Config::default(), store.clone());
+    let queue = engine.create_queue("按时下载", 1).unwrap();
+    let id = engine
+        .enqueue_browser_download(
+            AddOptions { sha256: Some("00".repeat(32)), ..routed_options(&old, base) },
+            queue,
+            BrowserDownload {
+                source_page: Some("https://example.test/download#item".into()),
+                file_name: Some("dl.pdf".into()),
+                size: Some(body.len() as u64),
+            },
+            None,
+        )
+        .unwrap();
+    engine.start_queue(queue).unwrap();
+    assert!(wait_done(&engine, id, Duration::from_secs(3)).is_expired_link());
+    wait_until("失效任务已退出", || engine.queues().iter().all(|q| q.active_count == 0));
+    engine.stop_queue(queue).unwrap();
+    let target = engine.link_refresh_target(id).unwrap();
+    assert_eq!(target.referrer.as_deref(), Some("https://example.test/download"));
+    engine.refresh_task_url(&target, &new.url, vec![]).unwrap();
+    drop(engine);
+
+    let engine = Engine::with_store(rt.handle().clone(), Config::default(), store);
+    engine.load(false).unwrap();
+    assert_eq!(engine.queue_for_task(id), Some(queue));
+    assert_eq!(engine.snapshot_one(id).unwrap().status, TaskStatus::Queued);
+    engine.set_destination_router(Some(pdf_router(Arc::new(AtomicUsize::new(0)), "Documents")));
+    engine.set_file_conflict_policy(FileConflictPolicy::Overwrite).unwrap();
+    engine.start_queue(queue).unwrap();
+    let status = wait_done(&engine, id, Duration::from_secs(10));
+    assert!(matches!(&status, TaskStatus::Failed(reason) if reason.contains("SHA-256")), "{status:?}");
+    assert_eq!(std::fs::read(documents.join("dl.pdf")).unwrap(), b"original");
+    assert_eq!(std::fs::read(documents.join("dl.pdf.sha256-mismatch")).unwrap(), *body);
+}
+
+#[test]
+fn failed_first_probe_keeps_browser_metadata_for_refresh() {
+    use swoop_core::{BrowserDownload, MAIN_QUEUE_ID};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = start_server(Arc::new(make_body(16)), true, "opaque");
+    server.failure_status.store(410, Ordering::Relaxed);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(rt.handle().clone(), Config::default());
+    let id = engine
+        .enqueue_browser_download(
+            queued_options(&server, dir.path(), "saved.bin"),
+            MAIN_QUEUE_ID,
+            BrowserDownload {
+                file_name: Some("original.bin".into()),
+                size: Some(16),
+                source_page: Some("https://example.test/item/42".into()),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(wait_done(&engine, id, Duration::from_secs(3)).is_expired_link());
+    let target = engine.link_refresh_target(id).unwrap();
+    assert_eq!(target.file_name, "original.bin");
+    assert_eq!(target.size, Some(16));
+    assert_eq!(target.referrer.as_deref(), Some("https://example.test/item/42"));
+    wait_until("旧下载完成收尾", || engine.queues()[0].active_count == 0);
+    engine.update_task_url(id, &server.url, None).unwrap();
+    assert!(engine.link_refresh_target(id).is_none(), "旧地址的失败不属于手动修改的新地址");
+    engine.resume(id).unwrap();
+    assert!(wait_done(&engine, id, Duration::from_secs(3)).is_expired_link());
+    let edited = engine.link_refresh_target(id).unwrap();
+    assert!(edited.referrer.is_none() && edited.size.is_none() && edited.file_name.is_empty());
+    assert!(engine.refresh_task_url(&target, &target.url, vec![]).is_err());
 }
 
 #[test]

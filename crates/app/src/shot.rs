@@ -42,6 +42,8 @@ pub const VIEWS: &[&str] = &[
     "add-sha256-invalid",
     "task-window",
     "detail-checksum",
+    "link-refresh",
+    "link-refresh-confirm",
     "cards",
     "completed",
     "toast-error",
@@ -147,6 +149,7 @@ fn open_view(app: &mut SwoopApp, ctx: &egui::Context, view: &str) -> bool {
             1,
             "https://releases.ubuntu.com/24.04/ubuntu-24.04.3-desktop-amd64.iso".into(),
             Vec::new(),
+            Default::default(),
         ),
         // 展开 SHA-256：合法值，以及原地提示的非法值
         "add-sha256" | "add-sha256-invalid" => {
@@ -159,6 +162,22 @@ fn open_view(app: &mut SwoopApp, ctx: &egui::Context, view: &str) -> bool {
             app.toasts.items.clear();
             app.selected = Some(swoop_core::TaskId(9009));
             app.filter = crate::ui::Filter::Failed;
+        }
+        "link-refresh" | "link-refresh-confirm" => {
+            let id = swoop_core::TaskId(9008);
+            app.toasts.items.clear();
+            app.selected = Some(id);
+            app.filter = crate::ui::Filter::Failed;
+            if view == "link-refresh-confirm" {
+                app.refresh_prompts.push_back(crate::ui::detail::RefreshPrompt {
+                    id,
+                    token: 1,
+                    url: "https://cdn.example.com/downloads/backup-2026-10.tar.gz".into(),
+                    filename: "backup-2026-10.tar.gz".into(),
+                    size: 1424 * 1024 * 1024,
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+                });
+            }
         }
         // 演示模式下默认选中的那条假任务
         "task-window" => app.task_windows.open(ctx, crate::demo::SELECTED),

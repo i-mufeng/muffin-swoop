@@ -5,6 +5,8 @@ import type { Settings } from "./settings";
 /** chrome.downloads.DownloadItem 里用到的字段 */
 export interface DownloadLike {
   url: string;
+  finalUrl?: string;
+  filename?: string;
   /** 已知的文件大小；未知时浏览器给 -1 或 0 */
   fileSize: number;
   totalBytes: number;
@@ -27,7 +29,25 @@ export function shouldIntercept(item: DownloadLike, s: Settings): Decision {
   }
   // blob: / data: / file: 等只有浏览器自己能取到
   if (url.protocol !== "http:" && url.protocol !== "https:") return skip(`不接管 ${url.protocol} 链接`);
-  if (s.excludedDomains.some((d) => matchesDomain(url.hostname, d))) return skip("域名在排除列表中");
+  let target = url;
+  if (item.finalUrl && item.finalUrl !== item.url) {
+    try { target = new URL(item.finalUrl); } catch { /* 沿用原始 URL */ }
+  }
+  // 自动接管可能读取跳转两端的 Cookie，任一域名被排除都要放行。
+  if (s.excludedDomains.some((d) => matchesDomain(url.hostname, d) || matchesDomain(target.hostname, d))) {
+    return skip("域名在排除列表中");
+  }
+  if (s.includedExtensions.length || s.excludedExtensions.length) {
+    let name = item.filename?.split(/[\\/]/).pop();
+    if (!name) {
+      name = target.pathname.split("/").pop() ?? "";
+      try { name = decodeURIComponent(name); } catch { /* 保留原始文件名 */ }
+    }
+    const lower = name.toLowerCase();
+    const matches = (ext: string) => lower.length > ext.length + 1 && lower.endsWith(`.${ext}`);
+    if (s.excludedExtensions.some(matches)) return skip("扩展名在排除列表中");
+    if (s.includedExtensions.length && !s.includedExtensions.some(matches)) return skip("扩展名不在包含列表中");
+  }
   const size = knownSize(item);
   if (s.minSizeMB > 0 && size !== undefined && size < s.minSizeMB * 1024 * 1024) return skip("小于大小阈值");
   return { take: true };
@@ -36,6 +56,42 @@ export function shouldIntercept(item: DownloadLike, s: Settings): Decision {
 export function knownSize(item: Pick<DownloadLike, "fileSize" | "totalBytes">): number | undefined {
   const n = item.fileSize > 0 ? item.fileSize : item.totalBytes;
   return n > 0 ? n : undefined;
+}
+
+export function downloadResponseSize(status: number, headers: readonly { name: string; value?: string }[]): number | undefined {
+  const header = (name: string) => headers.find((h) => h.name.toLowerCase() === name)?.value?.trim();
+  const encoding = header("content-encoding");
+  if (encoding && encoding.toLowerCase() !== "identity") return undefined;
+  const length = status === 206 ? /^bytes \d+-\d+\/(\d+)$/i.exec(header("content-range") ?? "")?.[1]
+    : status === 200 ? header("content-length") : undefined;
+  if (!length || !/^\d+$/.test(length)) return undefined;
+  const size = Number(length);
+  return Number.isSafeInteger(size) && size > 0 ? size : undefined;
+}
+
+/** 任务来源仅供本机匹配，不用于生成 HTTP Referer。 */
+export function sourcePage(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const page = new URL(raw);
+    if (!/^https?:$/.test(page.protocol)) return undefined;
+    page.username = page.password = page.hash = "";
+    return page.href;
+  } catch { return undefined; }
+}
+
+export interface RefreshCandidate { id: number; filename: string; size: number; referrer: string }
+
+export function matchRefreshCandidate(candidates: readonly RefreshCandidate[], filename?: string, size?: number, page?: string):
+  RefreshCandidate | "ambiguous" | "incomplete" | undefined {
+  const basename = filename?.split(/[\\/]/).pop();
+  const source = sourcePage(page);
+  const known = size !== undefined && Number.isSafeInteger(size) && size > 0;
+  const matches = candidates.filter((candidate) =>
+    (!basename || candidate.filename === basename) && (!known || candidate.size === size) && (!source || sourcePage(candidate.referrer) === source));
+  if (!matches.length) return undefined;
+  if (!basename || !known || !source) return "incomplete";
+  return matches.length > 1 ? "ambiguous" : matches[0];
 }
 
 /** `example.com` 同时匹配自身和所有子域名 */
@@ -59,6 +115,30 @@ export function parseDomainList(text: string): string[] {
     if (d && !out.includes(d)) out.push(d);
   }
   return out;
+}
+
+export function parseExtensionList(text: string): string[] {
+  const entries = text.toLowerCase().split(/[\s,，;；]+/).map((entry) => entry.replace(/^\*?\./, ""));
+  return [...new Set(entries.filter((entry) => /^[a-z0-9][a-z0-9_+-]*(\.[a-z0-9][a-z0-9_+-]*)*$/.test(entry)))];
+}
+
+function withoutFragment(url: string): string {
+  return url.split("#", 1)[0]!;
+}
+
+export const BYPASS_LIFETIME = 60_000;
+
+export interface BypassClick { url: string; source: string; at: number; until?: number }
+
+export function matchesBypass(click: BypassClick,
+  item: { url: string; referrer?: string; byExtensionId?: string; startTime?: string }): boolean {
+  if (item.byExtensionId || withoutFragment(click.url) !== withoutFragment(item.url)) return false;
+  const started = Date.parse(item.startTime ?? "");
+  if (started < click.at || (click.until !== undefined && !(started < click.until))) return false;
+  if (!item.referrer) return true;
+  const source = withoutFragment(click.source);
+  const referrer = withoutFragment(item.referrer);
+  return referrer === source || referrer === new URL(source).origin + "/";
 }
 
 export interface PageLink {

@@ -1,25 +1,29 @@
 //! 浏览器桥接：只绑 127.0.0.1 的本地 HTTP 服务，接收浏览器扩展交来的下载。
 //!
-//! 协议与安全边界见 `docs/browser-extension.md`。扩展只看 HTTP 状态：200 表示 Swoop 已接手，
-//! 浏览器取消自己的下载；其它一律回退给浏览器继续。
+//! 协议与安全边界见 `docs/browser-extension.md`。Swoop 接收新任务或更新原任务后返回 200，
+//! 浏览器收到有效响应再取消自己的下载。
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{CONTENT_TYPE, HOST, HeaderValue, ORIGIN};
+use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue, ORIGIN, WWW_AUTHENTICATE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
-use swoop_core::{AddOptions, Engine, ProbeInfo, TaskId, TaskSnapshot, TaskStatus};
+use swoop_core::{
+    AddOptions, BrowserDownload, Engine, LinkRefreshTarget, MAIN_QUEUE_ID, ProbeInfo, Store, TaskId, TaskSnapshot,
+    TaskStatus,
+};
 
 use crate::aria2_rpc::protocol::{Action, AddUri, Backend, Download};
 use tokio::runtime::Handle;
@@ -27,6 +31,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_PORT: u16 = 51230;
+const PAIRING_KEY: &str = "bridge_pairing_token";
 const MAX_BODY: usize = 64 * 1024;
 /// 接管前的探测上限；扩展那边在等，超时就让浏览器自己下
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -34,6 +39,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// 请求体读取上限
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Chromium 会在约 15 秒后释放文件名回调，留出识别下载和返回响应的时间。
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 /// 询问模式下探测超过这么久还没结束，就先弹出新建对话框
 const ASK_GRACE: Duration = Duration::from_millis(100);
 /// 扩展声明 `await_user` 时，询问模式最多等用户在对话框里决定这么久；通过 /ping 告诉扩展
@@ -88,6 +95,7 @@ pub enum BridgeEvent {
         token: u64,
         url: String,
         headers: Vec<(String, String)>,
+        source: BrowserDownload,
     },
     /// 询问模式：探测成功，对话框补上文件名和大小；提交时复用这次探测，不再请求一次
     Ask {
@@ -100,6 +108,20 @@ pub enum BridgeEvent {
     AskWithdrawn {
         token: u64,
         reason: String,
+    },
+    RefreshProposed {
+        id: TaskId,
+        token: u64,
+        url: String,
+        filename: String,
+        size: u64,
+        deadline: Instant,
+    },
+    RefreshFinished {
+        id: TaskId,
+        token: u64,
+        /// None 表示已取消或连接已关闭。
+        result: Option<Result<(), String>>,
     },
 }
 
@@ -185,8 +207,9 @@ struct Shared {
     mode: Mutex<BridgeMode>,
     dir: Mutex<PathBuf>,
     categories: Mutex<crate::categories::Categories>,
-    last_ping: Mutex<Option<SystemTime>>,
-    /// 询问模式下每次交接的编号，对应 `AskPending` 与随后的 `Ask` / `AskWithdrawn`
+    pairing: Mutex<Pairing>,
+    refresh: Mutex<HashMap<TaskId, RefreshEntry>>,
+    /// 连接桌面事件与异步请求的编号
     next_token: AtomicU64,
     /// 询问模式等用户决定的上限；测试里调短
     ask_wait: Duration,
@@ -195,10 +218,87 @@ struct Shared {
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
+#[derive(Default)]
+struct Pairing {
+    token: Option<String>,
+    last_ping: Option<SystemTime>,
+    /// 相同令牌下已通过鉴权、仍在等待的交接请求。
+    revoked: CancellationToken,
+}
+
+impl Pairing {
+    fn accepts(&self, authorization: Option<&str>) -> bool {
+        let Some(expected) = self.token.as_deref() else { return false };
+        let Some(actual) = authorization.and_then(|v| v.strip_prefix("Bearer ")) else { return false };
+        actual.len() == expected.len() && actual.bytes().zip(expected.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+    }
+
+    fn replace_token(&mut self, token: String) {
+        self.revoked.cancel();
+        *self = Self { token: Some(token), ..Default::default() };
+    }
+
+    fn reset(&mut self, store: &Store) -> anyhow::Result<()> {
+        let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        store.set_setting(PAIRING_KEY, &token)?;
+        self.replace_token(token);
+        Ok(())
+    }
+}
+
 impl Shared {
     fn emit(&self, ev: BridgeEvent) {
         let _ = self.events.send(ev);
         (self.wake)();
+    }
+
+    fn refresh_entries(&self) -> MutexGuard<'_, HashMap<TaskId, RefreshEntry>> {
+        let mut entries = self.refresh.lock().unwrap();
+        entries.retain(|id, entry| self.engine.link_refresh_target(*id).as_ref() == Some(&entry.target));
+        entries
+    }
+}
+
+#[derive(Serialize)]
+struct RefreshCandidate {
+    id: TaskId,
+    filename: String,
+    size: u64,
+    referrer: String,
+}
+
+struct RefreshEntry {
+    target: LinkRefreshTarget,
+    candidate: RefreshCandidate,
+    approval: Option<RefreshApproval>,
+}
+
+struct RefreshApproval {
+    token: u64,
+    decision: Option<oneshot::Sender<bool>>,
+}
+
+/// 连接中止时撤回本次确认。编号确保旧请求的清理不会撤回后续发出的请求。
+struct PendingRefresh<'a> {
+    shared: &'a Shared,
+    id: TaskId,
+    token: u64,
+    result: Option<Result<(), String>>,
+}
+
+impl Drop for PendingRefresh<'_> {
+    fn drop(&mut self) {
+        {
+            let mut entries = self.shared.refresh.lock().unwrap();
+            if entries
+                .get(&self.id)
+                .and_then(|entry| entry.approval.as_ref())
+                .is_some_and(|approval| approval.token == self.token)
+            {
+                entries.remove(&self.id);
+            }
+        }
+        self.shared.emit(BridgeEvent::RefreshFinished { id: self.id, token: self.token, result: self.result.take() });
     }
 }
 
@@ -228,15 +328,23 @@ impl AskReply {
 struct PendingAsk<'a> {
     shared: &'a Shared,
     stopped: &'a CancellationToken,
+    revoked: &'a CancellationToken,
     token: u64,
     settled: bool,
 }
 
 impl<'a> PendingAsk<'a> {
-    fn begin(shared: &'a Shared, stopped: &'a CancellationToken, url: &str, headers: &[(String, String)]) -> Self {
+    fn begin(
+        shared: &'a Shared,
+        stopped: &'a CancellationToken,
+        revoked: &'a CancellationToken,
+        url: &str,
+        headers: &[(String, String)],
+        source: BrowserDownload,
+    ) -> Self {
         let token = shared.next_token.fetch_add(1, Ordering::Relaxed);
-        shared.emit(BridgeEvent::AskPending { token, url: url.to_string(), headers: headers.to_vec() });
-        Self { shared, stopped, token, settled: false }
+        shared.emit(BridgeEvent::AskPending { token, url: url.to_string(), headers: headers.to_vec(), source });
+        Self { shared, stopped, revoked, token, settled: false }
     }
 
     /// 把探测结果交给对话框。带 `reply` 时还在等用户决定，之后由 `settle` / `withdraw` 收尾
@@ -262,6 +370,8 @@ impl Drop for PendingAsk<'_> {
         if !self.settled {
             let reason = if self.stopped.is_cancelled() {
                 swoop_i18n::tr!("浏览器集成已关闭")
+            } else if self.revoked.is_cancelled() {
+                swoop_i18n::tr!("配对令牌已重置")
             } else {
                 swoop_i18n::tr!("浏览器已断开连接")
             };
@@ -296,7 +406,8 @@ impl Bridge {
             mode: Mutex::new(mode),
             dir: Mutex::new(dir),
             categories: Mutex::new(crate::categories::Categories::default()),
-            last_ping: Mutex::new(None),
+            pairing: Mutex::default(),
+            refresh: Mutex::default(),
             next_token: AtomicU64::new(1),
             ask_wait: ASK_WAIT,
             events: tx,
@@ -326,6 +437,7 @@ impl Bridge {
     pub fn stop(&mut self) {
         if let Some(r) = self.running.take() {
             r.cancel.cancel();
+            self.shared.refresh.lock().unwrap().clear();
             tracing::info!(port = r.port, "浏览器桥接已停止");
         }
     }
@@ -350,9 +462,74 @@ impl Bridge {
         *self.shared.categories.lock().unwrap() = categories;
     }
 
-    /// 最近一次扩展心跳的时间
+    pub fn load_pairing_token(&self, store: &Store) -> anyhow::Result<()> {
+        let mut pairing = self.shared.pairing.lock().unwrap();
+        let token = store.get_setting(PAIRING_KEY)?;
+        if let Some(token) = token.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+            if pairing.token.as_ref() != Some(&token) {
+                pairing.replace_token(token);
+                self.shared.refresh.lock().unwrap().clear();
+            }
+        } else {
+            pairing.reset(store)?;
+            self.shared.refresh.lock().unwrap().clear();
+        }
+        Ok(())
+    }
+
+    pub fn pairing_token(&self) -> Option<String> {
+        self.shared.pairing.lock().unwrap().token.clone()
+    }
+
+    pub fn reset_pairing_token(&self, store: &Store) -> anyhow::Result<()> {
+        let mut pairing = self.shared.pairing.lock().unwrap();
+        pairing.reset(store)?;
+        self.shared.refresh.lock().unwrap().clear();
+        Ok(())
+    }
+
+    pub fn arm_refresh(&self, id: TaskId) -> Result<String, String> {
+        if self.running.is_none() {
+            return Err(swoop_i18n::tr!("当前任务无法从浏览器刷新地址").into());
+        }
+        let mut entries = self.shared.refresh_entries();
+        if let Some(entry) = entries.get(&id) {
+            return Ok(entry.candidate.referrer.clone());
+        }
+        let target = self
+            .shared
+            .engine
+            .link_refresh_target(id)
+            .ok_or_else(|| swoop_i18n::tr!("当前任务无法从浏览器刷新地址").to_string())?;
+        let referrer = target.referrer.as_deref().and_then(normalize_http_url);
+        let size = target.size.filter(|&size| size > 0);
+        let (false, Some(referrer), Some(size)) = (target.file_name.is_empty(), referrer, size) else {
+            return Err(swoop_i18n::tr!("缺少来源页或文件大小，请在下载属性中手动更新地址").into());
+        };
+        let candidate = RefreshCandidate { id, filename: target.file_name.clone(), size, referrer: referrer.clone() };
+        entries.insert(id, RefreshEntry { target, candidate, approval: None });
+        Ok(referrer)
+    }
+
+    pub fn refresh_armed(&self, id: TaskId) -> bool {
+        self.shared.refresh_entries().contains_key(&id)
+    }
+
+    pub fn cancel_refresh(&self, id: TaskId) {
+        self.shared.refresh.lock().unwrap().remove(&id);
+    }
+
+    pub fn respond_refresh(&self, id: TaskId, token: u64, accepted: bool) -> bool {
+        let mut entries = self.shared.refresh_entries();
+        let Some(approval) = entries.get_mut(&id).and_then(|entry| entry.approval.as_mut()) else {
+            return false;
+        };
+        approval.token == token && approval.decision.take().is_some_and(|decision| decision.send(accepted).is_ok())
+    }
+
+    /// 最近一次配对成功的扩展心跳
     pub fn last_ping(&self) -> Option<SystemTime> {
-        *self.shared.last_ping.lock().unwrap()
+        self.shared.pairing.lock().unwrap().last_ping
     }
 
     pub fn try_recv(&self) -> Option<BridgeEvent> {
@@ -479,7 +656,7 @@ async fn handle(
     stopped: CancellationToken,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
-    let header = |name| req.headers().get(name).and_then(|v: &HeaderValue| v.to_str().ok());
+    let header = |name| req.headers().get(name).map(|v: &HeaderValue| v.to_str().unwrap_or(""));
     if let Err(reason) = authorize(header(HOST), header(ORIGIN), port) {
         tracing::warn!(host = ?header(HOST), origin = ?header(ORIGIN), "拒绝桥接请求: {reason}");
         return Ok(error(StatusCode::FORBIDDEN, reason));
@@ -489,7 +666,12 @@ async fn handle(
     }
     let resp = match (req.method(), req.uri().path()) {
         (&Method::GET, "/ping") => {
-            *shared.last_ping.lock().unwrap() = Some(SystemTime::now());
+            let mut pairing = shared.pairing.lock().unwrap();
+            let paired = pairing.accepts(header(AUTHORIZATION));
+            if paired {
+                pairing.last_ping = Some(SystemTime::now());
+            }
+            let refresh_pending = paired && !shared.refresh_entries().is_empty();
             reply(
                 StatusCode::OK,
                 json!({
@@ -498,15 +680,43 @@ async fn handle(
                     "media_handoff": true,
                     "media_cookies": true,
                     "ask_wait_secs": shared.ask_wait.as_secs(),
+                    "protocol": 2,
+                    "paired": paired,
+                    "refresh_pending": refresh_pending,
                 }),
             )
         }
-        // 用户关掉集成或改端口后，进行中的探测与等待不能再建任务
-        (&Method::POST, "/tasks") => tokio::select! {
-            resp = post_task(&shared, &stopped, req) => resp,
+        // 关闭集成、切换端口或撤销配对时，同时中止请求体读取、探测和等待用户确认。
+        (&Method::POST, "/tasks") => {
+            let revoked = {
+                let pairing = shared.pairing.lock().unwrap();
+                if !pairing.accepts(header(AUTHORIZATION)) {
+                    return Ok(pairing_required());
+                }
+                pairing.revoked.clone()
+            };
+            tokio::select! {
+                biased;
+                _ = stopped.cancelled() => error(StatusCode::SERVICE_UNAVAILABLE, swoop_i18n::tr!("浏览器集成已关闭")),
+                _ = revoked.cancelled() => pairing_required(),
+                resp = post_task(&shared, &stopped, &revoked, req) => resp,
+            }
+        }
+        (&Method::GET, "/refresh") => {
+            let pairing = shared.pairing.lock().unwrap();
+            if pairing.accepts(header(AUTHORIZATION)) {
+                let entries = shared.refresh_entries();
+                let candidates: Vec<_> = entries.values().map(|entry| &entry.candidate).collect();
+                reply(StatusCode::OK, json!({ "candidates": candidates }))
+            } else {
+                pairing_required()
+            }
+        }
+        (&Method::POST, "/refresh") => tokio::select! {
             _ = stopped.cancelled() => error(StatusCode::SERVICE_UNAVAILABLE, swoop_i18n::tr!("浏览器集成已关闭")),
+            resp = post_refresh(&shared, &stopped, req) => resp,
         },
-        (_, "/ping" | "/tasks") => error(StatusCode::METHOD_NOT_ALLOWED, swoop_i18n::tr!("不支持的方法")),
+        (_, "/ping" | "/tasks" | "/refresh") => error(StatusCode::METHOD_NOT_ALLOWED, swoop_i18n::tr!("不支持的方法")),
         _ => error(StatusCode::NOT_FOUND, swoop_i18n::tr!("未知路径")),
     };
     Ok(resp)
@@ -520,6 +730,10 @@ struct TaskRequest {
     url: String,
     #[serde(default)]
     referrer: Option<String>,
+    #[serde(default)]
+    source_page: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
     #[serde(default)]
     headers: Vec<(String, String)>,
     /// 浏览器看到的 MIME 与大小（来自 downloads 事件）；有就用来核对重新探测的结果
@@ -538,6 +752,22 @@ struct TaskRequest {
     /// 浏览器还拿着这次下载：询问模式下等用户确认或取消再回答，取消回 409 让浏览器继续下
     #[serde(default)]
     await_user: bool,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, serde(deny_unknown_fields))]
+struct RefreshRequest {
+    id: TaskId,
+    url: String,
+    filename: String,
+    size: u64,
+    source_page: String,
+    #[serde(default)]
+    referrer: Option<String>,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    #[serde(default)]
+    redirect_cookies: Vec<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -618,7 +848,16 @@ fn mismatch(expected_mime: Option<&str>, expected_size: Option<u64>, info: &swoo
     }
 }
 
-async fn post_task(shared: &Shared, stopped: &CancellationToken, req: Request<Incoming>) -> Response<Full<Bytes>> {
+fn normalize_http_url(url: &str) -> Option<String> {
+    let mut url = url::Url::parse(url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+async fn read_json<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, (StatusCode, String)> {
     // 要求 JSON：网页的"简单请求"（text/plain 表单）无法带这个类型，多一道防线
     let is_json = req
         .headers()
@@ -626,24 +865,141 @@ async fn post_task(shared: &Shared, stopped: &CancellationToken, req: Request<In
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("application/json"));
     if !is_json {
-        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, swoop_i18n::tr!("需要 application/json"));
+        return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, swoop_i18n::tr!("需要 application/json").into()));
     }
-    let body = match tokio::time::timeout(BODY_TIMEOUT, Limited::new(req.into_body(), MAX_BODY).collect()).await {
-        Ok(Ok(b)) => b.to_bytes(),
-        Ok(Err(_)) => return error(StatusCode::PAYLOAD_TOO_LARGE, swoop_i18n::tr!("请求体过大或读取失败")),
-        Err(_) => return error(StatusCode::REQUEST_TIMEOUT, swoop_i18n::tr!("请求体读取超时")),
-    };
-    let task: TaskRequest = match serde_json::from_slice(&body) {
-        Ok(t) => t,
-        Err(e) => return error(StatusCode::BAD_REQUEST, &swoop_i18n::trf!("请求体无效：{e}")),
-    };
+    let body = tokio::time::timeout(BODY_TIMEOUT, Limited::new(req.into_body(), MAX_BODY).collect())
+        .await
+        .map_err(|_| (StatusCode::REQUEST_TIMEOUT, swoop_i18n::tr!("请求体读取超时").to_string()))?
+        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, swoop_i18n::tr!("请求体过大或读取失败").into()))?;
+    serde_json::from_slice(&body.to_bytes()).map_err(|e| (StatusCode::BAD_REQUEST, swoop_i18n::trf!("请求体无效：{e}")))
+}
 
-    let mut headers = task.headers;
-    if let Some(r) = task.referrer.filter(|r| !r.is_empty())
-        && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("referer"))
+fn add_referrer(headers: &mut Vec<(String, String)>, referrer: Option<String>) {
+    if let Some(value) = referrer.filter(|r| !r.is_empty())
+        && !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("referer"))
     {
-        headers.push(("Referer".into(), r));
+        headers.push(("Referer".into(), value));
     }
+}
+
+async fn post_refresh(shared: &Shared, cancel: &CancellationToken, req: Request<Incoming>) -> Response<Full<Bytes>> {
+    let authorization = req.headers().get(AUTHORIZATION).and_then(|value| value.to_str().ok()).map(str::to_owned);
+    if !shared.pairing.lock().unwrap().accepts(authorization.as_deref()) {
+        return pairing_required();
+    }
+    let task: RefreshRequest = match read_json(req).await {
+        Ok(task) => task,
+        Err((status, reason)) => return error(status, &reason),
+    };
+    let Some(url) = normalize_http_url(&task.url) else {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, swoop_i18n::tr!("仅支持不含用户名密码的 HTTP(S) 链接"));
+    };
+    let source_page = normalize_http_url(&task.source_page);
+    let mut headers = task.headers;
+    add_referrer(&mut headers, task.referrer);
+    headers.extend(redirect_cookie_headers(&url, &task.redirect_cookies));
+    if let Err(reason) = swoop_core::probe::build_headers(&headers) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, &reason.to_string());
+    }
+
+    let stale = || error(StatusCode::CONFLICT, swoop_i18n::tr!("刷新地址请求已失效"));
+    let (mut pending, decision) = {
+        let pairing = shared.pairing.lock().unwrap();
+        if !pairing.accepts(authorization.as_deref()) {
+            return pairing_required();
+        }
+        let mut entries = shared.refresh_entries();
+        if !entries.contains_key(&task.id) || cancel.is_cancelled() {
+            return stale();
+        }
+        let mismatch = || error(StatusCode::UNPROCESSABLE_ENTITY, swoop_i18n::tr!("下载信息与待刷新任务不匹配"));
+        let mut matching = entries.values_mut().filter(|entry| {
+            entry.candidate.filename == task.filename
+                && entry.candidate.size == task.size
+                && source_page.as_deref() == Some(entry.candidate.referrer.as_str())
+        });
+        let Some(entry) = matching.next() else { return mismatch() };
+        if matching.next().is_some() {
+            return error(
+                StatusCode::CONFLICT,
+                swoop_i18n::tr!("有多个待刷新的任务符合本次下载，请在 Swoop 中只保留一个待刷新任务"),
+            );
+        }
+        if entry.candidate.id != task.id {
+            return mismatch();
+        }
+        if entry.approval.is_some() {
+            return stale();
+        }
+        let token = shared.next_token.fetch_add(1, Ordering::Relaxed);
+        let (sender, decision) = oneshot::channel();
+        entry.approval = Some(RefreshApproval { token, decision: Some(sender) });
+        (PendingRefresh { shared, id: task.id, token, result: None }, decision)
+    };
+    let deadline = Instant::now() + REFRESH_TIMEOUT;
+    shared.emit(BridgeEvent::RefreshProposed {
+        id: task.id,
+        token: pending.token,
+        url: url.clone(),
+        filename: task.filename,
+        size: task.size,
+        deadline,
+    });
+
+    match tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline.into()) => None,
+        answer = decision => Some(answer),
+    } {
+        Some(Ok(true)) => {}
+        Some(Ok(false)) => return error(StatusCode::CONFLICT, swoop_i18n::tr!("动作已取消")),
+        Some(Err(_)) => return stale(),
+        None => {
+            let reason = swoop_i18n::tr!("等待确认刷新地址超时");
+            pending.result = Some(Err(reason.into()));
+            return error(StatusCode::REQUEST_TIMEOUT, reason);
+        }
+    }
+
+    // 在更新前再核对配对与本次确认，防止令牌重置、取消或服务重启后使用旧请求。
+    let updated = {
+        let pairing = shared.pairing.lock().unwrap();
+        let entries = shared.refresh.lock().unwrap();
+        let entry = entries
+            .get(&task.id)
+            .filter(|entry| entry.approval.as_ref().is_some_and(|approval| approval.token == pending.token));
+        let Some(entry) = entry else { return stale() };
+        if !pairing.accepts(authorization.as_deref()) || cancel.is_cancelled() {
+            return stale();
+        }
+        shared.engine.refresh_task_url(&entry.target, &url, headers)
+    };
+    match updated {
+        Ok(()) => {
+            pending.result = Some(Ok(()));
+            reply(StatusCode::OK, json!({ "id": task.id }))
+        }
+        Err(reason) => {
+            let reason = reason.to_string();
+            let response = error(StatusCode::UNPROCESSABLE_ENTITY, &reason);
+            pending.result = Some(Err(reason));
+            response
+        }
+    }
+}
+
+async fn post_task(
+    shared: &Shared,
+    stopped: &CancellationToken,
+    revoked: &CancellationToken,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let task: TaskRequest = match read_json(req).await {
+        Ok(task) => task,
+        Err((status, reason)) => return error(status, &reason),
+    };
+    let mut headers = task.headers;
+    add_referrer(&mut headers, task.referrer);
 
     if task.media.is_some() {
         let source = swoop_media::MediaSource { url: task.url, headers };
@@ -659,6 +1015,14 @@ async fn post_task(shared: &Shared, stopped: &CancellationToken, req: Request<In
         return reply(StatusCode::OK, json!({ "id": null, "file_name": name, "size": null }));
     }
     headers.extend(redirect_cookie_headers(&task.url, &task.redirect_cookies));
+    let source_page = task.source_page.as_deref().and_then(normalize_http_url);
+    let filename = task.filename.filter(|name| {
+        !name.is_empty()
+            && !matches!(name.as_str(), "." | "..")
+            && !name.contains(['/', '\\'])
+            && !name.chars().any(char::is_control)
+    });
+    let source = BrowserDownload { source_page, file_name: filename, size: task.size.filter(|&size| size > 0) };
     let mode = *shared.mode.lock().unwrap();
     let started = Instant::now();
     let (pending, probed) = {
@@ -671,7 +1035,7 @@ async fn post_task(shared: &Shared, stopped: &CancellationToken, req: Request<In
             BridgeMode::Silent => None,
         };
         let pending = (mode == BridgeMode::Ask && matches!(early, None | Some(Ok(Ok(_)))))
-            .then(|| PendingAsk::begin(shared, stopped, &task.url, &headers));
+            .then(|| PendingAsk::begin(shared, stopped, revoked, &task.url, &headers, source.clone()));
         let probed = match early {
             Some(probed) => probed,
             None => probe.await,
@@ -699,7 +1063,8 @@ async fn post_task(shared: &Shared, stopped: &CancellationToken, req: Request<In
             return error(StatusCode::UNPROCESSABLE_ENTITY, &reason);
         }
     };
-    tracing::info!(name = %info.file_name, size = ?info.size, "收到浏览器下载");
+    let size = info.size.or(source.size);
+    tracing::info!(name = %info.file_name, ?size, "收到浏览器下载");
 
     match mode {
         BridgeMode::Silent => {
@@ -708,20 +1073,17 @@ async fn post_task(shared: &Shared, stopped: &CancellationToken, req: Request<In
             // 复用刚才的探测，少请求一次：一次性/限次链接经不起反复请求
             // 目录已经按探测到的文件名选好，不需要引擎再归类
             let options = AddOptions { url: task.url, dir, headers, ..Default::default() };
-            match shared.engine.add_probed(options, info.clone()) {
+            match shared.engine.enqueue_browser_download(options, MAIN_QUEUE_ID, source, Some(info.clone())) {
                 Ok(id) => {
                     shared.emit(BridgeEvent::Added { id, file_name: info.file_name.clone(), rpc: false });
-                    reply(StatusCode::OK, json!({ "id": id.0, "file_name": info.file_name, "size": info.size }))
+                    reply(StatusCode::OK, json!({ "id": id.0, "file_name": info.file_name, "size": size }))
                 }
                 Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
             }
         }
         BridgeMode::Ask => {
             let accepted = |id: Option<TaskId>| {
-                reply(
-                    StatusCode::OK,
-                    json!({ "id": id.map(|id| id.0), "file_name": info.file_name, "size": info.size }),
-                )
+                reply(StatusCode::OK, json!({ "id": id.map(|id| id.0), "file_name": info.file_name, "size": size }))
             };
             let Some(pending) = pending else { return accepted(None) };
             if !task.await_user {
@@ -789,8 +1151,18 @@ fn reply(status: StatusCode, body: serde_json::Value) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
         .body(Full::new(Bytes::from(body.to_string())))
         .expect(swoop_i18n::tr!("静态响应头"))
+}
+
+fn pairing_required() -> Response<Full<Bytes>> {
+    let mut response = reply(
+        StatusCode::UNAUTHORIZED,
+        json!({ "code": "pairing_required", "error": swoop_i18n::tr!("请更新浏览器扩展，并在扩展设置中粘贴 Swoop 配对令牌") }),
+    );
+    response.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
 }
 
 fn error(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
@@ -872,6 +1244,10 @@ mod tests {
 
     /// 同 `file_server`，另外返回收到的请求数
     fn counted_file_server(body: &'static [u8]) -> (String, Arc<AtomicU64>) {
+        file_server_with_size(body, Some(body.len()))
+    }
+
+    fn file_server_with_size(body: &'static [u8], size: Option<usize>) -> (String, Arc<AtomicU64>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/f/report.pdf", listener.local_addr().unwrap());
         let requests = Arc::new(AtomicU64::new(0));
@@ -888,7 +1264,8 @@ mod tests {
                         line.clear();
                     }
                     let head = if authed {
-                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+                        let length = size.map(|size| format!("Content-Length: {size}\r\n")).unwrap_or_default();
+                        format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n")
                     } else {
                         "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
                     };
@@ -906,8 +1283,14 @@ mod tests {
         rt: tokio::runtime::Runtime,
         engine: Arc<Engine>,
         bridge: Bridge,
+        store: Store,
         base: String,
         dir: tempfile::TempDir,
+    }
+
+    // 桥接与下载夹具都只访问回环地址，避免把测试令牌和 Cookie 交给系统代理。
+    fn local_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
     }
 
     fn fixture(mode: BridgeMode) -> Fixture {
@@ -917,25 +1300,23 @@ mod tests {
     fn fixture_with(mode: BridgeMode, ask_wait: Duration) -> Fixture {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let engine = Arc::new(Engine::new(rt.handle().clone(), Config::default()));
+        engine
+            .set_network_policy(swoop_core::NetworkPolicy { use_system_proxy: false, retries: 0, ..Default::default() })
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut bridge = Bridge::new(rt.handle().clone(), engine.clone(), mode, dir.path().to_path_buf(), || {});
         Arc::get_mut(&mut bridge.shared).unwrap().ask_wait = ask_wait;
+        let store = Store::in_memory().unwrap();
+        bridge.load_pairing_token(&store).unwrap();
         let port = bridge.start(0).unwrap();
-        Fixture { rt, engine, bridge, base: format!("http://127.0.0.1:{port}"), dir }
+        Fixture { rt, engine, bridge, store, base: format!("http://127.0.0.1:{port}"), dir }
     }
 
-    fn post(f: &Fixture, body: serde_json::Value, origin: Option<&str>) -> (u16, serde_json::Value) {
+    fn execute(f: &Fixture, request: reqwest::RequestBuilder) -> (u16, serde_json::Value) {
         f.rt.block_on(async {
-            let mut req = reqwest::Client::new()
-                .post(format!("{}/tasks", f.base))
-                .header("content-type", "application/json")
-                .body(body.to_string());
-            if let Some(o) = origin {
-                req = req.header("origin", o);
-            }
-            let resp = req.send().await.unwrap();
+            let resp = request.send().await.unwrap();
             let status = resp.status().as_u16();
-            (status, serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap_or_default())
+            (status, serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap())
         })
     }
 
@@ -944,17 +1325,368 @@ mod tests {
         serde_json::from_str(include_str!("../../../extension/test-fixtures/bridge-protocol.json")).unwrap()
     }
 
-    #[test]
-    fn ping_records_heartbeat_and_advertises_protocol_capabilities() {
-        let f = fixture(BridgeMode::Silent);
-        assert!(f.bridge.last_ping().is_none());
-        let bytes =
-            f.rt.block_on(async { reqwest::get(format!("{}/ping", f.base)).await.unwrap().bytes().await.unwrap() });
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        for (key, value) in protocol()["ping"].as_object().unwrap() {
-            assert_eq!(&body[key], value, "/ping 的 {key} 与协议夹具不一致");
+    fn post(f: &Fixture, body: serde_json::Value, origin: Option<&str>) -> (u16, serde_json::Value) {
+        let mut req = local_client()
+            .post(format!("{}/tasks", f.base))
+            .bearer_auth(f.bridge.pairing_token().unwrap())
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        if let Some(o) = origin {
+            req = req.header("origin", o);
         }
-        assert!(f.bridge.last_ping().is_some());
+        execute(f, req)
+    }
+
+    #[test]
+    fn ping_is_public_but_only_a_paired_extension_records_a_heartbeat() {
+        let f = fixture(BridgeMode::Silent);
+        let token = f.bridge.pairing_token().unwrap();
+        let client = local_client();
+        for (auth, paired) in [(None, false), (Some("wrong"), false), (Some(token.as_str()), true)] {
+            let mut request = client.get(format!("{}/ping", f.base));
+            if let Some(auth) = auth {
+                request = request.bearer_auth(auth);
+            }
+            let (status, body) = execute(&f, request);
+            assert_eq!(status, 200);
+            assert!(!body.to_string().contains(&token));
+            assert_eq!(body["app"], "swoop");
+            assert_eq!(body["media_handoff"], true);
+            assert_eq!(body["protocol"], 2);
+            assert_eq!(body["paired"], paired);
+            assert_eq!(f.bridge.last_ping().is_some(), paired);
+            if paired {
+                for (key, value) in protocol()["ping"].as_object().unwrap() {
+                    assert_eq!(&body[key], value, "/ping 的 {key} 与协议夹具不一致");
+                }
+            }
+        }
+        f.bridge.reset_pairing_token(&f.store).unwrap();
+        assert!(f.bridge.last_ping().is_none());
+    }
+
+    #[test]
+    fn failed_reset_preserves_the_active_and_persisted_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("settings.db");
+        let store = Store::open(&db).unwrap();
+        let mut pairing = Pairing::default();
+        pairing.reset(&store).unwrap();
+        let original = pairing.token.clone().unwrap();
+        let revoked = pairing.revoked.clone();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER deny_reset BEFORE UPDATE ON settings BEGIN SELECT RAISE(ABORT,'denied'); END",
+            )
+            .unwrap();
+        assert!(pairing.reset(&store).is_err());
+        assert!(!revoked.is_cancelled());
+        assert_eq!(store.get_setting(PAIRING_KEY).unwrap().as_deref(), Some(original.as_str()));
+        assert!(pairing.accepts(Some(&format!("Bearer {original}"))));
+    }
+
+    #[test]
+    fn tasks_require_pairing_with_or_without_extension_origin_and_reset_revokes_previous_token() {
+        let f = fixture(BridgeMode::Ask);
+        let original = f.bridge.pairing_token().unwrap();
+        f.bridge.load_pairing_token(&f.store).unwrap();
+        assert_eq!(f.bridge.pairing_token().as_deref(), Some(original.as_str()));
+        f.bridge.reset_pairing_token(&f.store).unwrap();
+        let current = f.bridge.pairing_token().unwrap();
+        assert_ne!(current, original);
+        f.bridge.load_pairing_token(&f.store).unwrap();
+        assert_eq!(f.bridge.pairing_token(), Some(current.clone()));
+        let client = local_client();
+        let task = json!({ "url": "https://example.test/demo.m3u8", "media": "hls" });
+        for origin in [None, Some("chrome-extension://abc"), Some("moz-extension://abc")] {
+            for credential in [None, Some("wrong"), Some(original.as_str())] {
+                let mut request = client
+                    .post(format!("{}/tasks", f.base))
+                    .header("content-type", "application/json")
+                    .body(task.to_string());
+                if let Some(s) = origin {
+                    request = request.header("Origin", s);
+                }
+                if let Some(s) = credential {
+                    request = request.bearer_auth(s);
+                }
+                let (status, body) = execute(&f, request);
+                assert_eq!(status, 401);
+                assert_eq!(body["code"], "pairing_required");
+                assert_eq!(body["error"], swoop_i18n::tr!("请更新浏览器扩展，并在扩展设置中粘贴 Swoop 配对令牌"));
+            }
+        }
+        assert!(f.bridge.try_recv().is_none());
+        assert!(f.engine.snapshot().is_empty());
+        let (status, _) = post(&f, task, None);
+        assert_eq!(status, 200, "新令牌可立即交接媒体");
+        assert!(matches!(f.bridge.try_recv(), Some(BridgeEvent::Media { .. })));
+    }
+
+    const REFRESH_PAGE: &str = "https://example.test/downloads?id=1";
+    const REFRESH_BODY: &[u8] = b"report contents";
+
+    fn failed_browser_task(f: &Fixture) -> (TaskId, String) {
+        let url = file_server(REFRESH_BODY);
+        let id = f
+            .engine
+            .enqueue_browser_download(
+                AddOptions {
+                    url: url.clone(),
+                    dir: f.dir.path().to_path_buf(),
+                    headers: vec![("Referer".into(), "https://example.test/".into())],
+                    ..Default::default()
+                },
+                MAIN_QUEUE_ID,
+                BrowserDownload { source_page: Some(REFRESH_PAGE.into()), ..Default::default() },
+                Some(swoop_core::ProbeInfo {
+                    final_url: url.parse().unwrap(),
+                    file_name: "report.pdf".into(),
+                    size: Some(REFRESH_BODY.len() as u64),
+                    resumable: false,
+                    etag: None,
+                    last_modified: None,
+                    content_type: Some("application/pdf".into()),
+                }),
+            )
+            .unwrap();
+        let start = Instant::now();
+        while f.engine.link_refresh_target(id).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{:?}", f.engine.snapshot_one(id));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (id, url)
+    }
+
+    fn refresh_body(id: TaskId, url: &str) -> serde_json::Value {
+        json!({
+            "id": id.0,
+            "url": url,
+            "filename": "report.pdf",
+            "size": REFRESH_BODY.len(),
+            "source_page": REFRESH_PAGE,
+            "referrer": "https://example.test/",
+            "headers": [["Cookie", "token=1"]],
+        })
+    }
+
+    fn refresh_request(f: &Fixture, body: &serde_json::Value) -> reqwest::RequestBuilder {
+        local_client()
+            .post(format!("{}/refresh", f.base))
+            .bearer_auth(f.bridge.pairing_token().unwrap())
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_string())
+    }
+
+    fn next_bridge_event(f: &Fixture) -> BridgeEvent {
+        let start = Instant::now();
+        loop {
+            if let Some(event) = f.bridge.try_recv() {
+                return event;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "桥接事件未送达");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn refresh_endpoints_require_pairing_and_do_not_expose_candidates_to_web_pages() {
+        let f = fixture(BridgeMode::Silent);
+        let client = local_client();
+        let (id, _) = failed_browser_task(&f);
+        let old = f.bridge.pairing_token().unwrap();
+        f.bridge.reset_pairing_token(&f.store).unwrap();
+        assert_eq!(f.bridge.arm_refresh(id).unwrap(), REFRESH_PAGE);
+        for method in [Method::GET, Method::POST] {
+            for authorization in [None, Some("wrong"), Some(old.as_str())] {
+                let mut req = client.request(method.clone(), format!("{}/refresh", f.base));
+                if let Some(authorization) = authorization {
+                    req = req.bearer_auth(authorization);
+                }
+                let (status, response) = execute(&f, req);
+                assert_eq!(status, 401);
+                assert_eq!(response["code"], "pairing_required");
+            }
+        }
+        let (status, _) = execute(
+            &f,
+            client
+                .get(format!("{}/refresh", f.base))
+                .bearer_auth(f.bridge.pairing_token().unwrap())
+                .header(ORIGIN, "https://evil.example"),
+        );
+        assert_eq!(status, 403);
+        let (_, ping) = execute(&f, client.get(format!("{}/ping", f.base)));
+        assert_ne!(ping["refresh_pending"], true);
+        let (_, ping) =
+            execute(&f, client.get(format!("{}/ping", f.base)).bearer_auth(f.bridge.pairing_token().unwrap()));
+        assert_eq!(ping["refresh_pending"], true);
+        assert!(f.bridge.try_recv().is_none());
+    }
+
+    #[test]
+    fn refresh_requires_an_armed_task_and_matching_browser_metadata() {
+        let f = fixture(BridgeMode::Silent);
+        let (id, original) = failed_browser_task(&f);
+        let client = local_client();
+        let url = "https://example.test/tokenized/report.pdf?token=new";
+        let body = refresh_body(id, url);
+        let get = || client.get(format!("{}/refresh", f.base)).bearer_auth(f.bridge.pairing_token().unwrap());
+        assert_eq!(execute(&f, get()), (200, json!({"candidates": []})));
+        assert_eq!(execute(&f, refresh_request(&f, &body)).0, 409);
+        assert_eq!(f.bridge.arm_refresh(id).unwrap(), REFRESH_PAGE);
+        assert_eq!(
+            execute(&f, get()),
+            (
+                200,
+                json!({"candidates": [{"id": id.0, "filename": "report.pdf", "size": REFRESH_BODY.len(), "referrer": REFRESH_PAGE}]})
+            ),
+        );
+
+        for (key, value) in [
+            ("filename", json!("another.pdf")),
+            ("size", json!(REFRESH_BODY.len() + 1)),
+            ("source_page", json!("https://example.test/downloads?id=2")),
+            ("url", json!("ftp://example.test/report.pdf")),
+            ("url", json!("https://user:password@example.test/report.pdf")),
+        ] {
+            let mut invalid = body.clone();
+            invalid[key] = value;
+            if key == "source_page" {
+                invalid["referrer"] = json!(REFRESH_PAGE);
+            }
+            assert_eq!(execute(&f, refresh_request(&f, &invalid)).0, 422, "{key}");
+        }
+        assert!(f.bridge.try_recv().is_none());
+        assert_eq!(f.engine.snapshot_one(id).unwrap().url, original);
+        f.bridge.cancel_refresh(id);
+        assert_eq!(execute(&f, get()), (200, json!({"candidates": []})));
+        assert_eq!(execute(&f, refresh_request(&f, &body)).0, 409);
+    }
+
+    #[test]
+    fn refresh_rechecks_uniqueness_if_another_candidate_was_armed() {
+        let f = fixture(BridgeMode::Silent);
+        let (id, _) = failed_browser_task(&f);
+        let (another, _) = failed_browser_task(&f);
+        f.bridge.arm_refresh(id).unwrap();
+        let candidates =
+            local_client().get(format!("{}/refresh", f.base)).bearer_auth(f.bridge.pairing_token().unwrap());
+        let (status, response) = execute(&f, candidates);
+        assert_eq!(status, 200);
+        assert_eq!(response["candidates"].as_array().unwrap().len(), 1);
+
+        f.bridge.arm_refresh(another).unwrap();
+        let body = refresh_body(id, "https://example.test/new/report.pdf");
+        let (status, response) = execute(&f, refresh_request(&f, &body));
+        assert_eq!(status, 409);
+        assert_eq!(
+            response["error"],
+            swoop_i18n::tr!("有多个待刷新的任务符合本次下载，请在 Swoop 中只保留一个待刷新任务")
+        );
+        assert!(f.bridge.try_recv().is_none());
+    }
+
+    #[test]
+    fn refresh_only_updates_the_existing_task_after_confirmation_and_cannot_be_replayed() {
+        let f = fixture(BridgeMode::Silent);
+        let (id, original) = failed_browser_task(&f);
+        let replacement = file_server(REFRESH_BODY);
+        let body = refresh_body(id, &replacement);
+        f.bridge.arm_refresh(id).unwrap();
+        let request = refresh_request(&f, &body);
+        let approval = f.rt.spawn(async move { request.send().await.unwrap() });
+        let token = match next_bridge_event(&f) {
+            BridgeEvent::RefreshProposed { id: proposed_id, token, url, filename, size, deadline } => {
+                assert_eq!(proposed_id, id);
+                assert_eq!(url, replacement);
+                assert_eq!(filename, "report.pdf");
+                assert_eq!(size, REFRESH_BODY.len() as u64);
+                assert!(deadline > Instant::now());
+                token
+            }
+            _ => panic!("应请求用户确认地址"),
+        };
+        assert_eq!(f.engine.snapshot_one(id).unwrap().url, original);
+        assert_eq!(execute(&f, refresh_request(&f, &body)).0, 409);
+        assert!(!f.bridge.respond_refresh(id, token + 1, true));
+        assert!(f.bridge.respond_refresh(id, token, true));
+        assert!(!f.bridge.respond_refresh(id, token, true));
+
+        let (status, response) = f.rt.block_on(async {
+            let response = approval.await.unwrap();
+            let status = response.status().as_u16();
+            (status, serde_json::from_slice::<serde_json::Value>(&response.bytes().await.unwrap()).unwrap())
+        });
+        assert_eq!((status, response), (200, json!({"id": id.0})));
+        assert!(
+            matches!(next_bridge_event(&f), BridgeEvent::RefreshFinished { id: finished, token: t, result: Some(Ok(())) } if finished == id && t == token)
+        );
+        assert_eq!(f.engine.snapshot_one(id).unwrap().url, replacement);
+        assert_eq!(f.engine.snapshot().len(), 1);
+        assert_eq!(execute(&f, refresh_request(&f, &body)).0, 409);
+        assert!(!f.bridge.refresh_armed(id));
+        let start = Instant::now();
+        while f.engine.snapshot_one(id).unwrap().status != TaskStatus::Completed {
+            assert!(start.elapsed() < Duration::from_secs(5), "{:?}", f.engine.snapshot_one(id));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(f.dir.path().join("report.pdf")).unwrap(), REFRESH_BODY);
+    }
+
+    #[test]
+    fn refresh_rejection_returns_the_download_to_the_browser() {
+        let f = fixture(BridgeMode::Ask);
+        let (id, original) = failed_browser_task(&f);
+        let body = refresh_body(id, "https://example.test/new/report.pdf");
+        f.bridge.arm_refresh(id).unwrap();
+        let request = refresh_request(&f, &body);
+        let approval = f.rt.spawn(async move { request.send().await.unwrap() });
+        let BridgeEvent::RefreshProposed { token, .. } = next_bridge_event(&f) else {
+            panic!("应请求用户确认地址");
+        };
+        assert!(f.bridge.respond_refresh(id, token, false));
+        assert_eq!(f.rt.block_on(approval).unwrap().status(), StatusCode::CONFLICT);
+        assert!(
+            matches!(next_bridge_event(&f), BridgeEvent::RefreshFinished { token: t, result: None, .. } if t == token)
+        );
+        assert_eq!(f.engine.snapshot_one(id).unwrap().url, original);
+        assert!(!f.bridge.refresh_armed(id));
+    }
+
+    #[test]
+    fn refresh_disconnect_reset_and_stop_withdraw_pending_confirmation() {
+        let mut f = fixture(BridgeMode::Silent);
+        let (id, original) = failed_browser_task(&f);
+        let body = refresh_body(id, "https://example.test/new/report.pdf").to_string();
+        for reason in ["disconnect", "reset", "stop"] {
+            f.bridge.arm_refresh(id).unwrap();
+            let mut stream = std::net::TcpStream::connect(f.base.trim_start_matches("http://")).unwrap();
+            write!(
+                stream,
+                "POST /refresh HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                f.base.trim_start_matches("http://"),
+                f.bridge.pairing_token().unwrap(),
+                body.len(),
+                body,
+            ).unwrap();
+            let BridgeEvent::RefreshProposed { token, .. } = next_bridge_event(&f) else {
+                panic!("应请求用户确认地址");
+            };
+            match reason {
+                "disconnect" => stream.shutdown(std::net::Shutdown::Both).unwrap(),
+                "reset" => f.bridge.reset_pairing_token(&f.store).unwrap(),
+                "stop" => f.bridge.stop(),
+                _ => unreachable!(),
+            }
+            assert!(
+                matches!(next_bridge_event(&f), BridgeEvent::RefreshFinished { id: finished, token: t, result: None } if finished == id && t == token)
+            );
+            assert!(!f.bridge.respond_refresh(id, token, true));
+            assert!(!f.bridge.refresh_armed(id));
+            assert_eq!(f.engine.snapshot_one(id).unwrap().url, original);
+        }
     }
 
     #[test]
@@ -971,6 +1703,10 @@ mod tests {
             }
         }
         assert_eq!(protocol["requests"]["auto"]["await_user"], true);
+        let refresh: RefreshRequest = serde_json::from_value(protocol["refresh_request"].clone()).unwrap();
+        assert!(!refresh.filename.is_empty());
+        assert_eq!(normalize_http_url(&refresh.source_page).as_deref(), Some(refresh.source_page.as_str()));
+        assert_eq!(redirect_cookie_headers(&refresh.url, &refresh.redirect_cookies).len(), 1);
         let declined = &protocol["responses"]["declined"];
         assert_eq!(declined["status"], StatusCode::CONFLICT.as_u16());
         assert_eq!(declined["body"]["error"], swoop_i18n::tr!("已在 Swoop 中取消，交回浏览器下载"));
@@ -1035,12 +1771,14 @@ mod tests {
         url: &str,
     ) -> (std::thread::JoinHandle<(u16, serde_json::Value)>, u64, ProbeInfo, Option<AskReply>) {
         let base = f.base.clone();
+        let pairing_token = f.bridge.pairing_token().unwrap();
         let body = json!({ "url": url, "headers": [["Cookie", "token=1"]], "await_user": true });
         let waiting = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async {
-                let resp = reqwest::Client::new()
+                let resp = local_client()
                     .post(format!("{base}/tasks"))
+                    .bearer_auth(pairing_token)
                     .header("content-type", "application/json")
                     .body(body.to_string())
                     .send()
@@ -1126,10 +1864,28 @@ mod tests {
     }
 
     #[test]
+    fn reset_withdraws_a_pending_ask_and_invalidates_its_reply() {
+        let f = fixture(BridgeMode::Ask);
+        let (waiting, token, _, reply) = post_awaiting(&f, &file_server(b"test"));
+        let reply = reply.unwrap();
+        f.bridge.reset_pairing_token(&f.store).unwrap();
+        assert!(matches!(
+            next_bridge_event(&f),
+            BridgeEvent::AskWithdrawn { token: t, reason }
+            if t == token && reason == swoop_i18n::tr!("配对令牌已重置")
+        ));
+        let (status, body) = waiting.join().unwrap();
+        assert_eq!(status, 401);
+        assert_eq!(body["code"], "pairing_required");
+        assert!(!reply.waiting());
+        assert!(f.engine.snapshot().is_empty());
+    }
+
+    #[test]
     fn stop_ends_waiting_requests_and_keep_alive_connections() {
         let url = file_server(b"0123456789");
         let mut f = fixture(BridgeMode::Ask);
-        let client = reqwest::Client::new();
+        let client = local_client();
         let ping = format!("{}/ping", f.base);
         assert!(f.rt.block_on(client.get(&ping).send()).unwrap().status().is_success());
         let (waiting, token, _, reply) = post_awaiting(&f, &url);
@@ -1183,15 +1939,36 @@ mod tests {
     #[test]
     fn ask_mode_hands_probe_to_ui() {
         static BODY: &[u8] = b"0123456789";
-        let url = file_server(BODY);
+        let (url, _) = file_server_with_size(BODY, None);
         let f = fixture(BridgeMode::Ask);
-        let (status, body) = post(&f, json!({ "url": url, "headers": [["Cookie", "token=1"]] }), None);
+        let (status, body) = post(
+            &f,
+            json!({
+                "url": url,
+                "headers": [["Cookie", "token=1"]],
+                "referrer": "https://example.test/",
+                "source_page": "https://example.test/downloads?id=1#file",
+                "filename": "browser-name.pdf",
+                "size": 10,
+            }),
+            None,
+        );
         assert_eq!(status, 200, "{body}");
         assert!(body["id"].is_null());
+        assert_eq!(body["size"], 10);
         let token = match f.bridge.try_recv() {
-            Some(BridgeEvent::AskPending { token, url: u, headers }) => {
+            Some(BridgeEvent::AskPending { token, url: u, headers, source }) => {
                 assert_eq!(u, url);
-                assert_eq!(headers, vec![("Cookie".to_string(), "token=1".to_string())]);
+                assert_eq!(source.source_page.as_deref(), Some(REFRESH_PAGE));
+                assert_eq!(source.file_name.as_deref(), Some("browser-name.pdf"));
+                assert_eq!(source.size, Some(10));
+                assert_eq!(
+                    headers,
+                    vec![
+                        ("Cookie".to_string(), "token=1".to_string()),
+                        ("Referer".to_string(), "https://example.test/".to_string()),
+                    ]
+                );
                 token
             }
             _ => panic!("探测前应先收到 AskPending 事件"),
@@ -1200,7 +1977,7 @@ mod tests {
             Some(BridgeEvent::Ask { token: t, probe, reply }) => {
                 assert_eq!(t, token);
                 assert_eq!(probe.file_name, "report.pdf");
-                assert_eq!(probe.size, Some(10));
+                assert_eq!(probe.size, None, "不能把浏览器提供的大小用作下载探测结果");
                 assert!(reply.is_none(), "没声明 await_user 的旧扩展不等用户");
             }
             _ => panic!("应收到 Ask 事件"),
@@ -1241,14 +2018,22 @@ mod tests {
             mode: Mutex::new(BridgeMode::Ask),
             dir: Mutex::new(PathBuf::new()),
             categories: Mutex::new(crate::categories::Categories::default()),
-            last_ping: Mutex::new(None),
+            pairing: Mutex::default(),
+            refresh: Mutex::default(),
             next_token: AtomicU64::new(7),
             ask_wait: ASK_WAIT,
             events: tx,
             wake: Box::new(|| {}),
         };
         let running = CancellationToken::new();
-        drop(PendingAsk::begin(&shared, &running, "https://example.test/a.zip", &[]));
+        drop(PendingAsk::begin(
+            &shared,
+            &running,
+            &running,
+            "https://example.test/a.zip",
+            &[],
+            BrowserDownload::default(),
+        ));
         assert!(matches!(rx.try_recv(), Ok(BridgeEvent::AskPending { token: 7, .. })));
         assert!(matches!(rx.try_recv(), Ok(BridgeEvent::AskWithdrawn { token: 7, .. })));
         assert!(rx.try_recv().is_err());
@@ -1302,9 +2087,6 @@ mod tests {
             commands
         });
         let f = fixture(BridgeMode::Ask);
-        f.engine
-            .set_network_policy(swoop_core::NetworkPolicy { use_system_proxy: false, retries: 0, ..Default::default() })
-            .unwrap();
         let (status, body) = post(&f, json!({ "url": url, "headers": [] }), Some("chrome-extension://abc"));
         let commands = server.join().unwrap();
         assert_eq!(status, 200, "{body}");
@@ -1480,9 +2262,10 @@ mod tests {
         assert_eq!(status, 422);
 
         let status = f.rt.block_on(async {
-            let client = reqwest::Client::new();
+            let client = local_client();
             let text_plain = client
                 .post(format!("{}/tasks", f.base))
+                .bearer_auth(f.bridge.pairing_token().unwrap())
                 .header("content-type", "text/plain")
                 .body(r#"{"url":"http://a/b"}"#)
                 .send()
@@ -1492,6 +2275,7 @@ mod tests {
             assert_eq!(text_plain, 415);
             let huge = client
                 .post(format!("{}/tasks", f.base))
+                .bearer_auth(f.bridge.pairing_token().unwrap())
                 .header("content-type", "application/json")
                 .body(vec![b' '; MAX_BODY + 1])
                 .send()

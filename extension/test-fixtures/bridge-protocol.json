@@ -1,6 +1,9 @@
 {
   "ping": {
     "app": "swoop",
+    "protocol": 2,
+    "paired": true,
+    "refresh_pending": false,
     "media_handoff": true,
     "media_cookies": true,
     "ask_wait_secs": 120
@@ -9,7 +12,9 @@
     "auto": {
       "url": "https://cdn.example.com/file.zip",
       "referrer": "https://example.com/",
+      "source_page": "https://example.com/page?token=secret",
       "headers": [["User-Agent", "Browser/1"], ["Cookie", "session=test"]],
+      "filename": "file.zip",
       "mime": "application/zip",
       "size": 42,
       "await_user": true
@@ -17,8 +22,10 @@
     "auto_redirect": {
       "url": "https://download.example.com/file.zip",
       "referrer": "https://example.com/",
+      "source_page": "https://example.com/page?token=secret",
       "headers": [["User-Agent", "Browser/1"], ["Cookie", "session=test"]],
       "redirect_cookies": [["https://edelivery.example.net", "session=test"]],
+      "filename": "file.zip",
       "mime": "application/zip",
       "size": 42,
       "await_user": true
@@ -26,6 +33,7 @@
     "page_link": {
       "url": "https://cdn.example.com/file.zip",
       "referrer": "https://example.com/",
+      "source_page": "https://example.com/page?token=secret",
       "headers": [["User-Agent", "Browser/1"], ["Cookie", "session=test"]]
     },
     "ftp": {
@@ -40,6 +48,16 @@
       "mime": "application/vnd.apple.mpegurl",
       "media": "hls"
     }
+  },
+  "refresh_request": {
+    "id": 12,
+    "url": "https://cdn.example.com/file.zip",
+    "filename": "Report.zip",
+    "size": 42,
+    "source_page": "https://example.com/page?token=secret",
+    "referrer": "https://example.com/",
+    "headers": [["User-Agent", "Browser/1"], ["Cookie", "session=test"]],
+    "redirect_cookies": [["https://redirect.test", "session=test"]]
   },
   "responses": {
     "accepted": { "status": 200, "body": { "id": 1, "file_name": "file.zip", "size": 42 } },
