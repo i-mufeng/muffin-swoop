@@ -39,13 +39,15 @@ export function buildCrx(zip, pem) {
   // Chromium（crx3）签名输入：context + LE32(SignedData 长度) + SignedData + zip（无字段标签）
   const toSign = Buffer.concat([Buffer.from("CRX3 SignedData\0", "binary"), u32le(signedData.length), signedData, zip]);
   const signed = sign("RSA-SHA256", toSign, key);
+  // Chromium components/crx_file/crx3.proto：每个 RSA 证明直接作为一个字段 2 写入。
+  const proof = Buffer.concat([fieldBytes(1, pubDer), fieldBytes(2, signed)]);
   const header = Buffer.concat([
-    fieldBytes(1, fieldBytes(1, Buffer.concat([fieldBytes(1, pubDer), fieldBytes(2, signed)]))), // sha256_with_rsa
-    fieldBytes(2, signedData), // signed_header_data
+    fieldBytes(2, proof), // sha256_with_rsa
+    fieldBytes(10000, signedData), // signed_header_data
   ]);
   const crx = Buffer.concat([Buffer.from("Cr24"), u32le(3), u32le(header.length), header, zip]);
 
-  // 自检：按解析路径验证签名，失败直接中止打包
+  // 自检签名，失败直接中止打包；成品包的独立解码与验签见 package-crx.test.mjs。
   if (!verify("RSA-SHA256", toSign, createPublicKey(key), signed)) {
     throw new Error("CRX3 自签名校验失败");
   }
