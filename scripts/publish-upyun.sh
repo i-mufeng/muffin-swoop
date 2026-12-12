@@ -40,7 +40,7 @@
 #                  feed immediately (Upyun purge API, not Basic auth).
 # --include:       semicolon-separated glob list; only matching file names
 #                  are uploaded (default: feed.json, *.zip, *.dmg, *.sha256,
-#                  *.hex, *-setup.exe).
+#                  *.hex, *-setup.exe, *.crx, *.xpi).
 #
 # The script uploads feed.json LAST so that clients never see a feed that
 # points at packages which are not fully uploaded yet.
@@ -99,21 +99,22 @@ if [ "$SYNC_LATEST" -eq 1 ] || [ -n "$SIGN_KEY" ]; then
   esac
 fi
 
-# Build the find expression: -name 'a' -o -name 'b' ...
-FIND_EXPR=()
+# Bash expands this glob in sorted order. Include dotfiles and skip symlinks,
+# as with find -type f, without GNU find -printf or Bash 4 mapfile.
+FILES=()
 IFS=';' read -ra PATTERNS <<< "$INCLUDE"
-for pattern in "${PATTERNS[@]}"; do
-  [ -n "$pattern" ] || continue
-  if [ "${#FIND_EXPR[@]}" -gt 0 ]; then
-    FIND_EXPR+=( -o )
-  fi
-  FIND_EXPR+=( -name "$pattern" )
+shopt -s nullglob dotglob
+for path in "$DIR"/*; do
+  [ -f "$path" ] && [ ! -L "$path" ] || continue
+  name="${path##*/}"
+  [ "$name" != feed.json ] || continue
+  for pattern in "${PATTERNS[@]}"; do
+    [[ "$name" == $pattern ]] || continue
+    FILES+=("$name")
+    break
+  done
 done
-
-# Collect matching files, excluding feed.json (uploaded last).
-mapfile -t FILES < <(
-  find "$DIR" -maxdepth 1 -type f \( "${FIND_EXPR[@]}" \) ! -name 'feed.json' -printf '%f\n' | sort
-)
+shopt -u nullglob dotglob
 
 [ "${#FILES[@]}" -gt 0 ] || { echo "No release files matched in $DIR" >&2; exit 1; }
 
@@ -129,21 +130,21 @@ platform_key() {
 
 sign_feed() {
   local version="${VERSION_TAG#v}" name key cargo_bin
-  local args=() notes=()
+  local args=()
   for name in "${FILES[@]}"; do
     key="$(platform_key "$name" || true)"
     [ -n "$key" ] || continue
     args+=( --artifact "$key" "$DIR/$name" "${CDN_BASE}/${REMOTE_PREFIX}/${name}" )
   done
   [ "${#args[@]}" -gt 0 ] || { echo "--sign-key: no updatable release *.zip found in $DIR" >&2; exit 1; }
-  [ -f "$DIR/notes.txt" ] && notes=( --notes-file "$DIR/notes.txt" )
+  [ -f "$DIR/notes.txt" ] && args+=( --notes-file "$DIR/notes.txt" )
   cargo_bin="$(command -v cargo || true)"
   [ -n "$cargo_bin" ] || cargo_bin="$HOME/.cargo/bin/cargo"
   [ -x "$cargo_bin" ] || { echo "cargo not found; install Rust or provide a pre-signed feed.json" >&2; exit 1; }
   printf 'sign    feed.json (version %s, key ...%s)\n' "$version" "${SIGN_KEY: -8}"
   ( cd "$PROJECT_ROOT" && SWOOP_RELEASE_SIGN=1 "$cargo_bin" run -q -p swoop-updater --example sign_feed -- \
       --private-key "$SIGN_KEY" --version "$version" --channel stable \
-      "${args[@]}" "${notes[@]}" \
+      "${args[@]}" \
       --output "$DIR/feed.json" \
       --public-key-out "$DIR/swoop-update-public-key.hex" )
 }
@@ -183,7 +184,7 @@ latest_name() {
   local name="$1"
   name="${name//-${VERSION_TAG#v}/}"  # version dir is v0.6.0, file names use 0.6.0
   name="${name//-release/}"
-  echo "${name,,}"
+  printf '%s' "$name" | LC_ALL=C tr '[:upper:]' '[:lower:]'
 }
 
 for name in "${FILES[@]}"; do
@@ -210,6 +211,14 @@ if [ -n "$LATEST_API" ]; then
   upload "$LATEST_API" "feed.json"
 fi
 
+md5_hex() {
+  if command -v md5sum >/dev/null 2>&1; then
+    md5sum | cut -d' ' -f1
+  else
+    md5 -q
+  fi
+}
+
 if [ -n "$CDN_BASE" ]; then
   CDN_BASE="${CDN_BASE%/}"
   purge_urls=(
@@ -228,12 +237,12 @@ if [ -n "$CDN_BASE" ]; then
   # Upyun purge API (docs.upyun.com/api/purge):
   #   Authorization: UpYun <bucket>:<operator>:<md5(joined&bucket&date&md5(pw))>
   # joined = URLs separated by \n with a trailing \n, identical to the body.
-  purge_date="$(date -u '+%a, %d %b %Y %H:%M:%S GMT')"
-  purge_pw_md5="$(printf '%s' "$UPYUN_PASSWORD" | md5sum | cut -d' ' -f1)"
+  purge_date="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S GMT')"
+  purge_pw_md5="$(printf '%s' "$UPYUN_PASSWORD" | md5_hex)"
   purge_tmp="$(mktemp)"
   printf '%s\n' "${purge_urls[@]}" > "$purge_tmp"
   purge_joined="$(cat "$purge_tmp")"  # $() strips the trailing newline; re-add below
-  purge_sign="$(printf '%s\n&%s&%s&%s' "$purge_joined" "$UPYUN_BUCKET" "$purge_date" "$purge_pw_md5" | md5sum | cut -d' ' -f1)"
+  purge_sign="$(printf '%s\n&%s&%s&%s' "$purge_joined" "$UPYUN_BUCKET" "$purge_date" "$purge_pw_md5" | md5_hex)"
   purge_file="$purge_tmp"
   if command -v cygpath >/dev/null 2>&1; then
     purge_file="$(cygpath -w "$purge_tmp")"  # native curl on Git Bash needs a Windows path
