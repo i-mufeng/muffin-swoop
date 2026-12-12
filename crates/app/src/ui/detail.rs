@@ -49,18 +49,9 @@ fn checksum_result<'a>(expected: Option<&'a str>, status: &'a TaskStatus) -> Opt
     if *status == TaskStatus::Completed {
         return Some(ChecksumResult::Verified);
     }
-    // Failed 快照只带引擎持久化的错误文本：ChecksumMismatch，或包着它的 RetainedDownload（再接「于 路径」）。
     if let TaskStatus::Failed(reason) = status
-        && let Some(rest) = reason.strip_prefix("SHA-256 校验不符：实际为 ")
-        && let Some((actual, rest)) = rest.split_at_checked(64)
-        && actual.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && let Some(rest) = rest.strip_prefix("，文件已保留")
+        && let Some((actual, kept)) = format::checksum_mismatch(reason)
     {
-        let kept = match rest.strip_prefix("于 ") {
-            Some(path) if !path.is_empty() => Some(Path::new(path)),
-            None if rest.is_empty() => None,
-            _ => return Some(ChecksumResult::Pending),
-        };
         return Some(ChecksumResult::Mismatch { expected, actual, kept });
     }
     Some(ChecksumResult::Pending)
@@ -325,7 +316,12 @@ fn detail_contents(ui: &mut Ui, p: &Palette, t: &TaskSnapshot, history: &[f64], 
     if let TaskStatus::Failed(reason) = &t.status
         && !matches!(checksum, Some(ChecksumResult::Mismatch { .. }))
     {
-        wrapped_info_row(ui, p, swoop_i18n::tr!("失败原因"), RichText::new(reason).size(12.5).color(p.danger));
+        wrapped_info_row(
+            ui,
+            p,
+            swoop_i18n::tr!("失败原因"),
+            RichText::new(format::download_failure(reason)).size(12.5).color(p.danger),
+        );
     }
 
     // 区段：一行一段，动态分段后会比连接数多

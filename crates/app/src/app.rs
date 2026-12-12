@@ -506,7 +506,10 @@ impl SwoopApp {
                 }
             }
             Event::Failed(_, reason) if !carded => {
-                self.toasts.push_error(swoop_i18n::trf!("下载失败：{}", name.unwrap_or_default()), reason);
+                self.toasts.push_error(
+                    swoop_i18n::trf!("下载失败：{}", name.unwrap_or_default()),
+                    crate::ui::format::download_failure(&reason),
+                );
             }
             _ => {}
         }
