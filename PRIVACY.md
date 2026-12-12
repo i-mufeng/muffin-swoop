@@ -24,7 +24,7 @@ Swoop keeps tasks, progress, preferences, queues and schedules in a local databa
 
 - File tasks can include download URLs, source pages with query strings, file names, sizes and request headers. Headers can contain cookies or authorization data supplied by a browser, the CLI or a local client. These values are stored in plaintext for resuming transfers and refreshing expired links.
 - Media task records can include a full manifest URL, permitted request headers and the output path. Site capture settings can include the start URL and recent project directories.
-- While the desktop app is running, `locator.json` in the data directory contains its local control port and a temporary access token. The app removes this file on normal exit.
+- While the desktop app is running, `.swoop-control/locator.json` in the data directory contains its local control port and a temporary access token. The app removes this file on normal exit.
 - When you choose to save a site or proxy password through the credential settings, Swoop uses Windows Credential Manager or macOS Keychain. The database stores a reference to that entry.
 - The database also holds the browser pairing token and any configured aria2 RPC secret. The extension keeps its pairing token and port together in local browser storage. The port, language and download rules may also sync through your browser account. The pairing token stays local.
 - The extension temporarily keeps link and media candidates, page policies and handoff results in the browser session. It matches recent link clicks to downloads for up to 60 seconds to identify the source page and respect Alt/Option-click.
@@ -85,7 +85,7 @@ Swoop 不向开发者发送下载记录或浏览器活动。应用不包含遥�
 
 - 普通文件任务可能包含下载地址、带查询参数的来源页、文件名、大小和请求头。浏览器、命令行或本机客户端提交的请求头可能含 Cookie 或认证信息。为支持续传和刷新失效链接，这些数据以明文保存。
 - 媒体任务记录可能包含完整清单地址、允许保存的请求头及输出路径。站点抓取设置可能包含起始网址及最近使用的项目目录。
-- 桌面端运行时，数据目录的 `locator.json` 保存本机控制端口和临时访问令牌。应用正常退出时会移除该文件。
+- 桌面端运行时，数据目录的 `.swoop-control/locator.json` 保存本机控制端口和临时访问令牌。应用正常退出时会移除该文件。
 - 在凭据设置中主动保存的站点或代理密码由 Windows 凭据管理器或 macOS 钥匙串保管，数据库保存对应引用。
 - 数据库还保存浏览器配对令牌和已配置的 aria2 RPC 密钥。扩展把配对令牌和端口一起保存在浏览器本地存储中。端口、语言、接管规则等偏好可能随浏览器账号同步。配对令牌仅保存在本机。
 - 扩展在浏览器会话中暂存链接和媒体候选、页面来源策略及交接结果。为识别来源页和响应 Alt/Option 点击，扩展会匹配最近 60 秒内的链接点击与下载事件。

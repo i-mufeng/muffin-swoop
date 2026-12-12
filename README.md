@@ -165,7 +165,7 @@ The desktop app saves settings and tasks in a SQLite database (WAL) in the curre
 
 ## Privacy notes
 
-- Keep the data directory private. While the app is running, `locator.json` contains the local control port and a temporary token.
+- Keep the data directory private. While the app is running, `.swoop-control/locator.json` contains the local control port and a temporary token.
 - For resume and link refresh, file tasks may store request headers (including cookies) and the source page URL in plaintext. The local database also contains the pairing token and any configured RPC secret. See [Privacy](PRIVACY.md).
 - System notifications omit error details.
 - Passwords entered in site or proxy settings can stay in memory or be saved to the OS credential store. The database may retain the username and credential reference.

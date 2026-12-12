@@ -1,6 +1,6 @@
 # Swoop 桌面打包与双平台验收
 
-应用名称为 **Swoop**，应用标识为 **`com.muffin.swoop`**。桌面版本直接读取 Cargo workspace，当前为 `0.1.0`；浏览器扩展使用自己的 manifest/package 版本，不能拿扩展版本替代桌面版本。
+应用名称为 **Swoop**，应用标识为 **`com.muffin.swoop`**。桌面版本直接读取 Cargo workspace，当前为 `0.9.0`；浏览器扩展使用自己的 manifest/package 版本，不能拿扩展版本替代桌面版本。
 
 推荐每个平台原生构建和验证：macOS 生成 `.app`、zip 和 DMG，Windows 生成可解压运行的 zip 和按用户安装的 NSIS 安装包。安装包由 [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) 0.11.8 生成；zip 仍是签名更新使用的包格式，安装包只负责首次安装。脚本使用 `Cargo.lock`，不修改用户设置、系统注册表或安装目录，不签名、公证、发布、上传、启动应用，不覆盖已有产物。这里的可重现指相同锁文件和命令可再次构建、核对哈希；未承诺不同机器、不同工具链产物逐字节一致。
 
@@ -25,7 +25,7 @@ bash scripts/package-macos.sh --profile debug --skip-build \
 `--skip-build` 只核对文件存在、可执行和原生 CPU 架构，不证明二进制与当前源码一致。正式记录应先构建，再记录二进制哈希；共享工作区可能在构建后继续变化，包内不会声称 Git revision 就是精确源码快照。默认产物位于 Cargo target 目录的 `packages/`：
 
 ```text
-Swoop-0.1.0-macos-arm64-release/
+Swoop-0.9.0-macos-arm64-release/
   Swoop.app/Contents/
     Info.plist
     MacOS/swoop
@@ -35,10 +35,10 @@ Swoop-0.1.0-macos-arm64-release/
   cli.md
   desktop-validation.md
   build-info.txt
-Swoop-0.1.0-macos-arm64-release.zip
-Swoop-0.1.0-macos-arm64-release.zip.sha256
-Swoop-0.1.0-macos-arm64-release.dmg
-Swoop-0.1.0-macos-arm64-release.dmg.sha256
+Swoop-0.9.0-macos-arm64-release.zip
+Swoop-0.9.0-macos-arm64-release.zip.sha256
+Swoop-0.9.0-macos-arm64-release.dmg
+Swoop-0.9.0-macos-arm64-release.dmg.sha256
 ```
 
 DMG 只含 `Swoop.app` 和「应用程序」快捷方式，打开后拖入即可；`swoop-cli` 只在 zip 中提供。也可用 Finder 把 zip 里的 `Swoop.app` 复制到自己的 `~/Applications/` 后打开，不必写入系统 `/Applications/`，不需要管理员权限。重新打包时指定新的输出目录；脚本会拒绝覆盖旧包。用 `shasum -a 256 -c <zip>.sha256` 核对压缩包，命令在校验文件所在目录执行。
@@ -76,7 +76,7 @@ python scripts/verify-windows-icon.py path/to/swoop.exe path/to/swoop-cli.exe
 该检查证明 PE 内图标与母版一致；Explorer、快捷方式和任务栏的实际显示及旧图标缓存仍需 Windows 桌面验收。
 
 ```text
-Swoop-0.1.0-windows-x86_64-release/
+Swoop-0.9.0-windows-x86_64-release/
   swoop.exe
   swoop-cli.exe
   README.md
@@ -84,10 +84,10 @@ Swoop-0.1.0-windows-x86_64-release/
   desktop-validation.md
   FONT-NOTICE.md
   build-info.txt
-Swoop-0.1.0-windows-x86_64-release.zip
-Swoop-0.1.0-windows-x86_64-release.zip.sha256
-Swoop-0.1.0-windows-x86_64-release-setup.exe
-Swoop-0.1.0-windows-x86_64-release-setup.exe.sha256
+Swoop-0.9.0-windows-x86_64-release.zip
+Swoop-0.9.0-windows-x86_64-release.zip.sha256
+Swoop-0.9.0-windows-x86_64-release-setup.exe
+Swoop-0.9.0-windows-x86_64-release-setup.exe.sha256
 ```
 
 `-setup.exe` 是 NSIS 安装包（`installMode = both`）：安装器以 Highest 执行级别启动，管理员账号会看到一次 UAC 授权（用于写入 Edge/Firefox 的扩展登记策略），普通账号不弹窗、仍可纯按用户安装。默认按当前用户装到 `%LOCALAPPDATA%\Programs\Swoop\`，以前装过时沿用上次的安装位置（可在安装模式页选“为所有用户安装”到 Program Files），写入对应范围的「已安装应用」卸载项。安装目录与 zip 一样把 `swoop.exe`、`swoop-cli.exe`、`build-info.txt` 放在一起，签名更新可以原地替换。安装界面按系统语言显示简体中文或英文。卸载时可勾选删除应用数据 `%APPDATA%\com.muffin.swoop`，默认不勾选；已下载的文件不会被删除。静默安装用 `setup.exe /S /NS`（默认当前用户，可加 `/AllUsers`），`/NS` 表示不建快捷方式，`/D=路径` 可改安装目录（必须放在最后且不加引号）。CI 会做一次静默安装、校验文件哈希、运行已安装的 CLI，然后静默卸载。
@@ -116,11 +116,23 @@ npm run build
 
 Chromium 系浏览器在扩展管理页加载 `extension/dist/`。Firefox 在 `about:debugging` 临时加载 `extension/dist-firefox/manifest.json`，单独验证。桌面桥接端口与扩展设置必须一致，默认 `51230`。在 Swoop 的「设置 → 集成」复制配对令牌，粘贴到扩展设置并保存，检查连接状态。
 
+### 隔离进程验收
+
+先按 [README 的开发步骤](../README.zh-CN.md#开发)配置 FTP 测试所用 Python。在仓库根目录执行，以下为 macOS 示例。
+
+```bash
+cargo build --locked -p swoop-app --bins
+python3 scripts/smoke-desktop.py target/debug/swoop --with-cli-actions
+python3 scripts/smoke-ftp-desktop.py target/debug/swoop
+```
+
+脚本以临时数据库启动真实应用，使用本机 HTTP 和 FTP 服务，结果默认写到 `target/iteration-validation/`。第一组检查配对前拒绝、超时不建任务、来源页持久化、CLI 提交 SHA-256、RPC 独立鉴权及下载落盘。第二组覆盖 FTP 任务、队列和同名文件保护。脚本不操作原生界面。浏览器侧的独立复测见[扩展验证记录](browser-extension.md#8-验证记录)。
+
 ## CI
 
 `.github/workflows/ci.yml` 在 macOS、Windows 原生 runner 分别执行：
 
-1. `cargo test --workspace --locked`。
+1. 配置 FTP 夹具后执行 `cargo test --workspace --all-targets --locked` 和 `cargo test --workspace --doc --locked`。
 2. `cargo clippy --workspace --all-targets --locked -- -D warnings`。
 3. `cargo build --workspace --locked --release`。
 4. 扩展 `npm ci`、`npm test`、`npm run typecheck`、`npm run build`。
@@ -152,12 +164,12 @@ Windows job 设置明确的本机 Cargo target 和静态 CRT 参数，构建、�
 
 ```bash
 SWOOP_DATA_DIR="$PWD/target/验收 数据" \
-  "target/桌面验收 packages/Swoop-0.1.0-macos-arm64-debug/Swoop.app/Contents/MacOS/swoop"
+  "target/桌面验收 packages/Swoop-0.9.0-macos-arm64-debug/Swoop.app/Contents/MacOS/swoop"
 ```
 
 ```powershell
 $env:SWOOP_DATA_DIR = Join-Path $PWD 'target/验收 数据'
-& '.\target\packages\Swoop-0.1.0-windows-x86_64-release\swoop.exe'
+& '.\target\packages\Swoop-0.9.0-windows-x86_64-release\swoop.exe'
 Remove-Item Env:SWOOP_DATA_DIR
 ```
 
