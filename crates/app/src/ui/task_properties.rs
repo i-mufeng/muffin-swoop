@@ -19,11 +19,7 @@ fn source_editable(status: &TaskStatus) -> bool {
 }
 
 fn checksum_for_save(status: &TaskStatus, draft: &str, stored: Option<&str>) -> swoop_core::Result<Option<String>> {
-    if source_editable(status) {
-        crate::checksum::normalize_sha256(draft)
-    } else {
-        Ok(stored.map(str::to_owned))
-    }
+    if source_editable(status) { crate::checksum::normalize_sha256(draft) } else { Ok(stored.map(str::to_owned)) }
 }
 
 impl SwoopApp {

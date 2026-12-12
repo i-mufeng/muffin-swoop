@@ -1516,11 +1516,9 @@ mod tests {
             };
             let checksum = format!(" {}\n{} ", "AB".repeat(16), "CD".repeat(16));
             let normalized = format!("{}{}", "ab".repeat(16), "cd".repeat(16));
-            for (value, expected) in [
-                (None, None),
-                (Some(" \t "), None),
-                (Some(checksum.as_str()), Some(normalized.as_str())),
-            ] {
+            for (value, expected) in
+                [(None, None), (Some(" \t "), None), (Some(checksum.as_str()), Some(normalized.as_str()))]
+            {
                 let response = send_add(value).await;
                 assert_eq!(response["ok"], true, "{response}");
                 let id = TaskId(response["data"]["id"].as_u64().unwrap());
