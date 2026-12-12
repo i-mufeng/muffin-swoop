@@ -228,7 +228,7 @@ extension/
 | 端口被其它程序占用 / 被系统保留 | 启动吐司报错并给出可用端口，设置页显示原因并可改端口；不把开关写成关闭，下次启动端口空出来会自动恢复 |
 | GET 重探拿到网页 / 大小不符 | 422 → 浏览器 `resume` |
 | 询问模式下用户取消、关窗或删掉这条链接 | 自动接管并请求等待确认时返回 409，浏览器继续下载 |
-| 询问模式等待超过 `ask_wait_secs` | 对话框撤下这条链接，409 → 浏览器继续下载 |
+| 询问等待超过 `ask_wait_secs` 或用完 `handoff_timeout_ms` | 返回 409 并撤下对应交接，浏览器继续下载。对话框保留其他仍在等待的交接。 |
 | 用户关闭集成时有请求在等 | 503 → 浏览器继续下载，对话框撤下这条链接 |
 | Firefox 下载在 `pause` 前已完成（本机/极快的小文件） | `pause` 报错 → 放行 |
 
@@ -244,7 +244,23 @@ extension/
    - 右键链接 → "用 Swoop 下载"可用。
 4. **Firefox**。已产出 `background.scripts` 变体；`browser.*` 命名空间使用 `globalThis.browser ?? chrome`。需加载到 Firefox 实测权限授予、Cookie、右键菜单、暂停/接管/回退。
 
-## 8. 验证记录（2026-10-11）
+## 8. 验证记录
+
+### 2026-12-12 · 0.9.0 集成版
+
+- 扩展 13 个测试文件共 126 项通过。桥接覆盖未配对请求、重置令牌、探测和询问共用时限、超时撤回及迟到确认。对话框测试覆盖同一链接的不同请求头、来源页及分别撤回。
+- 在 macOS 上用 Chrome for Testing 153.0.8010.12 加载 `extension/dist`，从设置页配对运行中的本地桌面测试进程。静默模式仅桌面保存文件，询问超时仅浏览器保存文件。两份样本均为 524,288 字节且 SHA-256 一致。
+- [Chromium 扩展烟测](../scripts/smoke-chromium-extension.cjs)使用临时浏览器配置和本机模拟桌面，分别检查成功、409 和响应迟到。三个场景各提交一次。成功时浏览器记录和文件均清空，两次回退的内容逐字节对应同一个样本。脚本不启动 Swoop，也不连接正在使用的桌面实例。
+- 更新后仍需实测 Firefox、Windows、登录站点、交互取消与过期链接刷新。旧分支的刷新验收见[施工单](work-orders.md)。
+
+在仓库根目录运行以下命令。需要已安装扩展开发依赖、可由 Node 找到的 Playwright 和能加载扩展的完整 Chromium。可用 `NODE_PATH` 指向已有的 `node_modules`，用 `SWOOP_GRABBER_CHROMIUM` 指定 Chrome for Testing 的可执行路径。
+
+```bash
+(cd extension && npm run build)
+node scripts/smoke-chromium-extension.cjs
+```
+
+### 2026-10-11 与 2026-12-06 的历史结果
 
 以下第一组为既有接管功能的历史记录，不能代替新增批量入口与 Firefox 的实测：
 
