@@ -44,14 +44,14 @@ Firefox ：onCreated(item)
   ├─ 有待刷新任务时，GET /refresh 检查匹配项
   ├─ Firefox 在交接前暂停下载，刷新匹配时先确认可恢复
   ├─ 命中刷新 → POST /refresh，等待用户确认更新原任务（最多 10 秒）
-  ├─ 普通交接 → POST /tasks {url, headers, referrer, mime, size, await_user?, …}
+  ├─ 普通交接 → POST /tasks {url, headers, referrer, mime, size, await_user?, handoff_timeout_ms?, …}
   │     Swoop 侧：探测（上限 10s）→ 静默模式成功 200 / 失败 4xx
-  │               询问模式 + await_user：等用户在对话框里确认（200）或取消（409），上限 ask_wait_secs
+  │               询问模式 + await_user：等用户在对话框里确认（200）或取消（409），受 ask_wait_secs 和剩余时限约束
   ├─ 200 → downloads.cancel + downloads.erase   （浏览器下载消失，Swoop 接管）
   └─ 4xx / 5xx / 网络错误 → suggest()（Chromium）/ downloads.resume（Firefox）（浏览器继续，用户无感）
 ```
 
-Chromium 要等文件名确定后才把下载交给下载面板和"另存为"对话框，所以在 `onDeterminingFilename` 里接手成功、不调用 `suggest` 就取消，Edge / Chrome 的下载面板不会先弹出来。代价是每个浏览器下载都要等扩展回应：不接管的立即 `suggest`，Swoop 不在线时最多等 `ping` 的 800ms，回退时浏览器面板要等 Swoop 探测结束才出现。这一阶段浏览器下载不会完成，不需要 `pause`。其他扩展也监听这个事件改文件名时可能互相影响。
+Chromium 的 [文件名回调最多等待 15 秒](https://github.com/chromium/chromium/blob/main/chrome/browser/extensions/api/downloads/downloads_api.cc#L965-L966)。扩展从收到事件起为自动交接留出 13.5 秒，包含读取设置、配对检查、Cookie 查询和匹配刷新候选的时间。接手成功时取消浏览器下载，否则调用 `suggest` 让浏览器继续。浏览器已放行后，迟到的成功回包不会再取消下载。其他扩展也监听该事件时可能互相影响。
 
 要点：
 
@@ -63,7 +63,10 @@ Chromium 要等文件名确定后才把下载交给下载面板和"另存为"对
 - **手动 FTP(S)**：普通 HTTP(S) 网页的右键链接和本页链接列表可提交 FTP(S) 文件。扩展不查询 Cookie，且不发送 `Referer`、UA 或任何 HTTP 请求头；浏览器下载自动接管与媒体检测仍仅限 HTTP(S)。
 - `Referer` 删除凭据与片段，跨源仅保留来源站点，HTTPS 降级不发送；本页链接还按“链接属性（含 `noreferrer`）> 页面 meta（多个时后出现的生效）> 文档响应头 `Referrer-Policy`”的优先级尊重更严格的来源策略。响应头由后台对 `main_frame` 响应记录在 `storage.session`（按标签，只认会成为网页的 HTML/XHTML 或未声明类型的响应；`attachment` 和 `application/octet-stream` 等会变成下载的响应不覆盖，关标签清理），只用于同源的当前页面；逗号分隔时取最后一个可识别的值，meta 旧关键字（`never` 等）按规范映射。UA / Cookie 含控制字符时不发送对应头值。
 - 接收模式：Swoop 都先探测，成功后"静默"模式直接加入队列（复用这次探测，按设置在屏幕右下角弹出下载卡片）。"询问"模式下探测 100ms 内没结束就先弹出新建对话框（显示"正在获取文件信息…"，暂不能开始），探测成功再补上文件名/大小，提交时用 `Engine::enqueue_browser_download` 复用这次探测、加入用户选的队列，不再请求一次链接；探测失败或与浏览器的下载对不上时撤下这条链接，交回浏览器下载。
-- 询问模式的取消：自动接管时浏览器还拿着下载，新扩展在 `/ping` 声明 `ask_wait_secs` 时发送 `await_user: true`，桌面等用户决定后再回答：开始下载回 200（带任务 ID），取消、关窗或从草稿删掉这条链接回 409，浏览器继续下载；`ask_wait_secs`（120 秒）内没决定也回 409 并从对话框撤下这条链接；点开始下载时桥接若刚好已不再等（超时或浏览器断开，浏览器已在自己下），刚建的任务随即删除并提示已交还浏览器，不会两边都下。扩展的请求超时相应放宽为 15 秒 + `ask_wait_secs`，保证桌面先回答，不会两边都下；Chromium 的 service worker 与 Firefox 的事件页空闲 30 秒就会被回收、连同等待中的请求一起中断，所以等待期间扩展每 20 秒调用一次扩展 API 重置空闲计时。协议 2 的已配对客户端未发 `await_user` 时，仍在探测成功后立即返回 200。未配对的旧扩展无法提交。手动提交（右键、本页链接）没有浏览器下载可放回，不等用户。
+- 询问模式的取消。桌面通过 `/ping` 声明 `ask_wait_secs` 时，自动接管发送 `await_user: true`。用户确认后桌面返回 200 和任务 ID。取消、关窗、删除草稿中的链接或等待超时均返回 409，浏览器继续下载。超时会撤下对应交接。同一链接的多次交接可分别撤回。若确认时所有等待方均已断开或超时，桌面会移除刚建的任务。
+- Chromium 普通交接在剩余时间中预留 500 毫秒接收结果，再把剩余毫秒数发给桌面。探测与询问共用这段时间。时间不足时不提交。窗口显示最早到期的倒计时。
+- Firefox 暂停下载后可等待桌面确认，询问上限为 120 秒。扩展请求另有 15 秒用于探测和回包，等待时每 20 秒调用一次扩展 API 保持事件页活跃。
+- 手动提交（右键、本页链接）没有浏览器下载可以恢复。已配对客户端省略 `await_user` 时，桌面在探测成功后立即返回 200。未配对的旧扩展无法提交。
 
 ### 刷新失效的下载地址
 
@@ -96,7 +99,8 @@ HTTP(S) 下载因服务器返回 403 或 410 失败时，可在任务详情点�
   "mime": "application/zip",
   "size": 1234,
   "redirect_cookies": [["https://cdn.example.com", "s=1"]],
-  "await_user": true
+  "await_user": true,
+  "handoff_timeout_ms": 12500
 }
 ```
 
@@ -104,6 +108,7 @@ HTTP(S) 下载因服务器返回 403 或 410 失败时，可在任务详情点�
 
 - `redirect_cookies`（可选）：浏览器下载跳转到其他源时，附带那个源的 Cookie。跳转目标取 `DownloadItem.finalUrl`；Firefox 的下载项没有这个字段，且 `url` 已是跳转后的地址，扩展用 `webRequest.onBeforeRedirect` 在内存里记最近 60 秒、最多 200 条重定向，按这个地址倒着找回原始链接（同一地址由几处跳来时取最近一次），原始链接交给 Swoop，跳转后的地址作为跳转目标。已登录站点常这样跳（download.oracle.com → edelivery.oracle.com）。Swoop 跨域跳转时照旧丢弃原 Cookie，只在请求对应源时带上它自己的 Cookie；任务里以内部头 `x-swoop-redirect-cookie: <origin> <cookie>` 持久化，从不原样发出。
 - `await_user`（可选）：见第 3 节“询问模式的取消”。409 的 `error` 说明是用户取消还是等待超时。
+- `handoff_timeout_ms` 是可选的整数，范围为 1–13000。从桌面收到请求起计时，不能延长原有各阶段的上限。0 表示已过期，返回 409。负数、超出上限或类型错误返回 400。省略时只应用各阶段上限。
 - `source_page`（可选）：完整的 HTTP(S) 来源页，去掉凭据与片段，仅作为任务元数据保存和匹配。实际 HTTP 请求的 `Referer` 仍由 `referrer` 与浏览器来源策略决定。
 
 - FTP(S) 仅通过手动入口发送，例如 `{ "url": "ftp://files.example.com/archive.zip", "headers": [] }`，不带 `referrer`。桌面按 FTP 默认配置探测并接收匿名下载；`ftps://` 使用隐式 TLS 且验证证书。需要账号的站点应在桌面新建任务中填写独立 FTP 凭据，不能把用户名或密码放进 URL。扩展不接受 FTP 目录、查询参数、控制字符或 `;type=` 指令；被拒绝的凭据 URL 不写入链接列表，最近结果也会清除用户名和密码。
@@ -262,7 +267,7 @@ extension/
 
 2026-12-06 补充（仅自动化，未做真实浏览器验收）：
 
-- 扩展单元测试覆盖共享协议样例（自动接管、Firefox 容器 + 重定向还原、本页链接、FTP、媒体结构化 Cookie）、询问模式 409 回退与旧桌面不发 `await_user`、分区 Cookie 查询、响应头来源策略的记录/优先级/清理、meta 只查一次、重定向记录的过期/成环/容量。`scripts/package-crx.test.mjs` 需要本机未入库的 `extension/dist.pem`，缺少时该文件单独失败。
+- 扩展单元测试覆盖共享协议样例（自动接管、Firefox 容器 + 重定向还原、本页链接、FTP、媒体结构化 Cookie）、询问模式 409 回退与旧桌面不发 `await_user`、分区 Cookie 查询、响应头来源策略的记录/优先级/清理、meta 只查一次、重定向记录的过期/成环/容量。`scripts/package-crx.test.mjs` 用临时密钥独立解析并验证 CRX3 签名，覆盖篡改检测。正式发布须使用固定密钥。
 - `bridge.rs` 测试覆盖：`/ping` 能力与样例一致、样例请求字段全部可识别、媒体 Cookie 转 `MediaSessionAuth`、无法安全发送或超量的 Cookie 逐条丢弃而交接照常成功、询问模式等待确认后只探测一次（本地文件服务器计数：探测 1 次 + 下载 1 次）、取消回 409、等待超时撤下、停止时等待中的请求回 503 且旧 keep-alive 连接不再被服务、保留端口的报错与端口建议。
 - 未验：真实 Chromium/Firefox 中询问模式取消后浏览器继续下载、Firefox `cookieStoreId` 与重定向还原、CHIPS 分区 Cookie 的实际命中、页面响应头策略、Hyper-V 保留端口下的真实报错。
 

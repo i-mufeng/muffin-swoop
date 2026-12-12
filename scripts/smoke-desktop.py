@@ -178,7 +178,8 @@ def main():
             assert ping["protocol"] == 2 and ping["paired"] is False and "token" not in ping
             fixture_base = f"http://127.0.0.1:{fixture.server_port}"
             payload = {"url": fixture_base + "/payload.bin", "source_page": fixture_base + "/site.html",
-                       "filename": "browser.bin", "size": len(PAYLOAD)}
+                       "filename": "browser.bin", "size": len(PAYLOAD),
+                       "await_user": True, "handoff_timeout_ms": 13000}
             try:
                 request("/tasks", payload)
             except urllib.error.HTTPError as error:
@@ -188,6 +189,14 @@ def main():
             with sqlite3.connect(database) as db:
                 token, = db.execute("SELECT value FROM settings WHERE key='bridge_pairing_token'").fetchone()
             assert request("/ping", token=token)["paired"] is True
+            try:
+                request("/tasks", {**payload, "handoff_timeout_ms": 0}, token=token)
+            except urllib.error.HTTPError as error:
+                assert error.code == 409
+            else:
+                raise AssertionError("expired browser submission accepted")
+            with sqlite3.connect(database) as db:
+                assert db.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
             response = request("/tasks", payload, token=token)
             task_id = response["id"]
             while True:

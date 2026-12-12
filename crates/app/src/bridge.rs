@@ -304,22 +304,30 @@ impl Drop for PendingRefresh<'_> {
 
 /// 浏览器还拿着下载、等用户在新建对话框里决定。`accept` 告诉扩展已由 Swoop 接手；
 /// 不调用就丢弃（取消、撤下这条链接、关窗）等于拒绝，扩展让浏览器继续下载。
-pub struct AskReply(oneshot::Sender<TaskId>);
+pub struct AskReply {
+    sender: oneshot::Sender<TaskId>,
+    deadline: Option<Instant>,
+}
 
 impl AskReply {
     /// 桥接还在等；等待超时或浏览器断开后为 false，这时浏览器已经自己在下，不能再建任务
     pub fn waiting(&self) -> bool {
-        !self.0.is_closed()
+        !self.sender.is_closed() && self.deadline.is_none_or(|end| Instant::now() < end)
+    }
+
+    /// 仅浏览器声明了交接时间预算时显示倒计时。
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
     }
 
     pub fn accept(self, id: TaskId) -> bool {
-        self.0.send(id).is_ok()
+        self.waiting() && self.sender.send(id).is_ok()
     }
 
     #[cfg(test)]
-    pub fn pair() -> (Self, oneshot::Receiver<TaskId>) {
+    pub fn pair(deadline: Option<Instant>) -> (Self, oneshot::Receiver<TaskId>) {
         let (tx, rx) = oneshot::channel();
-        (Self(tx), rx)
+        (Self { sender: tx, deadline }, rx)
     }
 }
 
@@ -752,6 +760,21 @@ struct TaskRequest {
     /// 浏览器还拿着这次下载：询问模式下等用户确认或取消再回答，取消回 409 让浏览器继续下
     #[serde(default)]
     await_user: bool,
+    /// Chromium 文件名回调的剩余预算，含探测和用户确认。省略时仍按各阶段原有上限等待。
+    #[serde(default, rename = "handoff_timeout_ms", deserialize_with = "handoff_timeout")]
+    handoff_timeout: Option<Duration>,
+}
+
+// 字段缺省和非法值必须区分，尤其不能把显式 null 当作可以等待 120 秒。
+fn handoff_timeout<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Duration>, D::Error> {
+    let ms = u64::deserialize(de)?;
+    if ms > 13_000 {
+        return Err(serde::de::Error::invalid_value(
+            serde::de::Unexpected::Unsigned(ms),
+            &"handoff_timeout_ms <= 13000",
+        ));
+    }
+    Ok(Some(Duration::from_millis(ms)))
 }
 
 #[derive(Deserialize)]
@@ -988,16 +1011,34 @@ async fn post_refresh(shared: &Shared, cancel: &CancellationToken, req: Request<
     }
 }
 
+fn handoff_expired(pending: Option<PendingAsk<'_>>) -> Response<Full<Bytes>> {
+    let reason = swoop_i18n::tr!("等待确认超时，已交回浏览器下载");
+    if let Some(pending) = pending {
+        pending.withdraw(reason);
+    }
+    error(StatusCode::CONFLICT, reason)
+}
+
 async fn post_task(
     shared: &Shared,
     stopped: &CancellationToken,
     revoked: &CancellationToken,
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
+    let received = Instant::now();
     let task: TaskRequest = match read_json(req).await {
         Ok(task) => task,
         Err((status, reason)) => return error(status, &reason),
     };
+    let deadline = task.handoff_timeout.map(|budget| received + budget);
+    let expired = || deadline.is_some_and(|end| Instant::now() >= end);
+    let cap = |limit: Duration| {
+        let end = Instant::now() + limit;
+        deadline.map_or(end, |d| d.min(end))
+    };
+    if expired() {
+        return handoff_expired(None);
+    }
     let mut headers = task.headers;
     add_referrer(&mut headers, task.referrer);
 
@@ -1011,6 +1052,9 @@ async fn post_task(
             Err(reason) => return error(StatusCode::UNPROCESSABLE_ENTITY, &reason),
         };
         let name = crate::ui::media::suggested_name(&source.url);
+        if expired() {
+            return handoff_expired(None);
+        }
         shared.emit(BridgeEvent::Media { source, auth });
         return reply(StatusCode::OK, json!({ "id": null, "file_name": name, "size": null }));
     }
@@ -1026,8 +1070,10 @@ async fn post_task(
     let mode = *shared.mode.lock().unwrap();
     let started = Instant::now();
     let (pending, probed) = {
-        let mut probe =
-            std::pin::pin!(tokio::time::timeout(PROBE_TIMEOUT, shared.engine.probe_url(&task.url, &headers)));
+        let mut probe = std::pin::pin!(tokio::time::timeout_at(
+            cap(PROBE_TIMEOUT).into(),
+            shared.engine.probe_url(&task.url, &headers)
+        ));
         // 探测要再请求一次服务器，可能要好几秒；询问模式下没能马上结束就先把对话框弹出来，用户不必干等。
         // 链接或请求头不合法会立刻失败，这种不弹，免得对话框一闪而过
         let early = match mode {
@@ -1043,6 +1089,9 @@ async fn post_task(
         (pending, probed)
     };
     tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "浏览器下载探测结束");
+    if expired() {
+        return handoff_expired(pending);
+    }
     let checked = match probed {
         Ok(Ok(info)) => match mismatch(task.mime.as_deref(), task.size, &info) {
             None => Ok(info),
@@ -1073,6 +1122,9 @@ async fn post_task(
             // 复用刚才的探测，少请求一次：一次性/限次链接经不起反复请求
             // 目录已经按探测到的文件名选好，不需要引擎再归类
             let options = AddOptions { url: task.url, dir, headers, ..Default::default() };
+            if expired() {
+                return handoff_expired(None);
+            }
             match shared.engine.enqueue_browser_download(options, MAIN_QUEUE_ID, source, Some(info.clone())) {
                 Ok(id) => {
                     shared.emit(BridgeEvent::Added { id, file_name: info.file_name.clone(), rpc: false });
@@ -1091,23 +1143,21 @@ async fn post_task(
                 pending.resolve(info.clone(), None);
                 return accepted(None);
             }
-            let (tx, rx) = oneshot::channel();
-            let pending = pending.resolve(info.clone(), Some(AskReply(tx)));
+            let (sender, rx) = oneshot::channel();
+            let end = cap(shared.ask_wait);
+            let reply = AskReply { sender, deadline: deadline.map(|_| end) };
+            let pending = pending.resolve(info.clone(), Some(reply));
             let handed_back = swoop_i18n::tr!("已在 Swoop 中取消，交回浏览器下载");
-            match tokio::time::timeout(shared.ask_wait, rx).await {
+            match tokio::time::timeout_at(end.into(), rx).await {
                 Ok(Ok(id)) => {
                     pending.settle();
                     accepted(Some(id))
                 }
-                Ok(Err(_)) => {
+                Ok(Err(_)) if !expired() => {
                     pending.settle();
                     error(StatusCode::CONFLICT, handed_back)
                 }
-                Err(_) => {
-                    let reason = swoop_i18n::tr!("等待确认超时，已交回浏览器下载");
-                    pending.withdraw(reason);
-                    error(StatusCode::CONFLICT, reason)
-                }
+                _ => handoff_expired(Some(pending)),
             }
         }
     }
@@ -1703,6 +1753,8 @@ mod tests {
             }
         }
         assert_eq!(protocol["requests"]["auto"]["await_user"], true);
+        assert_eq!(protocol["requests"]["auto"]["handoff_timeout_ms"], 13_000);
+        assert!(protocol["requests"]["auto_redirect"].get("handoff_timeout_ms").is_none());
         let refresh: RefreshRequest = serde_json::from_value(protocol["refresh_request"].clone()).unwrap();
         assert!(!refresh.filename.is_empty());
         assert_eq!(normalize_http_url(&refresh.source_page).as_deref(), Some(refresh.source_page.as_str()));
@@ -1811,6 +1863,7 @@ mod tests {
         let (waiting, _, probe, reply) = post_awaiting(&f, &url);
         let reply = reply.expect("await_user 时应附带等待中的应答");
         assert!(reply.waiting());
+        assert_eq!(reply.deadline(), None);
         assert!(!waiting.is_finished(), "用户决定前不应回答扩展");
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
@@ -1861,6 +1914,131 @@ mod tests {
         assert_eq!(status, 409);
         assert!(!reply.unwrap().waiting(), "超时后对话框不能再建任务");
         assert!(matches!(f.bridge.try_recv(), Some(BridgeEvent::AskWithdrawn { token: t, .. }) if t == token));
+    }
+
+    #[test]
+    fn expired_reply_cannot_accept_while_the_bridge_timer_is_still_pending() {
+        let (sender, mut receiver) = oneshot::channel();
+        let reply = AskReply { sender, deadline: Some(Instant::now()) };
+        assert!(!reply.waiting());
+        assert!(!reply.accept(TaskId(1)));
+        assert_eq!(receiver.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
+
+    #[test]
+    fn invalid_handoff_budgets_cannot_create_a_task() {
+        let f = fixture(BridgeMode::Silent);
+        let (url, requests) = counted_file_server(b"test");
+        for budget in [json!(0), json!(-1), json!(0.1), json!("300"), json!(null), json!(13_001), json!(u64::MAX)] {
+            let (status, _) = post(
+                &f,
+                json!({
+                    "url": url,
+                    "headers": [["Cookie", "token=1"]],
+                    "await_user": true,
+                    "handoff_timeout_ms": budget,
+                }),
+                None,
+            );
+            assert_eq!(status, if budget == 0 { 409 } else { 400 }, "{budget}");
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert!(f.engine.snapshot().is_empty());
+        assert!(f.bridge.try_recv().is_none());
+    }
+
+    #[test]
+    fn handoff_budget_cannot_extend_the_dialog_limit() {
+        let limit = Duration::from_millis(100);
+        let f = fixture_with(BridgeMode::Ask, limit);
+        let request = local_client()
+            .post(format!("{}/tasks", f.base))
+            .bearer_auth(f.bridge.pairing_token().unwrap())
+            .header(CONTENT_TYPE, "application/json")
+            .body(
+                json!({
+                    "url": file_server(b"test"),
+                    "headers": [["Cookie", "token=1"]],
+                    "await_user": true,
+                    "handoff_timeout_ms": 1_500,
+                })
+                .to_string(),
+            );
+        let result = f.rt.spawn(async move { request.send().await.unwrap() });
+        assert!(matches!(next_bridge_event(&f), BridgeEvent::AskPending { .. }));
+        let BridgeEvent::Ask { reply: Some(reply), .. } = next_bridge_event(&f) else {
+            panic!("探测完成后应等待确认");
+        };
+        assert!(reply.deadline().unwrap() <= Instant::now() + limit);
+        assert_eq!(f.rt.block_on(result).unwrap().status(), StatusCode::CONFLICT);
+        assert!(matches!(f.bridge.try_recv(), Some(BridgeEvent::AskWithdrawn { .. })));
+    }
+
+    #[test]
+    fn handoff_budget_expiring_during_probe_withdraws_the_pending_dialog() {
+        let f = fixture(BridgeMode::Ask);
+        // 接收连接但不回包，直到浏览器预算用尽。
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/test", listener.local_addr().unwrap());
+        let (status, body) = post(
+            &f,
+            json!({
+                "url": url,
+                "await_user": true,
+                "handoff_timeout_ms": 350,
+            }),
+            None,
+        );
+        assert_eq!(status, 409, "{body}");
+        let Some(BridgeEvent::AskPending { token, .. }) = f.bridge.try_recv() else {
+            panic!("探测超过宽限时间应先弹出对话框");
+        };
+        assert!(matches!(
+            f.bridge.try_recv(),
+            Some(BridgeEvent::AskWithdrawn { token: t, reason }) if t == token && reason == body["error"]
+        ));
+        assert!(f.bridge.try_recv().is_none());
+        assert!(f.engine.snapshot().is_empty());
+    }
+
+    #[test]
+    fn handoff_budget_is_shared_by_probe_and_dialog_and_rejects_late_answers() {
+        let f = fixture_with(BridgeMode::Ask, Duration::from_secs(2));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/test", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let connected = Instant::now();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest").unwrap();
+            connected
+        });
+        let budget = Duration::from_millis(600);
+        let (status, body) = post(
+            &f,
+            json!({
+                "url": url,
+                "await_user": true,
+                "handoff_timeout_ms": budget.as_millis(),
+            }),
+            None,
+        );
+        assert_eq!(status, 409, "{body}");
+        assert!(matches!(f.bridge.try_recv(), Some(BridgeEvent::AskPending { .. })));
+        let Some(BridgeEvent::Ask { token, reply: Some(reply), .. }) = f.bridge.try_recv() else {
+            panic!("探测完成后应等待确认");
+        };
+        let connected = server.join().unwrap();
+        assert!(reply.deadline().unwrap() <= connected + budget, "探测耗时必须从确认时间中扣除");
+        assert!(!reply.waiting());
+        assert!(!reply.accept(TaskId(1)));
+        assert!(matches!(f.bridge.try_recv(), Some(BridgeEvent::AskWithdrawn { token: t, .. }) if t == token));
+        assert!(f.engine.snapshot().is_empty());
     }
 
     #[test]

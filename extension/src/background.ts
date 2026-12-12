@@ -214,12 +214,15 @@ async function record(url: string, result: HandoffResult, fellBack: boolean): Pr
 }
 
 /** 过滤并确认 Swoop 在线；返回 undefined 表示这次下载不碰。 */
-async function readyToTake(item: chrome.downloads.DownloadItem): Promise<PairedBridge | undefined> {
+async function readyToTake(item: chrome.downloads.DownloadItem, deadline?: number): Promise<PairedBridge | undefined> {
   const settings = await loadSettings();
   if (!shouldIntercept(item, settings).take) return undefined;
   if (await consumeBypass(item)) return undefined;
   // Swoop 没开就完全不碰这次下载
-  const bridge = await ping(settings.port, await pairingToken(settings.port), 800);
+  const token = await pairingToken(settings.port);
+  const probeMs = deadline === undefined ? 800 : Math.min(800, deadline - performance.now());
+  if (probeMs <= 0) return undefined;
+  const bridge = await ping(settings.port, token, probeMs);
   if (bridge.status !== "connected") {
     await saveState({ connection: bridge.status });
     await refreshBadge();
@@ -235,8 +238,8 @@ if (!browser.downloads.onDeterminingFilename && browser.webRequest.onBeforeRedir
     { urls: ["http://*/*", "https://*/*"] });
 }
 
-/** 空闲 30 秒后 Chromium 回收 service worker、Firefox 回收事件页，等待中的 fetch 随之中断；
- *  调用扩展 API 会重置空闲计时，所以等 Swoop 回答（询问模式最长 15 秒 + ask_wait_secs）期间每 20 秒调用一次 */
+/** Firefox 事件页空闲后会被回收，等待中的 fetch 随之中断。
+ *  等 Swoop 回答（询问模式最长 15 秒 + ask_wait_secs）期间每 20 秒调用一次扩展 API 重置空闲计时。 */
 const KEEP_ALIVE_MS = 20_000;
 async function keepingAlive<T>(work: Promise<T>): Promise<T> {
   const timer = setInterval(() => { void browser.runtime.getPlatformInfo().catch(() => {}); }, KEEP_ALIVE_MS);
@@ -272,11 +275,12 @@ async function waitForPartialData(id: number): Promise<chrome.downloads.Download
 }
 
 async function submitAutomatic(bridge: PairedBridge, body: TaskBody, deadline?: number, firefox?: { id: number; ranges: boolean }): Promise<HandoffResult> {
-  if (!bridge.refreshPending) return sendTask(bridge, body);
+  if (!bridge.refreshPending) return sendTask(bridge, body, deadline);
   const timeoutError = { ok: false, error: "Swoop 响应超时，请先检查任务列表再重试" } as const;
   try {
-    if (deadline !== undefined && performance.now() >= deadline) return timeoutError;
-    const candidates = await refreshCandidates(bridge);
+    const lookupMs = deadline === undefined ? 1500 : Math.min(1500, deadline - performance.now());
+    if (lookupMs <= 0) return timeoutError;
+    const candidates = await refreshCandidates(bridge, lookupMs);
     if (!candidates.length) return { ok: false, error: "刷新地址请求已失效" };
     const match = matchRefreshCandidate(candidates, body.filename, body.size, body.source_page);
     if (match === "ambiguous") return { ok: false, error: "有多个待刷新的任务符合本次下载，请在 Swoop 中只保留一个待刷新任务" };
@@ -290,8 +294,7 @@ async function submitAutomatic(bridge: PairedBridge, body: TaskBody, deadline?: 
       try { await browser.downloads.pause(firefox.id); }
       catch { return { ok: false, error: "浏览器无法在确认期间暂停并恢复此下载" }; }
     }
-    // 只有刷新确认受短时限约束。未命中候选时沿用普通任务的询问超时。
-    const result = match ? await sendRefresh(bridge, body, match, remaining) : await sendTask(bridge, body);
+    const result = match ? await sendRefresh(bridge, body, match, remaining) : await sendTask(bridge, body, deadline);
     if (firefox && !result.ok) await browser.downloads.resume(firefox.id).catch(() => {});
     return result;
   } catch (e) {
@@ -323,9 +326,12 @@ async function handOff(item: chrome.downloads.DownloadItem, bridge: PairedBridge
   body.filename = item.filename?.split(/[\\/]/).pop() || undefined;
   if (bridge.askWaitSecs > 0) body.await_user = true;
   const firefox = holdFirefox ? { id: item.id, ranges: context.ranges || item.canResume } : undefined;
-  const result = await keepingAlive(submitAutomatic(bridge, body, deadline, firefox));
+  const submitted = submitAutomatic(bridge, body, deadline, firefox);
+  const result = await (deadline === undefined ? keepingAlive(submitted) : submitted);
 
   if (result.ok) {
+    // 事件循环繁忙时，成功响应可能先于已到期的定时器被处理。此时绝不能再取消浏览器下载。
+    if (deadline !== undefined && performance.now() >= deadline) return false;
     await browser.downloads.cancel(item.id).catch(() => {});
     await browser.downloads.erase({ id: item.id }).catch(() => {});
   }
@@ -338,7 +344,7 @@ async function handOff(item: chrome.downloads.DownloadItem, bridge: PairedBridge
 // 失败再 suggest 放行，浏览器照常下载。此阶段下载不会完成，所以不需要 pause。
 async function onDeterminingFilename(item: chrome.downloads.DownloadItem): Promise<boolean> {
   const deadline = performance.now() + FILENAME_BUDGET_MS;
-  const bridge = await readyToTake(item);
+  const bridge = await readyToTake(item, deadline);
   return bridge !== undefined && handOff(item, bridge, deadline);
 }
 

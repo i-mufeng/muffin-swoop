@@ -387,27 +387,76 @@ describe("浏览器下载接管", () => {
     await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7));
     expect(posts().map(([url]) => new URL(String(url)).pathname)).toEqual(["/tasks"]);
   });
-  it("待刷新任务未命中时，普通下载仍等待询问结果，超过刷新时限也不提前放行", async () => {
+  it.each([false, true])("Chromium 只在剩余时限内等待普通任务，迟到的成功响应不能取消下载（有待刷新任务 %s）", async (refreshPending) => {
     vi.useFakeTimers();
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
     try {
       let answer: ((response: Response) => void) | undefined;
       vi.mocked(fetch).mockImplementation(async (url) => {
-        if (String(url).endsWith("/ping")) return Response.json({ ...protocol.ping, refresh_pending: true });
-        if (String(url).endsWith("/refresh")) return Response.json({ candidates: [candidate] });
+        if (String(url).endsWith("/ping")) {
+          now.mockReturnValue(250.25);
+          return Response.json({ ...protocol.ping, refresh_pending: refreshPending });
+        }
+        if (String(url).endsWith("/refresh")) {
+          now.mockReturnValue(1250.25);
+          return Response.json({ candidates: [candidate] });
+        }
+        // 即使底层请求对中止信号反应迟缓，也要按时放行。
         return new Promise<Response>((resolve) => { answer = resolve; });
       });
       const suggest = vi.fn();
       determining(download, suggest);
-      await vi.waitFor(() => expect(answer).toBeDefined());
-      expect(JSON.parse(posts()[0]![1]!.body as string)).toEqual(protocol.requests.auto);
-      await vi.advanceTimersByTimeAsync(25_000);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(answer).toBeDefined();
+      const remaining = refreshPending ? 12_249 : 13_249;
+      const [endpoint, init] = posts()[0]!;
+      expect(String(endpoint)).toMatch(/\/tasks$/);
+      expect(JSON.parse(init!.body as string)).toEqual({ ...protocol.requests.auto, handoff_timeout_ms: remaining - 500 });
+      await vi.advanceTimersByTimeAsync(remaining - 1);
       expect(suggest).not.toHaveBeenCalled();
-      expect(posts()[0]![1]!.signal?.aborted).toBe(false);
-      answer!(Response.json(protocol.responses.declined.body, { status: 409 }));
+      expect(init!.signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(init!.signal?.aborted).toBe(true);
+      expect(suggest).toHaveBeenCalledOnce();
+      answer!(Response.json(protocol.responses.accepted.body));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(suggest).toHaveBeenCalledOnce();
+      expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
+      expect(chromeMock.downloads.erase).not.toHaveBeenCalled();
+      expect(posts()).toHaveLength(1);
+    } finally {
+      now.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+  it("Chromium 发任务时只剩回包余量，直接放行且不建单", async () => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      chromeMock.cookies.getAll.mockImplementationOnce(async () => {
+        now.mockReturnValue(13_000);
+        return [];
+      });
+      const suggest = vi.fn();
+      determining(download, suggest);
+      await vi.waitFor(() => expect(suggest).toHaveBeenCalledOnce());
+      expect(posts()).toHaveLength(0);
+      expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
+    } finally { now.mockRestore(); }
+  });
+  it("Chromium 事件循环延迟了超时回调时，已到期的成功响应也不能取消下载", async () => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      vi.mocked(fetch).mockImplementation(async (url) => {
+        if (String(url).endsWith("/ping")) return Response.json(protocol.ping);
+        now.mockReturnValue(15_000);
+        return Response.json(protocol.responses.accepted.body);
+      });
+      const suggest = vi.fn();
+      determining(download, suggest);
       await vi.waitFor(() => expect(suggest).toHaveBeenCalledOnce());
       expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
-      expect(session.unseenFailure).toBeUndefined();
-    } finally { vi.useRealTimers(); }
+      expect(chromeMock.downloads.erase).not.toHaveBeenCalled();
+    } finally { now.mockRestore(); }
   });
   it("寻找候选耗尽文件名回调的时限时，放行浏览器且不提交", async () => {
     const now = vi.spyOn(performance, "now").mockReturnValue(0);
@@ -540,8 +589,11 @@ describe("浏览器下载接管", () => {
   });
   it("Chromium 在确定文件名阶段交给 Swoop，成功后取消且不放行，下载面板不出现", async () => {
     const suggest = vi.fn();
-    expect(determining(download, suggest)).toBe(true);
-    await vi.waitFor(() => expect(chromeMock.downloads.erase).toHaveBeenCalledWith({ id: 7 }));
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      expect(determining(download, suggest)).toBe(true);
+      await vi.waitFor(() => expect(chromeMock.downloads.erase).toHaveBeenCalledWith({ id: 7 }));
+    } finally { now.mockRestore(); }
     expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7);
     expect(chromeMock.downloads.pause).not.toHaveBeenCalled();
     expect(JSON.parse(posts()[0]![1]!.body as string)).toEqual(protocol.requests.auto);
@@ -575,16 +627,23 @@ describe("浏览器下载接管", () => {
     expect(JSON.parse(posts()[0]![1]!.body as string).await_user).toBeUndefined();
     expect(legacy).not.toHaveBeenCalled();
   });
-  it("等用户确认期间不断调用扩展 API，service worker 不会因空闲 30 秒被回收", async () => {
+  it("Firefox 暂停后仍能等待用户确认 120 秒，期间调用扩展 API 保活", async () => {
+    chromeMock.downloads.onDeterminingFilename = undefined;
+    vi.resetModules();
+    await import("./background");
     vi.useFakeTimers();
     try {
       let answer: ((response: Response) => void) | undefined;
       vi.mocked(fetch).mockImplementation((url) => String(url).endsWith("/ping")
         ? Promise.resolve(Response.json(protocol.ping)) : new Promise<Response>((resolve) => { answer = resolve; }));
-      determining(download, vi.fn());
+      created(download);
       await vi.waitFor(() => expect(answer).toBeDefined());
+      expect(chromeMock.downloads.pause).toHaveBeenCalledWith(7);
+      expect(JSON.parse(posts()[0]![1]!.body as string).handoff_timeout_ms).toBeUndefined();
       chromeMock.runtime.getPlatformInfo.mockClear();
-      await vi.advanceTimersByTimeAsync(100_000);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(posts()[0]![1]!.signal?.aborted).toBe(false);
+      expect(chromeMock.downloads.resume).not.toHaveBeenCalled();
       // 空闲计时 30 秒：相邻两次调用的间隔要更短
       expect(chromeMock.runtime.getPlatformInfo.mock.calls.length).toBeGreaterThanOrEqual(4);
       answer!(Response.json(protocol.responses.accepted.body));

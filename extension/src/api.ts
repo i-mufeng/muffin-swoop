@@ -29,6 +29,8 @@ export interface TaskBody {
   media_cookies?: MediaCookie[];
   /** 浏览器还拿着这次下载：询问模式下桌面等用户确认或取消后再回答，取消时浏览器继续下载 */
   await_user?: boolean;
+  /** Chromium 文件名回调留给桌面探测与确认的总时限（毫秒），不含回包余量 */
+  handoff_timeout_ms?: number;
 }
 
 export type HandoffResult = { ok: true; fileName: string; size: number | null }
@@ -37,6 +39,7 @@ export type HandoffResult = { ok: true; fileName: string; size: number | null }
 
 /** 桌面探测上限 10 秒，再留出连接与排队的余量 */
 const PROBE_BUDGET_MS = 15_000;
+const REPLY_MARGIN_MS = 500;
 export type BridgeStatus = "connected" | "unpaired" | "legacy" | "offline";
 export interface PairedBridge {
   status: "connected";
@@ -62,13 +65,23 @@ async function fetchWithTimeout(url: string, init: RequestInit, ms: number): Pro
   ok: boolean; status: number; json: Record<string, unknown>;
 }> {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), ms);
-  try {
+  const request = async () => {
     const resp = await fetch(url, { ...init, signal: ctrl.signal, redirect: "error", cache: "no-store", credentials: "omit" });
     // fetch 收到响应头就返回，桌面断连时读取响应体也必须受交接时限约束。
     const json = resp.status === 401 ? {} : await resp.json().catch(() => ({}));
     ctrl.signal.throwIfAborted();
     return { ok: resp.ok, status: resp.status, json: json && typeof json === "object" ? json : {} };
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      ctrl.abort();
+      reject(ctrl.signal.reason);
+    }, ms);
+  });
+  try {
+    // 不等底层请求处理完中止信号，超时立即把下载交还浏览器。
+    return await Promise.race([request(), timeout]);
   } finally {
     clearTimeout(timer);
   }
@@ -76,6 +89,7 @@ async function fetchWithTimeout(url: string, init: RequestInit, ms: number): Pro
 
 /** 等用户确认时，超时要比桌面那边的等待上限更长，否则浏览器会先放行、和 Swoop 重复下载 */
 export function handoffTimeout(body: TaskBody, info: PairedBridge): number {
+  if (body.handoff_timeout_ms !== undefined) return body.handoff_timeout_ms + REPLY_MARGIN_MS;
   return body.await_user && info.askWaitSecs ? PROBE_BUDGET_MS + info.askWaitSecs * 1000 : PROBE_BUDGET_MS;
 }
 
@@ -102,8 +116,8 @@ export async function ping(port: number, token: string, ms = 1500): Promise<Prob
   }
 }
 
-export async function refreshCandidates(bridge: PairedBridge): Promise<RefreshCandidate[]> {
-  const resp = await fetchWithTimeout(`${base(bridge.port)}/refresh`, { headers: { Authorization: `Bearer ${bridge.token}` } }, 1500);
+export async function refreshCandidates(bridge: PairedBridge, ms = 1500): Promise<RefreshCandidate[]> {
+  const resp = await fetchWithTimeout(`${base(bridge.port)}/refresh`, { headers: { Authorization: `Bearer ${bridge.token}` } }, ms);
   if (resp.status === 401) throw new Error(connectionIssue.unpaired);
   if (!resp.ok) throw new Error(`Swoop 返回 HTTP ${resp.status}`);
   const { candidates } = resp.json;
@@ -115,7 +129,13 @@ export async function refreshCandidates(bridge: PairedBridge): Promise<RefreshCa
   return candidates;
 }
 
-export function sendTask(bridge: PairedBridge, body: TaskBody): Promise<HandoffResult> {
+export async function sendTask(bridge: PairedBridge, body: TaskBody, deadline?: number): Promise<HandoffResult> {
+  // 配对、读取 Cookie、查询刷新候选消耗的时间都计入同一个文件名回调时限。
+  if (deadline !== undefined) {
+    const budget = Math.floor(deadline - performance.now()) - REPLY_MARGIN_MS;
+    if (budget <= 0) return { ok: false, error: "Swoop 响应超时，请先检查任务列表再重试", handedBack: true };
+    body = { ...body, handoff_timeout_ms: budget };
+  }
   return postDownload(bridge, body, handoffTimeout(body, bridge));
 }
 

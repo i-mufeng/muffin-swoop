@@ -267,6 +267,11 @@ impl AddDialog {
                 && !self.imported_urls.contains(url))
     }
 
+    /// 同一个窗口可同时接收多次交接，先提示最早会交回浏览器的那一次。
+    fn browser_deadline(&self) -> Option<Instant> {
+        self.browser_probed.values().flatten().filter_map(|probe| probe.reply.as_ref()?.deadline()).min()
+    }
+
     fn checksum_for_links(&self, urls: &[String]) -> swoop_core::Result<Option<String>> {
         if self.accepts_checksum(urls) { crate::checksum::normalize_sha256(&self.sha256) } else { Ok(None) }
     }
@@ -656,6 +661,13 @@ impl SwoopApp {
                     if pending {
                         ui.add(egui::Spinner::new().size(12.0).color(p.text_muted));
                         ui.label(RichText::new(swoop_i18n::tr!("正在获取文件信息…")).size(12.0).color(p.text_muted));
+                    } else if let Some(deadline) = self.add_dialog.browser_deadline() {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let seconds = remaining.as_secs_f64().ceil() as u64;
+                        ui.ctx().request_repaint_after(remaining.min(std::time::Duration::from_secs(1)));
+                        ui.label(
+                            RichText::new(swoop_i18n::trf!("{seconds} 秒后交回浏览器")).size(12.0).color(p.text_muted),
+                        );
                     } else {
                         let hint = if cfg!(target_os = "macos") {
                             swoop_i18n::tr!("⌘↩ 开始  ·  Esc 取消")
@@ -1091,7 +1103,7 @@ mod tests {
         use crate::bridge::AskReply;
         use tokio::sync::oneshot::error::TryRecvError;
         let mut dialog = AddDialog::new(Path::new("."));
-        let (reply, mut answer) = AskReply::pair();
+        let (reply, mut answer) = AskReply::pair(None);
         dialog.begin_from_browser(1, "https://a.test/x.zip".into(), vec![], BrowserDownload::default());
         dialog.finish_from_browser(1, probe("x.zip"), Some(reply));
         assert!(dialog.browser_probed.contains_key("https://a.test/x.zip"));
@@ -1100,7 +1112,7 @@ mod tests {
         assert!(matches!(answer.try_recv(), Err(TryRecvError::Closed)), "取消即交回浏览器");
 
         // 桥接等待超时：已探测完的链接也按令牌撤下，提交时不会再建一份
-        let (reply, answer) = AskReply::pair();
+        let (reply, answer) = AskReply::pair(None);
         dialog.begin_from_browser(2, "https://a.test/y.zip".into(), vec![], BrowserDownload::default());
         dialog.finish_from_browser(2, probe("y.zip"), Some(reply));
         drop(answer);
@@ -1109,9 +1121,30 @@ mod tests {
         assert!(!dialog.open && dialog.browser_probed.is_empty());
 
         // 对话框关掉后才到的探测结果：应答直接丢弃
-        let (reply, mut answer) = AskReply::pair();
+        let (reply, mut answer) = AskReply::pair(None);
         dialog.finish_from_browser(3, probe("z.zip"), Some(reply));
         assert!(matches!(answer.try_recv(), Err(TryRecvError::Closed)));
+    }
+
+    #[test]
+    fn browser_countdown_tracks_the_earliest_remaining_handoff() {
+        use crate::bridge::AskReply;
+        let mut dialog = AddDialog::new(Path::new("."));
+        let early = Instant::now() + std::time::Duration::from_secs(5);
+        let later = early + std::time::Duration::from_secs(5);
+        let mut answers = Vec::new();
+        for (token, deadline) in [(1, Some(later)), (2, None), (3, Some(early))] {
+            let (reply, answer) = AskReply::pair(deadline);
+            dialog.begin_from_browser(token, "https://a.test/x.zip".into(), vec![], BrowserDownload::default());
+            dialog.finish_from_browser(token, probe("x.zip"), Some(reply));
+            answers.push(answer);
+        }
+        assert_eq!(dialog.browser_deadline(), Some(early));
+        assert!(dialog.withdraw_from_browser(3));
+        assert_eq!(dialog.browser_deadline(), Some(later));
+        assert!(dialog.withdraw_from_browser(1));
+        assert_eq!(dialog.browser_deadline(), None);
+        assert!(dialog.open);
     }
 
     #[test]
@@ -1122,7 +1155,7 @@ mod tests {
         let mut dialog = AddDialog::new(Path::new("."));
         let mut answers = Vec::new();
         for token in 1..=3 {
-            let (reply, answer) = AskReply::pair();
+            let (reply, answer) = AskReply::pair(None);
             let source = BrowserDownload {
                 source_page: Some(format!("https://a.test/page/{token}")),
                 file_name: Some(format!("copy-{token}.zip")),
@@ -1187,16 +1220,16 @@ mod tests {
 
         // 检查之后、应答之前桥接超时或浏览器断开：浏览器在自己下，不留重复任务
         let id = enqueue(&engine, &dir);
-        let (reply, answer) = AskReply::pair();
+        let (reply, answer) = AskReply::pair(None);
         drop(answer);
         assert!(!hand_over(&engine, vec![browser(1, Some(reply))], id));
         assert!(engine.snapshot_one(id).is_none());
 
         // 至少交到一次：任务保留
         let id = enqueue(&engine, &dir);
-        let (gone, answer) = AskReply::pair();
+        let (gone, answer) = AskReply::pair(None);
         drop(answer);
-        let (waiting, mut answer) = AskReply::pair();
+        let (waiting, mut answer) = AskReply::pair(None);
         assert!(hand_over(&engine, vec![browser(2, Some(gone)), browser(3, Some(waiting))], id));
         assert_eq!(answer.try_recv(), Ok(id));
         assert!(engine.snapshot_one(id).is_some());

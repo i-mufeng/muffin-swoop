@@ -17,7 +17,8 @@
       "filename": "file.zip",
       "mime": "application/zip",
       "size": 42,
-      "await_user": true
+      "await_user": true,
+      "handoff_timeout_ms": 13000
     },
     "auto_redirect": {
       "url": "https://download.example.com/file.zip",
