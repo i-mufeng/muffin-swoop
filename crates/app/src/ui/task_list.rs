@@ -507,7 +507,7 @@ pub(super) fn status_view(ui: &mut egui::Ui, p: &Palette, t: &TaskSnapshot, show
             pill(ui, swoop_i18n::tr!("已完成"), p.success_soft, p.success);
         }
         TaskStatus::Failed(reason) => {
-            pill(ui, swoop_i18n::tr!("失败"), p.danger_soft, p.danger).on_hover_text(reason);
+            pill(ui, swoop_i18n::tr!("失败"), p.danger_soft, p.danger).on_hover_text(format::download_failure(reason));
         }
     }
 }
@@ -530,7 +530,7 @@ fn meta_text(t: &TaskSnapshot, view: ListPreferences) -> String {
         TaskStatus::Probing => parts.push(swoop_i18n::tr!("正在获取文件信息").into()),
         TaskStatus::Queued => parts.push(swoop_i18n::tr!("等待开始").into()),
         TaskStatus::FileConflict => parts.push(swoop_i18n::tr!("同名文件等待处理").into()),
-        TaskStatus::Failed(reason) => parts.push(reason.clone()),
+        TaskStatus::Failed(reason) => parts.push(format::download_failure(reason)),
         _ => {
             if view.percent
                 && t.status != TaskStatus::Completed

@@ -676,21 +676,7 @@ mod tests {
             }
         });
         let start = Url::parse(&format!("{base}/")).unwrap();
-        let config = crate::GrabberConfig { start_url: start.to_string(), ..Default::default() };
-        let context = Arc::new(Context {
-            config,
-            start,
-            client: reqwest::Client::builder().no_proxy().build().unwrap(),
-            stop: CancellationToken::new(),
-            used: Default::default(),
-            rendered_used: Default::default(),
-            limited: Default::default(),
-            robots: Default::default(),
-            pace: Default::default(),
-            renders: tokio::sync::Semaphore::new(MAX_RENDERS),
-            profiles: std::env::temp_dir(),
-            tunnel: None,
-        });
+        let context = Arc::new(Context::for_test(start));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = listener.local_addr().unwrap();
         let stop = CancellationToken::new();

@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+
+PackageIdentifier: mufeng.Swoop
+PackageVersion: 0.8.2
+InstallerType: nullsoft
+Scope: user
+InstallerSwitches:
+  Silent: /S
+  SilentWithProgress: /P
+  Custom: /CurrentUser
+UpgradeBehavior: install
+# 0.8.2 registers only UninstallString, so silent per-user removal requires running uninstall.exe with /S /CurrentUser.
+AppsAndFeaturesEntries:
+  - DisplayName: Swoop
+    Publisher: mufeng
+    ProductCode: Swoop
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/i-mufeng/muffin-swoop/releases/download/v0.8.2/Swoop-0.8.2-windows-x86_64-release-setup.exe
+    InstallerSha256: A967E4A8EAFF5B061D6575BF38D47A8385940731FAF1B27136D6C2D791B50877
+ManifestType: installer
+ManifestVersion: 1.10.0

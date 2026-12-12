@@ -129,7 +129,37 @@ pub fn tasks(dir: &Path) -> Vec<TaskSnapshot> {
             0.0,
             TaskStatus::Failed("HTTP 状态码 403".into()),
         ),
+        // 覆盖同名文件时 SHA-256 不符：原文件不动，下载结果另存一份
+        checked(
+            task(
+                9009,
+                "Fedora-Workstation-Live-41.iso",
+                "https://download.fedoraproject.org/pub/fedora/linux/releases/41/Fedora-Workstation-Live-41.iso",
+                dir,
+                Some(2 * GB + 200 * MB),
+                &[(0.0, 1.0, 1.0)],
+                0.0,
+                TaskStatus::Failed(
+                    swoop_core::Error::RetainedDownload {
+                        mismatch: Box::new(swoop_core::Error::ChecksumMismatch {
+                            expected: DEMO_EXPECTED.into(),
+                            actual: "9f2c41d07be36a58c1e04d97ab5f3e2610c8d74b5a96e1f03d27c8b4e5a6f190".into(),
+                        }),
+                        path: dir.join("Fedora-Workstation-Live-41.iso.sha256-mismatch"),
+                    }
+                    .to_string(),
+                ),
+            ),
+            DEMO_EXPECTED,
+        ),
     ]
+}
+
+const DEMO_EXPECTED: &str = "4c0a1dbd8a2f3e7b56d9c0e18f4a27b3d6e5c91f0a8b72d4e3c6f15a9b08d27e";
+
+fn checked(mut task: TaskSnapshot, sha256: &str) -> TaskSnapshot {
+    task.sha256 = Some(sha256.into());
+    task
 }
 
 #[allow(clippy::too_many_arguments)]

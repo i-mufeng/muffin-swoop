@@ -1,0 +1,272 @@
+name: Desktop release
+
+# Builds unsigned desktop packages for a version tag and uploads them to a draft
+# GitHub Release. No private key is used: Authenticode, notarization and the
+# update feed (sign_feed + publish-upyun.sh) stay offline steps. The only
+# optional secret is SWOOP_EXTENSION_CRX_KEY (the contents of extension/dist.pem):
+# without it the release still gets every desktop package, but the .crx asset and
+# the Store MSIX are left out and the Windows installers bundle a CRX signed with
+# a throwaway key.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Check tag version
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      signed_extension: ${{ steps.check.outputs.signed_extension }}
+      store_msix: ${{ steps.check.outputs.store_msix }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Compare tag with workspace and extension versions
+        id: check
+        env:
+          TAG: ${{ github.ref_name }}
+          HAS_CRX_KEY: ${{ secrets.SWOOP_EXTENSION_CRX_KEY != '' }}
+        shell: python3 {0}
+        run: |
+          import json, os, re, sys, tomllib
+
+          tag = os.environ["TAG"]
+          with open("Cargo.toml", "rb") as f:
+              version = tomllib.load(f)["workspace"]["package"]["version"]
+          if not re.fullmatch(r"\d+\.\d+\.\d+([+-][A-Za-z0-9.+-]+)?", version):
+              sys.exit(f"Unexpected workspace version: {version}")
+          if tag != f"v{version}":
+              sys.exit(f"Tag {tag} does not match workspace version {version} (expected v{version})")
+          for path in ("extension/package.json", "extension/public/manifest.json"):
+              with open(path, encoding="utf-8") as f:
+                  found = json.load(f)["version"]
+              if found != version:
+                  sys.exit(f"{path} version {found} does not match workspace version {version}")
+          signed = os.environ["HAS_CRX_KEY"] == "true"
+          # MSIX versions are four numeric parts; package-msstore.ps1 rejects pre-release suffixes.
+          store = signed and re.fullmatch(r"\d+\.\d+\.\d+", version) is not None
+          if not signed:
+              print("::warning::SWOOP_EXTENSION_CRX_KEY is not set: the .crx asset and Store MSIX are skipped, "
+                    "and Windows installers bundle a CRX signed with a throwaway key.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"signed_extension={str(signed).lower()}\n")
+              out.write(f"store_msix={str(store).lower()}\n")
+
+  extension:
+    name: Package browser extension
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install extension dependencies
+        working-directory: extension
+        run: npm ci
+      - name: Write CRX signing key
+        if: needs.version.outputs.signed_extension == 'true'
+        env:
+          CRX_KEY: ${{ secrets.SWOOP_EXTENSION_CRX_KEY }}
+        run: (umask 077 && printf '%s\n' "$CRX_KEY" > extension/dist.pem)
+      - name: Build and package extension
+        working-directory: extension
+        env:
+          SWOOP_REQUIRE_CRX_KEY: ${{ needs.version.outputs.signed_extension == 'true' && '1' || '' }}
+        run: npm run package
+      - name: Remove CRX signing key
+        if: always()
+        run: rm -f extension/dist.pem
+      - name: Collect extension packages
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          SIGNED: ${{ needs.version.outputs.signed_extension }}
+        run: |
+          set -euo pipefail
+          mkdir packages
+          cd target/packages
+          # package-crx.mjs writes no checksum for the unpacked zip.
+          unpacked="swoop-extension-chromium-$VERSION-unpacked.zip"
+          sha256sum "$unpacked" > "$unpacked.sha256"
+          files=(
+            "swoop-extension-chromium-$VERSION.zip"
+            "swoop-extension-firefox-$VERSION.zip"
+            "swoop-extension-firefox-$VERSION.xpi"
+            "$unpacked"
+          )
+          # A CRX signed with a throwaway key has a random extension ID; never publish it.
+          if [[ $SIGNED == true ]]; then files+=("swoop-extension-chromium-$VERSION.crx"); fi
+          for file in "${files[@]}"; do
+            cp "$file" "$file.sha256" ../../packages/
+          done
+      - name: Upload extension packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: extension
+          path: packages/*
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  package:
+    name: Package ${{ matrix.platform }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+          - platform: windows-x86_64
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - platform: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      SIGNED_EXTENSION: ${{ needs.version.outputs.signed_extension }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # The packaging scripts take the target from `rustc -vV`, so the host toolchain must be native.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable-${{ matrix.target }}
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --version 0.11.8 --locked
+      - name: Install Node
+        if: runner.os == 'Windows'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install extension dependencies
+        if: runner.os == 'Windows'
+        working-directory: extension
+        run: npm ci
+      - name: Write CRX signing key
+        if: runner.os == 'Windows' && env.SIGNED_EXTENSION == 'true'
+        shell: pwsh
+        env:
+          CRX_KEY: ${{ secrets.SWOOP_EXTENSION_CRX_KEY }}
+        run: |
+          $path = Join-Path $env:GITHUB_WORKSPACE 'extension/dist.pem'
+          [System.IO.File]::WriteAllText($path, $env:CRX_KEY.Trim() + "`n", (New-Object System.Text.UTF8Encoding $false))
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        run: bash scripts/package-macos.sh --profile release --output-dir packages
+      - name: Package Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $options = @{ Profile = 'release'; OutputDir = 'packages' }
+          if ($env:SIGNED_EXTENSION -eq 'true') { $options.RequireExtensionKey = $true }
+          ./scripts/package-windows.ps1 @options
+      - name: Package Microsoft Store MSIX
+        if: matrix.platform == 'windows-x86_64' && needs.version.outputs.store_msix == 'true'
+        shell: pwsh
+        run: ./scripts/package-msstore.ps1 -Profile release -OutputDir packages
+      - name: Remove CRX signing key
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: Remove-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'extension/dist.pem') -Force -ErrorAction SilentlyContinue
+      - name: Upload packages and checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.platform }}
+          path: |
+            packages/*.zip
+            packages/*.dmg
+            packages/*-setup.exe
+            packages/*.msix
+            packages/*.sha256
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  draft:
+    name: Upload to draft release
+    needs: [version, extension, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+      SIGNED: ${{ needs.version.outputs.signed_extension }}
+      STORE: ${{ needs.version.outputs.store_msix }}
+    steps:
+      - name: Download packages from this run
+        run: |
+          set -euo pipefail
+          for name in macos-arm64 windows-x86_64 windows-arm64 extension; do
+            gh run download "$GITHUB_RUN_ID" --name "$name" --dir packages
+          done
+      - name: Verify asset names and checksums
+        working-directory: packages
+        run: |
+          set -euo pipefail
+          expected=(
+            "Swoop-$VERSION-macos-arm64-release.dmg"
+            "Swoop-$VERSION-macos-arm64-release.zip"
+            "swoop-extension-chromium-$VERSION.zip"
+            "swoop-extension-chromium-$VERSION-unpacked.zip"
+            "swoop-extension-firefox-$VERSION.zip"
+            "swoop-extension-firefox-$VERSION.xpi"
+          )
+          for arch in x86_64 arm64; do
+            expected+=("Swoop-$VERSION-windows-$arch-release.zip" "Swoop-$VERSION-windows-$arch-release-setup.exe")
+          done
+          if [[ $SIGNED == true ]]; then expected+=("swoop-extension-chromium-$VERSION.crx"); fi
+          if [[ $STORE == true ]]; then expected+=("Swoop-$VERSION.0-windows-x64-Store.msix"); fi
+          checksums=()
+          for file in "${expected[@]}"; do checksums+=("$file.sha256"); done
+          diff -u <(printf '%s\n' "${expected[@]}" "${checksums[@]}" | sort) <(find . -maxdepth 1 -type f -printf '%f\n' | sort)
+          for file in "${checksums[@]}"; do
+            line=$(tr -d '\r' < "$file")
+            [[ $line == *"  ${file%.sha256}" ]] || { echo "$file does not name ${file%.sha256}"; exit 1; }
+            sha256sum --check --strict <<< "$line"
+          done
+      - name: Upload to draft release
+        working-directory: packages
+        run: |
+          set -euo pipefail
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft'); then
+            if [[ $draft != true ]]; then
+              echo "Release $GITHUB_REF_NAME is already published; refusing to change its assets"
+              exit 1
+            fi
+            gh release upload "$GITHUB_REF_NAME" ./* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" ./* --draft --verify-tag --generate-notes --title "Swoop $VERSION"
+          fi

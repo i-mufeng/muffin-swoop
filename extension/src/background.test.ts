@@ -5,7 +5,7 @@ import { DEFAULT_SETTINGS } from "./settings";
 
 const protocol = JSON.parse(readFileSync(new URL("../test-fixtures/bridge-protocol.json", import.meta.url), "utf8"));
 
-let message: (msg: unknown, sender: { url: string }, reply: (value: unknown) => void) => boolean;
+let message: (msg: unknown, sender: { url: string; tab?: typeof tab; id?: string }, reply: (value: unknown) => void) => boolean;
 let installed: (details?: { reason: string; previousVersion?: string }) => void;
 let startup: () => void;
 let storageChanged: (changes: Record<string, { newValue: unknown }>, area: string) => void;
@@ -21,6 +21,7 @@ const extUrl = "chrome-extension://swoop/";
 const tab = { id: 1, url: pageUrl, windowId: 2, incognito: false };
 const chromeMock = {
   runtime: {
+    id: "swoop",
     getURL: (path: string) => extUrl + path,
     getManifest: () => ({ version: "0.4.0" }),
     getPlatformInfo: vi.fn(async () => ({ os: "win" })),
@@ -30,6 +31,7 @@ const chromeMock = {
   },
   action: { setBadgeText: vi.fn(), setBadgeBackgroundColor: vi.fn(), setTitle: vi.fn() },
   storage: {
+    local: { get: vi.fn(async () => ({ bridgePairing: { port: 51230, token: "test-token" } })) },
     sync: { get: vi.fn(async () => settings) },
     session: {
       get: vi.fn(async (keys: string[] | string | null) => keys === null ? { ...session }
@@ -58,6 +60,7 @@ const chromeMock = {
   downloads: {
     onCreated: { addListener: vi.fn((handler) => { created = handler; }) } as { addListener: ReturnType<typeof vi.fn> },
     onDeterminingFilename: { addListener: vi.fn((handler) => { determining = handler; }) } as { addListener: ReturnType<typeof vi.fn> } | undefined,
+    search: vi.fn(async (): Promise<chrome.downloads.DownloadItem[]> => []),
     pause: vi.fn(async () => {}), resume: vi.fn(async () => {}), cancel: vi.fn(async () => {}), erase: vi.fn(async () => []),
   },
 };
@@ -65,7 +68,7 @@ const onDeterminingFilename = chromeMock.downloads.onDeterminingFilename;
 let created: (item: chrome.downloads.DownloadItem) => void;
 let determining: (item: chrome.downloads.DownloadItem, suggest: () => void) => boolean;
 const download = {
-  id: 7, url: taskUrl, finalUrl: taskUrl, referrer: pageUrl, mime: "application/zip", fileSize: 42, totalBytes: 42, incognito: false,
+  id: 7, filename: "file.zip", url: taskUrl, finalUrl: taskUrl, referrer: pageUrl, mime: "application/zip", fileSize: 42, totalBytes: 42, incognito: false,
 } as chrome.downloads.DownloadItem;
 const posts = () => vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST");
 
@@ -88,6 +91,20 @@ beforeEach(async () => {
 });
 
 describe("后台入口与桥接", () => {
+  it.each([
+    [{ app: "swoop", protocol: 2, paired: false }, "unpaired"],
+    [{ app: "swoop" }, "legacy"],
+  ])("未配对或旧桌面直接放行且不读取 Cookie", async (reply, state) => {
+    vi.mocked(fetch).mockImplementation(async () => Response.json(reply));
+    const suggest = vi.fn();
+    determining(download, suggest);
+    await vi.waitFor(() => expect(suggest).toHaveBeenCalledOnce());
+    expect(session.connection).toBe(state);
+    expect(chromeMock.cookies.getAll).not.toHaveBeenCalled();
+    expect(posts()).toHaveLength(0);
+    expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
+    expect(JSON.stringify(session)).not.toContain("test-token");
+  });
   it("首次安装与次版本更新打开欢迎页，补丁更新不打开", () => {
     installed({ reason: "install" });
     expect(chromeMock.tabs.create).toHaveBeenCalledWith({ url: extUrl + "welcome.html" });
@@ -173,11 +190,11 @@ describe("后台入口与桥接", () => {
     const reply = await request<{ batch: { id: string } }>({ type: "collect-page", tabId: 1 });
     const payload = { type: "submit-page-link", batchId: reply.batch.id, url: taskUrl };
     vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
-      ? Response.json({ app: "swoop" }) : Response.json({ error: "登录过期" }, { status: 422 }));
+      ? Response.json({ app: "swoop", protocol: 2, paired: true }) : Response.json({ error: "登录过期" }, { status: 422 }));
     expect(await request(payload)).toEqual({ ok: false, error: "登录过期" });
     expect(await request({ ...payload, url: "https://other.example/file" })).toMatchObject({ ok: false });
     vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
-      ? Response.json({ app: "swoop" }) : Response.json({ id: null, file_name: "file.zip", size: null }));
+      ? Response.json({ app: "swoop", protocol: 2, paired: true }) : Response.json({ id: null, file_name: "file.zip", size: null }));
     expect(await request(payload)).toEqual({ ok: true, fileName: "file.zip", size: null });
     expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(2);
   });
@@ -240,9 +257,9 @@ describe("后台入口与桥接", () => {
     // 媒体的 Cookie 走结构化字段，不拼进 Cookie 头
     expect(JSON.parse(post![1]!.body as string)).toEqual(protocol.requests.media);
   });
-  it("旧桌面没有结构化 Cookie 能力时媒体仍按 Cookie 头提交", async () => {
+  it("已配对桌面没有结构化 Cookie 能力时媒体仍按 Cookie 头提交", async () => {
     vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
-      ? Response.json({ app: "swoop", media_handoff: true }) : Response.json(protocol.responses.handed_to_dialog.body));
+      ? Response.json({ app: "swoop", protocol: 2, paired: true, media_handoff: true }) : Response.json(protocol.responses.handed_to_dialog.body));
     const url = "https://cdn.example.com/master.m3u8";
     capture({ tabId: 1, method: "GET", url, statusCode: 200, responseHeaders: [{ name: "Content-Type", value: "application/vnd.apple.mpegurl" }] });
     const reply = await request<{ batch: { id: string } }>({ type: "open-media", tabId: 1 });
@@ -293,7 +310,7 @@ describe("后台入口与桥接", () => {
     expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
   });
   it("旧桌面未声明媒体能力时不发送清单任务", async () => {
-    vi.mocked(fetch).mockImplementation(async () => Response.json({ app: "swoop" }));
+    vi.mocked(fetch).mockImplementation(async () => Response.json({ app: "swoop", protocol: 2, paired: true }));
     const url = "https://example.com/master.m3u8";
     capture({ tabId: 1, method: "GET", url, statusCode: 200 });
     const reply = await request<{ batch: { id: string } }>({ type: "open-media", tabId: 1 });
@@ -324,10 +341,259 @@ describe("后台入口与桥接", () => {
 });
 
 describe("浏览器下载接管", () => {
+  const candidate = { id: 12, filename: "Report.zip", size: 42, referrer: pageUrl.split("#")[0] };
+  function refreshBridge(candidates: unknown, post: Response) {
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer test-token");
+      if (String(url).endsWith("/ping")) return Response.json({ ...protocol.ping, refresh_pending: true });
+      if (String(url).endsWith("/refresh") && init?.method !== "POST") return Response.json({ candidates });
+      return post;
+    });
+  }
+  it("真实普通点击补全跨站来源并仅刷新原任务，保留安全 Referer 和新会话头", async () => {
+    refreshBridge([candidate], Response.json({ id: 12 }));
+    await new Promise<void>((resolve) => {
+      message({ type: "link-source", url: taskUrl, at: Date.now() }, { id: "swoop", url: pageUrl, tab }, () => resolve());
+    });
+    const suggest = vi.fn();
+    determining({ ...download, filename: "/tmp/Report.zip", referrer: "https://example.com/", finalUrl: "https://redirect.test/signed" }, suggest);
+    await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7));
+    expect(suggest).not.toHaveBeenCalled();
+    expect(posts()).toHaveLength(1);
+    const [endpoint, req] = posts()[0]!;
+    expect(String(endpoint)).toMatch(/\/refresh$/);
+    expect(JSON.parse(req!.body as string)).toEqual(protocol.refresh_request);
+  });
+  it.each([409, 408, 401, 200])("刷新失败或响应任务 ID 错误时放行浏览器，绝不重试建单 (%i)", async (status) => {
+    refreshBridge([candidate], Response.json({ id: 99, error: "rejected" }, { status }));
+    const suggest = vi.fn();
+    determining({ ...download, filename: candidate.filename }, suggest);
+    await vi.waitFor(() => expect(suggest).toHaveBeenCalledOnce());
+    expect(posts().map(([url]) => new URL(String(url)).pathname)).toEqual(["/refresh"]);
+    expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
+  });
+  it("候选不唯一或返回格式损坏时不向任一任务提交", async () => {
+    for (const list of [[candidate, { ...candidate, id: 48 }], [], { invalid: true }, [{ ...candidate, referrer: "file:///tmp/page" }]]) {
+      refreshBridge(list, Response.json({ id: 12 }));
+      const suggest = vi.fn();
+      determining({ ...download, filename: candidate.filename }, suggest);
+      await vi.waitFor(() => expect(suggest).toHaveBeenCalledOnce());
+    }
+    expect(posts()).toHaveLength(0);
+  });
+  it("其它来源页的普通下载仍照常提交", async () => {
+    refreshBridge([candidate], Response.json({ id: 21, file_name: candidate.filename, size: 42 }));
+    determining({ ...download, filename: candidate.filename, referrer: "https://example.com/other" }, vi.fn());
+    await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7));
+    expect(posts().map(([url]) => new URL(String(url)).pathname)).toEqual(["/tasks"]);
+  });
+  it.each([false, true])("Chromium 只在剩余时限内等待普通任务，迟到的成功响应不能取消下载（有待刷新任务 %s）", async (refreshPending) => {
+    vi.useFakeTimers();
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      let answer: ((response: Response) => void) | undefined;
+      vi.mocked(fetch).mockImplementation(async (url) => {
+        if (String(url).endsWith("/ping")) {
+          now.mockReturnValue(250.25);
+          return Response.json({ ...protocol.ping, refresh_pending: refreshPending });
+        }
+        if (String(url).endsWith("/refresh")) {
+          now.mockReturnValue(1250.25);
+          return Response.json({ candidates: [candidate] });
+        }
+        // 即使底层请求对中止信号反应迟缓，也要按时放行。
+        return new Promise<Response>((resolve) => { answer = resolve; });
+      });
+      const suggest = vi.fn();
+      determining(download, suggest);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(answer).toBeDefined();
+      const remaining = refreshPending ? 12_249 : 13_249;
+      const [endpoint, init] = posts()[0]!;
+      expect(String(endpoint)).toMatch(/\/tasks$/);
+      expect(JSON.parse(init!.body as string)).toEqual({ ...protocol.requests.auto, handoff_timeout_ms: remaining - 500 });
+      await vi.advanceTimersByTimeAsync(remaining - 1);
+      expect(suggest).not.toHaveBeenCalled();
+      expect(init!.signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(init!.signal?.aborted).toBe(true);
+      expect(suggest).toHaveBeenCalledOnce();
+      answer!(Response.json(protocol.responses.accepted.body));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(suggest).toHaveBeenCalledOnce();
+      expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
+      expect(chromeMock.downloads.erase).not.toHaveBeenCalled();
+      expect(posts()).toHaveLength(1);
+    } finally {
+      now.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+  it("Chromium 发任务时只剩回包余量，直接放行且不建单", async () => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      chromeMock.cookies.getAll.mockImplementationOnce(async () => {
+        now.mockReturnValue(13_000);
+        return [];
+      });
+      const suggest = vi.fn();
+      determining(download, suggest);
+      await vi.waitFor(() => expect(suggest).toHaveBeenCalledOnce());
+      expect(posts()).toHaveLength(0);
+      expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
+    } finally { now.mockRestore(); }
+  });
+  it("Chromium 事件循环延迟了超时回调时，已到期的成功响应也不能取消下载", async () => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      vi.mocked(fetch).mockImplementation(async (url) => {
+        if (String(url).endsWith("/ping")) return Response.json(protocol.ping);
+        now.mockReturnValue(15_000);
+        return Response.json(protocol.responses.accepted.body);
+      });
+      const suggest = vi.fn();
+      determining(download, suggest);
+      await vi.waitFor(() => expect(suggest).toHaveBeenCalledOnce());
+      expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
+      expect(chromeMock.downloads.erase).not.toHaveBeenCalled();
+    } finally { now.mockRestore(); }
+  });
+  it("寻找候选耗尽文件名回调的时限时，放行浏览器且不提交", async () => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      vi.mocked(fetch).mockImplementation(async (url) => {
+        if (String(url).endsWith("/ping")) return Response.json({ ...protocol.ping, refresh_pending: true });
+        now.mockReturnValue(14_000);
+        return Response.json({ candidates: [candidate] });
+      });
+      const suggest = vi.fn();
+      determining({ ...download, filename: candidate.filename }, suggest);
+      await vi.waitFor(() => expect(suggest).toHaveBeenCalledOnce());
+      expect(posts()).toHaveLength(0);
+    } finally { now.mockRestore(); }
+  });
+  it("Firefox 只从真实点击的同一请求链补足文件大小，拒绝后恢复同一浏览器下载", async () => {
+    chromeMock.downloads.onDeterminingFilename = undefined;
+    vi.resetModules();
+    await import("./background");
+    refreshBridge([candidate], Response.json({ error: "取消" }, { status: 409 }));
+    await new Promise<void>((resolve) => {
+      message({ type: "link-source", url: taskUrl, at: Date.now() }, { id: "swoop", url: pageUrl, tab }, () => resolve());
+    });
+    const headers = { method: "GET", requestId: "redirect", tabId: 1 };
+    const finalUrl = "https://redirect.test/opaque";
+    capture({ ...headers, url: taskUrl, statusCode: 302, responseHeaders: [] });
+    capture({ ...headers, url: finalUrl, statusCode: 200, responseHeaders: [{ name: "Content-Length", value: "42" }, { name: "Accept-Ranges", value: "bytes" }] });
+    capture({ ...headers, tabId: 9, url: taskUrl, statusCode: 200, responseHeaders: [{ name: "Content-Length", value: "123" }] });
+    redirected({ url: taskUrl, redirectUrl: finalUrl });
+    const item = { ...download, cookieStoreId: "firefox-container-2", filename: candidate.filename,
+      url: finalUrl, finalUrl: undefined, referrer: "https://example.com/", totalBytes: -1, fileSize: -1 } as unknown as chrome.downloads.DownloadItem;
+    chromeMock.downloads.search.mockResolvedValueOnce([{ ...item, state: "in_progress", bytesReceived: 1 }]);
+    created(item);
+    await vi.waitFor(() => expect(chromeMock.downloads.resume).toHaveBeenCalledWith(7));
+    expect(posts().map(([url]) => new URL(String(url)).pathname)).toEqual(["/refresh"]);
+    expect(JSON.parse(posts()[0]![1]!.body as string)).toEqual(protocol.refresh_request);
+    expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ storeId: "firefox-container-2", url: taskUrl });
+    expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ storeId: "firefox-container-2", url: finalUrl });
+  });
+  it("Firefox 对可能匹配但无法安全续传的下载保持原请求", async () => {
+    chromeMock.downloads.onDeterminingFilename = undefined;
+    vi.resetModules();
+    await import("./background");
+    refreshBridge([candidate], Response.json({ id: candidate.id }));
+    created({ ...download, filename: candidate.filename, bytesReceived: 1 });
+    await vi.waitFor(() => expect(session.lastResult).toMatchObject({ ok: false, fellBack: true }));
+    expect(chromeMock.downloads.pause).not.toHaveBeenCalled();
+    expect(posts()).toHaveLength(0);
+  });
+  it("Firefox 首段已到、响应事件后到时仍能确认匹配", async () => {
+    chromeMock.downloads.onDeterminingFilename = undefined;
+    vi.resetModules();
+    await import("./background");
+    refreshBridge([candidate], Response.json({ id: candidate.id }));
+    await new Promise<void>((resolve) => {
+      message({ type: "link-source", url: taskUrl, at: Date.now() }, { id: "swoop", url: pageUrl, tab }, () => resolve());
+    });
+    const item: chrome.downloads.DownloadItem = { ...download, filename: candidate.filename, state: "in_progress", bytesReceived: 1 };
+    chromeMock.downloads.search.mockResolvedValueOnce([item]).mockImplementationOnce(async () => {
+      capture({ method: "GET", requestId: "delayed", tabId: 1, url: taskUrl, statusCode: 206,
+        responseHeaders: [{ name: "Content-Range", value: "bytes 0-10/42" }] });
+      return [item];
+    });
+    created(item);
+    await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7));
+    expect(posts().map(([url]) => new URL(String(url)).pathname)).toEqual(["/refresh"]);
+  });
+  const altClick = (url: string) => new Promise<void>((resolve) => {
+    if (!message({ type: "bypass-link", url, at: Date.now() }, { id: "swoop", url: pageUrl, tab }, () => resolve())) resolve();
+  });
+  it("Alt 点击跨后台重启匹配原始 URL，重定向后仅放行一次", async () => {
+    await altClick(taskUrl + "#section");
+    vi.resetModules();
+    await import("./background");
+    const suggest = vi.fn();
+    determining({ ...download, finalUrl: "https://redirect.test/file" }, suggest);
+    await vi.waitFor(() => expect(suggest).toHaveBeenCalledOnce());
+    expect(fetch).not.toHaveBeenCalled();
+    determining(download, vi.fn());
+    await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7));
+  });
+  it("其它页面或过期标记不会放行当前下载", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+    try {
+      await altClick(taskUrl);
+      determining({ ...download, referrer: "https://unrelated.test/" }, vi.fn());
+      await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledTimes(1));
+      clock.mockReturnValue(121000);
+      determining(download, vi.fn());
+      await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledTimes(2));
+    } finally { clock.mockRestore(); }
+  });
+  it("同一链接下一次普通点击可撤销未产生下载的 Alt 点击", async () => {
+    await altClick(taskUrl);
+    await new Promise<void>((resolve) => {
+      message({ type: "clear-bypass-link", url: taskUrl, at: Date.now() }, { id: "swoop", url: pageUrl, tab }, () => resolve());
+    });
+    determining(download, vi.fn());
+    await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7));
+  });
+  it("晚到的下载事件按开始时间区分 Alt 点击前、两次点击之间及普通点击后", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+    try {
+      await altClick(taskUrl);
+      clock.mockReturnValue(1200);
+      await new Promise<void>((resolve) => {
+        message({ type: "clear-bypass-link", url: taskUrl, at: Date.now() }, { id: "swoop", url: pageUrl, tab }, () => resolve());
+      });
+      for (const start of [900, 1250]) {
+        determining({ ...download, startTime: new Date(start).toISOString() }, vi.fn());
+      }
+      await vi.waitFor(() => expect(chromeMock.downloads.cancel).toHaveBeenCalledTimes(2));
+      const suggest = vi.fn();
+      determining({ ...download, startTime: new Date(1100).toISOString(), referrer: "" }, suggest);
+      await vi.waitFor(() => expect(suggest).toHaveBeenCalledOnce());
+      expect(posts()).toHaveLength(2);
+    } finally { clock.mockRestore(); }
+  });
+  it("Firefox 重定向后收到匹配点击时无需暂停、探测或创建任务", async () => {
+    chromeMock.downloads.onDeterminingFilename = undefined;
+    vi.resetModules();
+    await import("./background");
+    await altClick(taskUrl);
+    const finalUrl = "https://redirect.test/after-alt";
+    redirected({ url: taskUrl, redirectUrl: finalUrl });
+    created({ ...download, url: finalUrl, finalUrl: undefined } as unknown as chrome.downloads.DownloadItem);
+    await vi.waitFor(() => expect(session.bypassedLinks).toEqual([]));
+    expect(fetch).not.toHaveBeenCalled();
+    expect(chromeMock.downloads.pause).not.toHaveBeenCalled();
+  });
   it("Chromium 在确定文件名阶段交给 Swoop，成功后取消且不放行，下载面板不出现", async () => {
     const suggest = vi.fn();
-    expect(determining(download, suggest)).toBe(true);
-    await vi.waitFor(() => expect(chromeMock.downloads.erase).toHaveBeenCalledWith({ id: 7 }));
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      expect(determining(download, suggest)).toBe(true);
+      await vi.waitFor(() => expect(chromeMock.downloads.erase).toHaveBeenCalledWith({ id: 7 }));
+    } finally { now.mockRestore(); }
     expect(chromeMock.downloads.cancel).toHaveBeenCalledWith(7);
     expect(chromeMock.downloads.pause).not.toHaveBeenCalled();
     expect(JSON.parse(posts()[0]![1]!.body as string)).toEqual(protocol.requests.auto);
@@ -340,7 +606,7 @@ describe("浏览器下载接管", () => {
     expect(chromeMock.cookies.getAll).toHaveBeenCalledWith({ url: taskUrl, partitionKey: { topLevelSite: "https://cdn.example.com" } });
     expect(chromeMock.cookies.getAll).not.toHaveBeenCalledWith({ url: taskUrl, partitionKey: { topLevelSite: "https://example.com" } });
   });
-  it("询问模式在 Swoop 里取消时浏览器继续下载且不显示失败；旧桌面不等用户", async () => {
+  it("询问模式在 Swoop 里取消时浏览器继续下载且不显示失败；未声明等待能力时直接交给对话框", async () => {
     vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
       ? Response.json(protocol.ping) : Response.json(protocol.responses.declined.body, { status: protocol.responses.declined.status }));
     const declined = vi.fn();
@@ -348,29 +614,36 @@ describe("浏览器下载接管", () => {
     await vi.waitFor(() => expect(declined).toHaveBeenCalledTimes(1));
     expect(chromeMock.downloads.cancel).not.toHaveBeenCalled();
     // 用户自己取消的：不记成交接失败，徽标不出现红色 !（放行前已记录完毕）
-    expect(session).toMatchObject({ connected: true });
+    expect(session).toMatchObject({ connection: "connected" });
     expect(session.lastResult).toBeUndefined();
     expect(session.unseenFailure).toBeUndefined();
     expect(chromeMock.action.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
     vi.mocked(fetch).mockClear();
     vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
-      ? Response.json({ app: "swoop" }) : Response.json(protocol.responses.handed_to_dialog.body));
+      ? Response.json({ app: "swoop", protocol: 2, paired: true }) : Response.json(protocol.responses.handed_to_dialog.body));
     const legacy = vi.fn();
     determining(download, legacy);
     await vi.waitFor(() => expect(chromeMock.downloads.erase).toHaveBeenCalledWith({ id: 7 }));
     expect(JSON.parse(posts()[0]![1]!.body as string).await_user).toBeUndefined();
     expect(legacy).not.toHaveBeenCalled();
   });
-  it("等用户确认期间不断调用扩展 API，service worker 不会因空闲 30 秒被回收", async () => {
+  it("Firefox 暂停后仍能等待用户确认 120 秒，期间调用扩展 API 保活", async () => {
+    chromeMock.downloads.onDeterminingFilename = undefined;
+    vi.resetModules();
+    await import("./background");
     vi.useFakeTimers();
     try {
       let answer: ((response: Response) => void) | undefined;
       vi.mocked(fetch).mockImplementation((url) => String(url).endsWith("/ping")
         ? Promise.resolve(Response.json(protocol.ping)) : new Promise<Response>((resolve) => { answer = resolve; }));
-      determining(download, vi.fn());
+      created(download);
       await vi.waitFor(() => expect(answer).toBeDefined());
+      expect(chromeMock.downloads.pause).toHaveBeenCalledWith(7);
+      expect(JSON.parse(posts()[0]![1]!.body as string).handoff_timeout_ms).toBeUndefined();
       chromeMock.runtime.getPlatformInfo.mockClear();
-      await vi.advanceTimersByTimeAsync(100_000);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(posts()[0]![1]!.signal?.aborted).toBe(false);
+      expect(chromeMock.downloads.resume).not.toHaveBeenCalled();
       // 空闲计时 30 秒：相邻两次调用的间隔要更短
       expect(chromeMock.runtime.getPlatformInfo.mock.calls.length).toBeGreaterThanOrEqual(4);
       answer!(Response.json(protocol.responses.accepted.body));
@@ -384,7 +657,7 @@ describe("浏览器下载接管", () => {
   });
   it("Swoop 拒绝、未运行或不该接管时立即放行浏览器下载", async () => {
     vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
-      ? Response.json({ app: "swoop" }) : Response.json({ error: "登录过期" }, { status: 422 }));
+      ? Response.json({ app: "swoop", protocol: 2, paired: true }) : Response.json({ error: "登录过期" }, { status: 422 }));
     const rejected = vi.fn();
     determining(download, rejected);
     await vi.waitFor(() => expect(rejected).toHaveBeenCalledTimes(1));
@@ -404,7 +677,7 @@ describe("浏览器下载接管", () => {
     vi.clearAllMocks();
     await import("./background");
     vi.mocked(fetch).mockImplementation(async (url) => String(url).endsWith("/ping")
-      ? Response.json({ app: "swoop" }) : Response.json({ error: "登录过期" }, { status: 422 }));
+      ? Response.json({ app: "swoop", protocol: 2, paired: true }) : Response.json({ error: "登录过期" }, { status: 422 }));
     created(download);
     await vi.waitFor(() => expect(chromeMock.downloads.resume).toHaveBeenCalledWith(7));
     expect(chromeMock.downloads.pause).toHaveBeenCalledWith(7);

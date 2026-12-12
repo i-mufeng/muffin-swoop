@@ -1,12 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod aria2_rpc;
 mod background_memory;
 mod batch;
 mod brand;
 mod bridge;
 mod browsers;
 mod categories;
+mod checksum;
 mod cli;
 mod clipboard;
 mod completion;

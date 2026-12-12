@@ -3,6 +3,38 @@
 use std::path::Path;
 use std::time::SystemTime;
 
+/// 使用引擎写入任务库的原始错误匹配，切换界面语言后也能识别旧任务和保留路径。
+pub fn checksum_mismatch(reason: &str) -> Option<(&str, Option<&Path>)> {
+    let rest = reason.strip_prefix("SHA-256 校验不符：实际为 ")?;
+    let (actual, rest) = rest.split_at_checked(64)?;
+    if !actual.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rest = rest.strip_prefix("，文件已保留")?;
+    let kept = match rest.strip_prefix("于 ") {
+        Some(path) if !path.is_empty() => Some(Path::new(path)),
+        None if rest.is_empty() => None,
+        _ => return None,
+    };
+    Some((actual, kept))
+}
+
+pub fn download_failure(reason: &str) -> String {
+    if let Some(status) = reason.strip_prefix("HTTP 状态码 ")
+        && status.len() == 3
+        && status.bytes().all(|b| b.is_ascii_digit())
+    {
+        return swoop_i18n::trf!("HTTP 状态码 {status}");
+    }
+    if let Some((actual, kept)) = checksum_mismatch(reason) {
+        return match kept {
+            Some(path) => swoop_i18n::trf!("SHA-256 校验不符：实际为 {actual}，文件已保留于 {}", path.display()),
+            None => swoop_i18n::trf!("SHA-256 校验不符：实际为 {actual}，文件已保留"),
+        };
+    }
+    reason.to_owned()
+}
+
 pub fn bytes(n: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     if n < 1024 {
@@ -81,6 +113,31 @@ pub fn mbps_to_bps(mbps: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_failure_preserves_the_stored_code_hash_and_path() {
+        let status = swoop_core::TaskStatus::Failed(swoop_core::Error::Http(410).to_string());
+        let swoop_core::TaskStatus::Failed(reason) = &status else { unreachable!() };
+        assert!(download_failure(reason).ends_with("410"));
+        assert!(status.is_expired_link());
+        let actual = "fa".repeat(32);
+        let reason = swoop_core::Error::RetainedDownload {
+            mismatch: Box::new(swoop_core::Error::ChecksumMismatch {
+                expected: "01".repeat(32),
+                actual: actual.clone(),
+            }),
+            path: "目录/file name.bin.sha256-mismatch".into(),
+        }
+        .to_string();
+        let displayed = download_failure(&reason);
+        assert!(displayed.contains(&actual));
+        assert!(displayed.ends_with("目录/file name.bin.sha256-mismatch"));
+        for other in
+            ["HTTP 状态码 4030", "HTTP 状态码 403 with extra details", "SHA-256 校验不符：实际为 zz，文件已保留"]
+        {
+            assert_eq!(download_failure(other), other);
+        }
+    }
 
     #[test]
     fn bytes_format() {

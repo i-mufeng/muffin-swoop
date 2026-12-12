@@ -12,6 +12,8 @@
     .hint { font-size: 12px; }
     textarea { width: 100%; min-height: 96px; resize: vertical; font-family: ui-monospace, Menlo, monospace; }
     input[type="number"] { width: 120px; }
+    #pair-token { width: 100%; }
+    .actions { position: sticky; bottom: 8px; box-shadow: 0 3px 12px rgba(0, 0, 0, 0.09); }
     #msg.ok { color: var(--success); }
     #msg.err { color: var(--danger); }
   </style>
@@ -30,18 +32,28 @@
 
     <div class="card field">
       <label for="port" data-i18n="端口">端口</label>
+      <input id="port" type="number" min="1024" max="65535">
+      <label for="pair-token" data-i18n="配对令牌">配对令牌</label>
+      <input id="pair-token" type="password" autocomplete="off" spellcheck="false" aria-describedby="pair-help">
+      <div id="pair-help" class="muted hint" data-i18n="从 Swoop「设置 → 集成」复制令牌，粘贴后保存。">从 Swoop「设置 → 集成」复制令牌，粘贴后保存。</div>
       <div class="row">
-        <input id="port" type="number" min="1024" max="65535">
         <button id="test" data-i18n="测试连接">测试连接</button>
-        <span id="test-result" class="muted hint"></span>
+        <span id="test-result" class="muted hint" role="status"></span>
       </div>
-      <div class="muted hint" data-i18n="需与 Swoop「设置 → 浏览器集成」里的端口一致，默认 51230。">需与 Swoop「设置 → 浏览器集成」里的端口一致，默认 51230。</div>
     </div>
 
     <div class="card field">
       <label for="excluded" data-i18n="不接管的域名">不接管的域名</label>
       <textarea id="excluded" placeholder="example.com&#10;drive.google.com" spellcheck="false"></textarea>
       <div class="muted hint" data-i18n="每行一个，自动包含子域名。这些网站的下载始终交给浏览器。">每行一个，自动包含子域名。这些网站的下载始终交给浏览器。</div>
+    </div>
+
+    <div class="card field">
+      <label for="include-extensions" data-i18n="只接管这些扩展名">只接管这些扩展名</label>
+      <input type="text" id="include-extensions" spellcheck="false" aria-describedby="extension-hint">
+      <label for="exclude-extensions" data-i18n="不接管的扩展名">不接管的扩展名</label>
+      <input type="text" id="exclude-extensions" spellcheck="false" aria-describedby="extension-hint">
+      <div class="muted hint" id="extension-hint" data-i18n="用逗号或空格分隔，留空表示不限。排除优先。">用逗号或空格分隔，留空表示不限。排除优先。</div>
     </div>
 
     <div class="card field">
@@ -67,8 +79,8 @@
       <input id="media-retention" type="number" min="1" max="1440" step="1" required>
     </div>
 
-    <div class="row">
-      <span id="msg" class="hint"></span>
+    <div class="card row actions">
+      <span id="msg" role="status" class="hint"></span>
       <span class="spacer"></span>
       <button id="save" class="primary" data-i18n="保存">保存</button>
     </div>

@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::error::{Error, Result};
 use crate::queue::{MAIN_QUEUE_ID, MAX_QUEUE_CONCURRENCY, QueueId, QueueRecord};
 use crate::segment::SegmentMap;
-use crate::task::{TaskId, TaskStatus};
+use crate::task::{BrowserDownload, TaskId, TaskStatus};
 
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -81,11 +81,14 @@ const ADDED_TASK_COLUMNS: [(&str, &str); 9] = [
 
 /// 数据库结构版本（`PRAGMA user_version`）。1 = 上面的建表语句加全部补列，是引入版本号前的最终形态。
 /// 以后的结构变化追加到 [`MIGRATIONS`] 末尾，并把本常量加一。
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// `MIGRATIONS[i]` 把版本 `i + 1` 升到 `i + 2`，在同一事务里执行并写入新版本号。
 /// 可做 `ADD COLUMN` 之外的变更（重建表、数据迁移）。
-const MIGRATIONS: &[fn(&Connection) -> Result<()>] = &[];
+const MIGRATIONS: &[fn(&Connection) -> Result<()>] = &[|conn| {
+    conn.execute_batch("ALTER TABLE tasks ADD COLUMN browser_source TEXT NOT NULL DEFAULT '{}'")?;
+    Ok(())
+}];
 
 fn init(conn: &Connection) -> Result<()> {
     let found: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -168,6 +171,7 @@ pub struct TaskRecord {
     pub completed_at: Option<i64>,
     /// 每个请求附加的头（浏览器带来的 Cookie / Referer / User-Agent），明文存储
     pub headers: Vec<(String, String)>,
+    pub browser_source: BrowserDownload,
     pub description: String,
     pub speed_limit: u64,
     /// 地址变更后必须重新核实远端实体，验证成功前不可直接使用旧片段。
@@ -224,8 +228,8 @@ impl Store {
             .unwrap_or(0);
         let next_id = max_id.max(high_water).checked_add(1).ok_or_else(|| Error::Internal("任务 ID 已耗尽".into()))?;
         conn.execute(
-            "INSERT INTO tasks (url, dir, file_name, user_named, total, resumable, etag, status, error, segments, downloaded, created_at, completed_at, headers, id, description, speed_limit, source_changed, sync_state, ftp_options, part_file, route_base, sha256)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            "INSERT INTO tasks (url, dir, file_name, user_named, total, resumable, etag, status, error, segments, downloaded, created_at, completed_at, headers, id, description, speed_limit, source_changed, sync_state, ftp_options, part_file, route_base, sha256, browser_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![
                 rec.url,
                 rec.dir.to_string_lossy(),
@@ -250,6 +254,7 @@ impl Store {
                 rec.part_file,
                 rec.route_base.as_ref().map(|base| base.to_string_lossy()),
                 rec.sha256,
+                serde_json::to_string(&rec.browser_source)?,
             ],
         )?;
         let id = TaskId(next_id as u64);
@@ -269,10 +274,27 @@ impl Store {
 
     /// 全量更新（状态、文件名、大小、ETag、区段表……）
     pub fn save_task(&self, rec: &TaskRecord) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        Self::write_task(&self.conn.lock().unwrap(), rec)
+    }
+
+    pub(crate) fn save_refreshed_task(&self, rec: &TaskRecord) -> Result<()> {
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction()?;
+        Self::write_task(&tx, rec)?;
+        tx.execute(
+            "INSERT INTO queue_members (task_id, queue_id, position)
+             VALUES (?1, ?2, (SELECT COALESCE(MAX(position), -1) + 1 FROM queue_members WHERE queue_id=?2))
+             ON CONFLICT(task_id) DO NOTHING",
+            params![rec.id.0 as i64, MAIN_QUEUE_ID.0 as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_task(conn: &Connection, rec: &TaskRecord) -> Result<()> {
         conn.execute(
             "UPDATE tasks SET url=?2, dir=?3, file_name=?4, user_named=?5, total=?6, resumable=?7, etag=?8,
-                              status=?9, error=?10, segments=?11, downloaded=?12, completed_at=?13, headers=?14, source_changed=?15, sync_state=?16, ftp_options=?17, part_file=?18, route_base=?19
+                              status=?9, error=?10, segments=?11, downloaded=?12, completed_at=?13, headers=?14, source_changed=?15, sync_state=?16, ftp_options=?17, part_file=?18, route_base=?19, browser_source=?20
              WHERE id=?1",
             params![
                 rec.id.0 as i64,
@@ -294,6 +316,7 @@ impl Store {
                 rec.ftp_options.as_ref().map(serde_json::to_string).transpose()?,
                 rec.part_file,
                 rec.route_base.as_ref().map(|base| base.to_string_lossy()),
+                serde_json::to_string(&rec.browser_source)?,
             ],
         )?;
         Ok(())
@@ -401,7 +424,7 @@ impl Store {
     pub fn load_tasks(&self) -> Result<Vec<TaskRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, url, dir, file_name, user_named, total, resumable, etag, status, error, segments, downloaded, created_at, completed_at, headers, description, speed_limit, source_changed, sync_state, ftp_options, part_file, route_base, sha256
+            "SELECT id, url, dir, file_name, user_named, total, resumable, etag, status, error, segments, downloaded, created_at, completed_at, headers, description, speed_limit, source_changed, sync_state, ftp_options, part_file, route_base, sha256, browser_source
              FROM tasks ORDER BY id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -437,6 +460,9 @@ impl Store {
                 part_file: row.get(20)?,
                 route_base: row.get::<_, Option<String>>(21)?.map(PathBuf::from),
                 sha256: row.get(22)?,
+                browser_source: serde_json::from_str(&row.get::<_, String>(23)?).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(23, rusqlite::types::Type::Text, Box::new(e))
+                })?,
             })
         })?;
         let mut out = Vec::new();
@@ -525,6 +551,7 @@ mod tests {
     fn rec(url: &str) -> TaskRecord {
         TaskRecord {
             sha256: None,
+            browser_source: BrowserDownload::default(),
             id: TaskId(0),
             url: url.into(),
             dir: PathBuf::from("/tmp/dl"),
@@ -661,6 +688,39 @@ mod tests {
         drop(store);
         let reopened = Store::open(&db).unwrap();
         assert!(reopened.load_queues().unwrap()[0].task_ids.is_empty());
+    }
+
+    #[test]
+    fn migrates_v1_with_pending_route_and_checksum_before_browser_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("v1.db");
+        let checksum = "ab".repeat(32);
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1").unwrap();
+            conn.execute(
+                "INSERT INTO tasks (url, dir, status, error, created_at, route_base, sha256)
+                 VALUES ('https://a/x', '/tmp', 'failed', 'HTTP 状态码 410', 1, '/tmp/base', ?1)",
+                [&checksum],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        let mut task = store.load_tasks().unwrap().remove(0);
+        assert!(task.status.is_expired_link());
+        assert!(task.browser_source.source_page.is_none());
+        task.browser_source.source_page = Some("https://a/page".into());
+        task.status = TaskStatus::Queued;
+        store.save_refreshed_task(&task).unwrap();
+        drop(store);
+
+        let store = Store::open(&db).unwrap();
+        let restored = store.load_tasks().unwrap().remove(0);
+        assert_eq!(restored.browser_source.source_page, task.browser_source.source_page);
+        assert_eq!(restored.route_base.as_deref(), Some(Path::new("/tmp/base")));
+        assert_eq!(restored.sha256, Some(checksum));
+        assert_eq!(store.load_queues().unwrap()[0].task_ids, [task.id]);
     }
 
     #[test]

@@ -478,6 +478,8 @@ pub enum Command {
         queue: Option<u64>,
         #[serde(default, skip_serializing_if = "RequestHeaders::is_empty")]
         headers: RequestHeaders,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
     },
     Pause {
         id: u64,
@@ -554,9 +556,13 @@ impl Command {
     /// Validate both CLI input and raw authenticated HTTP requests before UI dispatch.
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Self::Add { url, headers, .. } => {
+            Self::Add { url, headers, sha256, .. } => {
                 download_url(url)?;
                 headers.validate(url)?;
+                if let Some(sha256) = sha256 {
+                    crate::checksum::normalize_sha256(sha256)
+                        .map_err(|_| swoop_i18n::tr!("SHA-256 需为 64 位十六进制"))?;
+                }
             }
             Self::Resolve { id: 0, .. } | Self::MediaResolve { id: 0, .. } => {
                 return Err(swoop_i18n::tr!("ID 必须是正整数").into());
@@ -882,7 +888,7 @@ async fn execute(shared: &ControlState, command: Command) -> Result<Value, Contr
                 Err(swoop_i18n::tr!("界面正在退出").into())
             }
         }
-        Command::Add { url, directory, name, queue, headers } => {
+        Command::Add { url, directory, name, queue, headers, sha256 } => {
             // 显式 --dir 就是最终目录；省略时按分类规则放置，没有指定文件名的任务探测后再归类一次。
             let (directory, route_base) = match directory {
                 Some(directory) => (directory, None),
@@ -896,7 +902,7 @@ async fn execute(shared: &ControlState, command: Command) -> Result<Value, Contr
             }
             let id = engine
                 .enqueue(
-                    AddOptions { url, dir: directory, file_name: name, headers: headers.0, route_base, sha256: None },
+                    AddOptions { url, dir: directory, file_name: name, headers: headers.0, route_base, sha256 },
                     QueueId(queue.unwrap_or(1)),
                 )
                 .map_err(|e| e.to_string())?;
@@ -1097,6 +1103,7 @@ mod tests {
                     name: Some("文件.bin".into()),
                     queue: None,
                     headers: RequestHeaders::default(),
+                    sha256: None,
                 },
                 false,
             )
@@ -1115,7 +1122,14 @@ mod tests {
             let picked = directory.path().join("picked");
             for (explicit, route_base) in [(None, Some(directory.path().to_path_buf())), (Some(picked), None)] {
                 let url = "https://example.invalid/dl.php?id=1".into();
-                let command = Command::Add { url, directory: explicit, name: None, queue: None, headers: Default::default() };
+                let command = Command::Add {
+                    url,
+                    directory: explicit,
+                    name: None,
+                    queue: None,
+                    headers: Default::default(),
+                    sha256: None,
+                };
                 let added = send(directory.path(), &command, false).await.unwrap();
                 engine.pause(TaskId(added["data"]["id"].as_u64().unwrap())).unwrap();
                 assert_eq!(store.load_tasks().unwrap().last().unwrap().route_base, route_base);
@@ -1382,6 +1396,7 @@ mod tests {
             name: None,
             queue: None,
             headers,
+            sha256: None,
         };
         let accepted = add(
             "https://example.test/a.zip",
@@ -1461,6 +1476,58 @@ mod tests {
         assert_eq!(response, json!({"ok":true,"data":{"accepted":true}}));
         assert_eq!(quits.load(Ordering::SeqCst), 1);
         assert_eq!(serde_json::to_string(&Command::Quit).unwrap(), r#"{"command":"quit"}"#);
+    }
+
+    #[test]
+    fn ipc_add_applies_sha256_and_accepts_existing_requests_without_it() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let guard = InstanceGuard::acquire(directory.path()).unwrap().unwrap();
+        let engine = Arc::new(Engine::new(runtime.handle().clone(), swoop_core::Config::default()));
+        engine.stop_queue(swoop_core::MAIN_QUEUE_ID).unwrap();
+        let output = directory.path().to_path_buf();
+        let _server = ControlServer::start(
+            &guard,
+            engine.clone(),
+            runtime.handle(),
+            Arc::new(|| true),
+            Arc::new(move |_, _| (output.clone(), None)),
+            Arc::new(|_| panic!("add must use the file queue")),
+        )
+        .unwrap();
+        runtime.block_on(async {
+            let locator = read_locator(directory.path()).unwrap();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let endpoint = format!("http://127.0.0.1:{}/v1/control", locator.port);
+            let send_add = async |checksum: Option<&str>| -> Value {
+                let mut body = json!({"command":"add","url":"https://example.invalid/file.zip"});
+                if let Some(checksum) = checksum {
+                    body["sha256"] = json!(checksum);
+                }
+                let response = client
+                    .post(&endpoint)
+                    .bearer_auth(&locator.token)
+                    .header("Content-Type", "application/json")
+                    .body(body.to_string())
+                    .send()
+                    .await
+                    .unwrap();
+                serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+            };
+            let checksum = format!(" {}\n{} ", "AB".repeat(16), "CD".repeat(16));
+            let normalized = format!("{}{}", "ab".repeat(16), "cd".repeat(16));
+            for (value, expected) in
+                [(None, None), (Some(" \t "), None), (Some(checksum.as_str()), Some(normalized.as_str()))]
+            {
+                let response = send_add(value).await;
+                assert_eq!(response["ok"], true, "{response}");
+                let id = TaskId(response["data"]["id"].as_u64().unwrap());
+                assert_eq!(engine.snapshot_one(id).unwrap().sha256.as_deref(), expected);
+            }
+            let response = send_add(Some("invalid")).await;
+            assert_eq!(response["error"]["code"], "command_failed");
+            assert_eq!(engine.snapshot().len(), 3);
+        });
     }
 
     #[test]
@@ -1622,6 +1689,7 @@ mod tests {
                         name: Some(name.into()),
                         queue: None,
                         headers: RequestHeaders::default(),
+                        sha256: None,
                     },
                     false,
                 )

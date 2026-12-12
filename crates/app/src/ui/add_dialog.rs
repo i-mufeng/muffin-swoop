@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use egui::{Align, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Vec2, ViewportCommand};
-use swoop_core::{AddOptions, TaskId};
+use swoop_core::{AddOptions, BrowserDownload, TaskId};
 
 use super::{ghost_button, primary_button};
 use crate::app::SwoopApp;
@@ -13,14 +13,16 @@ pub struct AddDialog {
     pub text: String,
     pub dir: String,
     pub error: Option<String>,
+    sha256: String,
+    sha256_open: bool,
+    imported_urls: HashSet<String>,
     want_focus: bool,
-    /// 浏览器交来的链接各自携带的请求头（Cookie 等），只对完全相同的 URL 生效，不会带给手输的其它链接
-    browser_headers: HashMap<String, Vec<(String, String)>>,
-    browser_names: HashMap<String, String>,
+    /// 每个 RPC 调用单独确认，复用原始链接、请求头、文件名及本次探测。
+    rpc: Option<crate::bridge::RpcAsk>,
     /// 来自浏览器时在标题下显示的一行说明
     browser_note: Option<String>,
-    /// 浏览器交来、Swoop 还在探测的链接：桥接令牌 →（原样链接，预览里的键）；探测完之前不能开始下载
-    browser_pending: HashMap<u64, (String, String)>,
+    /// 浏览器交来、Swoop 还在探测的链接：交接编号 →（预览里的键，原始请求）；探测完之前不能开始下载
+    browser_pending: HashMap<u64, (String, BrowserRequest)>,
     /// 浏览器交来、已探测完的链接，按预览里的键：提交时复用探测结果；关窗或撤下时丢弃应答，浏览器继续下载。
     /// 同一链接可能交来几次（对话框被挡住时用户又点了一次），每次都有自己的应答
     browser_probed: HashMap<String, Vec<BrowserProbe>>,
@@ -38,9 +40,16 @@ pub struct AddDialog {
     raise: bool,
 }
 
+/// 同一链接可能来自不同的浏览器会话，每次只复用和探测结果配套的请求头与来源页。
+struct BrowserRequest {
+    url: String,
+    headers: Vec<(String, String)>,
+    source: BrowserDownload,
+}
+
 struct BrowserProbe {
     token: u64,
-    url: String,
+    request: BrowserRequest,
     probe: swoop_core::ProbeInfo,
     reply: Option<crate::bridge::AskReply>,
 }
@@ -111,9 +120,11 @@ impl AddDialog {
             text: String::new(),
             dir: dir.display().to_string(),
             error: None,
+            sha256: String::new(),
+            sha256_open: false,
+            imported_urls: HashSet::new(),
             want_focus: false,
-            browser_headers: HashMap::new(),
-            browser_names: HashMap::new(),
+            rpc: None,
             browser_note: None,
             browser_pending: HashMap::new(),
             browser_probed: HashMap::new(),
@@ -129,15 +140,35 @@ impl AddDialog {
         }
     }
 
+    pub(crate) fn from_rpc(ask: crate::bridge::RpcAsk) -> Self {
+        let options = &ask.options;
+        let mut draft = Self::new(&options.dir);
+        let file_name = options.file_name.as_deref().unwrap_or_default();
+        let size = ask.probe.size.map(|size| format!(" · {}", super::format::bytes(size))).unwrap_or_default();
+        draft.browser_note = Some(swoop_i18n::trf!("来自 aria2 RPC：{file_name}{size}"));
+        draft.open_with(Some(options.url.clone()));
+        draft.rpc = Some(ask);
+        draft
+    }
+
+    fn urls(&self, limit: usize) -> Result<Vec<String>, String> {
+        if self.rpc.is_some() { Ok(vec![self.text.clone()]) } else { crate::batch::parse(&self.text, limit) }
+    }
+
     /// 询问模式：浏览器交来下载，Swoop 开始探测前就弹出对话框，预填链接并记住它的请求头
-    pub fn begin_from_browser(&mut self, token: u64, url: String, headers: Vec<(String, String)>) {
+    pub fn begin_from_browser(
+        &mut self,
+        token: u64,
+        url: String,
+        headers: Vec<(String, String)>,
+        source: BrowserDownload,
+    ) {
         self.queue = swoop_core::MAIN_QUEUE_ID;
         self.browser_note = Some(swoop_i18n::tr!("来自浏览器 · 正在获取文件信息…").into());
         let key =
             crate::batch::parse(&url, 1).ok().and_then(|urls| urls.into_iter().next()).unwrap_or_else(|| url.clone());
-        self.browser_headers.insert(key.clone(), headers);
         self.open_with(Some(url.clone()));
-        self.browser_pending.insert(token, (url, key));
+        self.browser_pending.insert(token, (key, BrowserRequest { url, headers, source }));
         self.shown_since.get_or_insert_with(Instant::now);
     }
 
@@ -148,12 +179,12 @@ impl AddDialog {
         probe: swoop_core::ProbeInfo,
         reply: Option<crate::bridge::AskReply>,
     ) {
-        let Some((url, key)) = self.browser_pending.remove(&token) else { return };
-        let file_name = probe.file_name.clone();
-        let size = probe.size.map(|s| format!(" · {}", super::format::bytes(s))).unwrap_or_default();
+        let Some((key, request)) = self.browser_pending.remove(&token) else { return };
+        let file_name = &probe.file_name;
+        let size =
+            probe.size.or(request.source.size).map(|s| format!(" · {}", super::format::bytes(s))).unwrap_or_default();
         self.browser_note = Some(swoop_i18n::trf!("来自浏览器：{file_name}{size}"));
-        self.browser_names.insert(key.clone(), file_name);
-        self.browser_probed.entry(key).or_default().push(BrowserProbe { token, url, probe, reply });
+        self.browser_probed.entry(key).or_default().push(BrowserProbe { token, request, probe, reply });
     }
 
     /// 按令牌取出已探测完的那一次交接，同一链接的其它交接不受影响
@@ -172,14 +203,13 @@ impl AddDialog {
         let found = self
             .browser_pending
             .remove(&token)
-            .or_else(|| self.take_probed(token).map(|(key, probe)| (probe.url, key)));
-        let Some((url, key)) = found else { return false };
+            .or_else(|| self.take_probed(token).map(|(key, probe)| (key, probe.request)));
+        let Some((key, request)) = found else { return false };
         // 同一链接还有别的浏览器交接在等，草稿里的这条链接和它的请求头留给那一次
-        if self.browser_pending.values().any(|(_, pending)| *pending == key) || self.browser_probed.contains_key(&key) {
+        if self.browser_pending.values().any(|(pending, _)| *pending == key) || self.browser_probed.contains_key(&key) {
             return true;
         }
-        self.browser_headers.remove(&key);
-        self.browser_names.remove(&key);
+        let url = request.url;
         self.text = self.text.lines().filter(|line| line.trim() != url.trim()).collect::<Vec<_>>().join("\n");
         self.preview = None;
         if self.text.trim().is_empty() {
@@ -197,13 +227,14 @@ impl AddDialog {
         self.text.clear();
         self.preview = None;
         self.error = None;
-        self.browser_headers.clear();
-        self.browser_names.clear();
+        self.rpc = None;
+        self.imported_urls.clear();
         self.browser_note = None;
         self.browser_pending.clear();
         // 丢弃还在等的应答：用户取消了，浏览器继续自己下载
         self.browser_probed.clear();
         self.shown_since = None;
+        self.clear_checksum();
         self.ftp.clear_credentials();
     }
 
@@ -211,6 +242,59 @@ impl AddDialog {
         self.ftp.clear_credentials();
         self.preview = None;
         self.error = None;
+    }
+
+    fn refresh_preview(&mut self, limit: usize) {
+        if self.preview.is_none() || self.preview_limit != limit {
+            let preview = self.urls(limit);
+            if preview.as_ref().is_ok_and(|urls| !self.accepts_checksum(urls)) {
+                self.clear_checksum();
+            }
+            self.preview = Some(preview);
+            self.preview_limit = limit;
+        }
+    }
+
+    fn clear_checksum(&mut self) {
+        self.sha256.clear();
+        self.sha256_open = false;
+    }
+
+    fn accepts_checksum(&self, urls: &[String]) -> bool {
+        self.rpc.is_none()
+            && matches!(urls, [url] if !self.browser_probed.contains_key(url)
+                && !self.browser_pending.values().any(|(key, _)| key == url)
+                && !self.imported_urls.contains(url))
+    }
+
+    /// 同一个窗口可同时接收多次交接，先提示最早会交回浏览器的那一次。
+    fn browser_deadline(&self) -> Option<Instant> {
+        self.browser_probed.values().flatten().filter_map(|probe| probe.reply.as_ref()?.deadline()).min()
+    }
+
+    fn checksum_for_links(&self, urls: &[String]) -> swoop_core::Result<Option<String>> {
+        if self.accepts_checksum(urls) { crate::checksum::normalize_sha256(&self.sha256) } else { Ok(None) }
+    }
+
+    fn checksum_ui(&mut self, ui: &mut egui::Ui, p: &crate::theme::Palette) -> bool {
+        let mut valid = crate::checksum::normalize_sha256(&self.sha256).is_ok();
+        let title = if valid {
+            RichText::new(swoop_i18n::tr!("SHA-256（可选）"))
+        } else {
+            RichText::new(swoop_i18n::tr!("SHA-256 需为 64 位十六进制")).color(p.danger)
+        };
+        let header =
+            egui::CollapsingHeader::new(title).id_salt("add_sha256").open(Some(self.sha256_open)).show(ui, |ui| {
+                let field =
+                    super::field(&mut self.sha256).font(egui::FontId::monospace(12.0)).desired_width(f32::INFINITY);
+                if ui.add(field).changed() {
+                    valid = crate::checksum::normalize_sha256(&self.sha256).is_ok();
+                }
+            });
+        if header.header_response.clicked() {
+            self.sha256_open = !self.sha256_open;
+        }
+        valid
     }
 
     fn retain_failed(&mut self, retry: Vec<String>, failed: Vec<String>) {
@@ -225,6 +309,19 @@ impl AddDialog {
         self.shrink.is_some()
     }
 
+    /// 截图用：预填一个链接并展开 SHA-256
+    #[cfg(feature = "screenshot")]
+    pub fn open_with_checksum(&mut self, url: String, sha256: &str) {
+        self.open_with(Some(url));
+        self.sha256 = sha256.into();
+        self.sha256_open = true;
+    }
+
+    fn open_import(&mut self, text: String) {
+        self.imported_urls.extend(text.lines().map(str::to_owned));
+        self.open_with(Some(text));
+    }
+
     pub fn open_with(&mut self, prefill: Option<String>) {
         self.open = true;
         self.want_focus = true;
@@ -233,6 +330,7 @@ impl AddDialog {
         self.preview = None;
         if let Some(t) = prefill {
             // A newly supplied target must never inherit a login typed for an earlier draft.
+            self.clear_checksum();
             self.ftp.clear_credentials();
             if self.text.trim().is_empty() {
                 self.text = t;
@@ -335,7 +433,7 @@ impl SwoopApp {
         if let Some(result) = result {
             self.add_dialog.import = None;
             match result {
-                Ok(Some(text)) => self.add_dialog.open_with(Some(text)),
+                Ok(Some(text)) => self.add_dialog.open_import(text),
                 Ok(None) => {}
                 Err(error) => self.toasts.push_error(swoop_i18n::tr!("导入失败"), error),
             }
@@ -343,6 +441,24 @@ impl SwoopApp {
     }
 
     pub fn add_dialog_ui(&mut self, ctx: &egui::Context) {
+        // 每个 RPC 调用单独确认，以便相同链接也能使用不同的请求头、文件名和目录。
+        self.rpc_dialogs.retain(|draft| draft.rpc.as_ref().is_none_or(|ask| !ask.reply.is_closed()));
+        if !self.add_dialog.open
+            && !self.add_dialog.shrinking()
+            && let Some(mut draft) = self.rpc_dialogs.pop_front()
+        {
+            std::mem::swap(&mut draft, &mut self.add_dialog);
+            self.draw_add_dialog(ctx);
+            std::mem::swap(&mut draft, &mut self.add_dialog);
+            if draft.open || draft.shrinking() {
+                self.rpc_dialogs.push_front(draft);
+            }
+        } else {
+            self.draw_add_dialog(ctx);
+        }
+    }
+
+    fn draw_add_dialog(&mut self, ctx: &egui::Context) {
         self.shrink_ui(ctx);
         if !self.add_dialog.open {
             return;
@@ -350,6 +466,7 @@ impl SwoopApp {
         let p = self.palette;
         let mut submit = false;
         let mut cancel = false;
+        let mut checksum_valid = true;
 
         if self.add_dialog.pos.is_none() {
             self.add_dialog.pos = super::popup::centered(ctx, SIZE, 0, self.hidden);
@@ -359,6 +476,7 @@ impl SwoopApp {
             ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus);
         }
         let pending = !self.add_dialog.browser_pending.is_empty();
+        let rpc = self.add_dialog.rpc.is_some();
         let close = super::popup::show(ctx, viewport_id(), builder, &p, |ui| {
             if let Some(since) = self.add_dialog.shown_since.take() {
                 tracing::info!(elapsed_ms = since.elapsed().as_millis() as u64, "浏览器下载：新建下载窗口已显示");
@@ -368,7 +486,7 @@ impl SwoopApp {
                 &p,
                 egui_phosphor::regular::DOWNLOAD_SIMPLE,
                 swoop_i18n::tr!("新建下载"),
-                Some(swoop_i18n::tr!("每行一个链接，支持 {001..010}、{a..z} 批量展开")),
+                (!rpc).then_some(swoop_i18n::tr!("每行一个链接，支持 {001..010}、{a..z} 批量展开")),
             );
             if let Some(note) = &self.add_dialog.browser_note {
                 ui.label(RichText::new(note).size(12.5).color(p.accent));
@@ -378,6 +496,9 @@ impl SwoopApp {
             super::modal_body(ui, "add_dialog_body", 50.0, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(swoop_i18n::tr!("链接")).size(12.5).strong().color(p.text_muted));
+                    if rpc {
+                        return;
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(self.add_dialog.import.is_none(), |ui| {
                             if ui
@@ -402,7 +523,8 @@ impl SwoopApp {
                 });
                 let resp = ui.add(
                     egui::TextEdit::multiline(&mut self.add_dialog.text)
-                        .desired_rows(5)
+                        .interactive(!rpc)
+                        .desired_rows(if rpc { 2 } else { 5 })
                         .desired_width(f32::INFINITY)
                         .hint_text("https://example.com/file.zip")
                         .font(egui::TextStyle::Monospace)
@@ -417,11 +539,9 @@ impl SwoopApp {
                 }
 
                 if !self.add_dialog.text.trim().is_empty() {
-                    if self.add_dialog.preview.is_none() || self.add_dialog.preview_limit != self.batch_limit {
-                        self.add_dialog.preview = Some(crate::batch::parse(&self.add_dialog.text, self.batch_limit));
-                        self.add_dialog.preview_limit = self.batch_limit;
-                    }
+                    self.add_dialog.refresh_preview(self.batch_limit);
                     match self.add_dialog.preview.as_ref().unwrap() {
+                        Ok(_) if rpc => {}
                         Ok(urls) => {
                             egui::CollapsingHeader::new(swoop_i18n::trf!("{} 个链接 · 查看预览", urls.len())).show(
                                 ui,
@@ -436,6 +556,9 @@ impl SwoopApp {
                                     });
                                 },
                             );
+                            if self.add_dialog.accepts_checksum(urls) {
+                                checksum_valid = self.add_dialog.checksum_ui(ui, &p);
+                            }
                         }
                         Err(error) => {
                             ui.label(RichText::new(error).size(12.0).color(p.danger));
@@ -490,7 +613,7 @@ impl SwoopApp {
                     }
                 }
 
-                if self.categories.enabled {
+                if self.categories.enabled && !rpc {
                     ui.label(RichText::new(swoop_i18n::tr!("已启用分类保存规则")).size(12.0).color(p.text_muted));
                     if let Some(Ok(urls)) = &self.add_dialog.preview {
                         let base = expand_tilde(&self.add_dialog.dir);
@@ -538,6 +661,13 @@ impl SwoopApp {
                     if pending {
                         ui.add(egui::Spinner::new().size(12.0).color(p.text_muted));
                         ui.label(RichText::new(swoop_i18n::tr!("正在获取文件信息…")).size(12.0).color(p.text_muted));
+                    } else if let Some(deadline) = self.add_dialog.browser_deadline() {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let seconds = remaining.as_secs_f64().ceil() as u64;
+                        ui.ctx().request_repaint_after(remaining.min(std::time::Duration::from_secs(1)));
+                        ui.label(
+                            RichText::new(swoop_i18n::trf!("{seconds} 秒后交回浏览器")).size(12.0).color(p.text_muted),
+                        );
                     } else {
                         let hint = if cfg!(target_os = "macos") {
                             swoop_i18n::tr!("⌘↩ 开始  ·  Esc 取消")
@@ -548,8 +678,9 @@ impl SwoopApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        let start =
-                            ui.add_enabled_ui(!pending, |ui| primary_button(ui, &p, swoop_i18n::tr!("开始下载")));
+                        let start = ui.add_enabled_ui(!pending && checksum_valid, |ui| {
+                            primary_button(ui, &p, swoop_i18n::tr!("开始下载"))
+                        });
                         if start.inner.clicked() {
                             submit = true;
                         }
@@ -559,7 +690,7 @@ impl SwoopApp {
                     });
                 });
             });
-            if !pending && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+            if !pending && checksum_valid && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
                 submit = true;
             }
         });
@@ -582,7 +713,8 @@ impl SwoopApp {
                 return;
             }
         };
-        let urls = match crate::batch::parse(&self.add_dialog.text, self.batch_limit) {
+        let rpc = self.add_dialog.rpc.is_some();
+        let urls = match self.add_dialog.urls(self.batch_limit) {
             Ok(urls) => urls,
             Err(error) => {
                 self.add_dialog.error = Some(error);
@@ -590,6 +722,10 @@ impl SwoopApp {
             }
         };
 
+        let Ok(mut sha256) = self.add_dialog.checksum_for_links(&urls) else {
+            self.add_dialog.sha256_open = true;
+            return;
+        };
         if let Err(error) = self.add_dialog.ftp.validate_batch(&urls) {
             self.add_dialog.error = Some(error);
             return;
@@ -605,26 +741,48 @@ impl SwoopApp {
             if from_browser && probed.is_empty() {
                 continue;
             }
-            let headers = self.add_dialog.browser_headers.get(&url).cloned().unwrap_or_default();
-            let file_name = self.add_dialog.browser_names.get(&url).cloned();
-            let (target_dir, route_base) = self.categories.placement(&dir, &url, file_name.as_deref());
-            let options = AddOptions { url: url.clone(), dir: target_dir, file_name, headers, route_base, sha256: None };
+            let (headers, file_name) = if let Some(browser) = probed.first() {
+                (browser.request.headers.clone(), Some(browser.probe.file_name.clone()))
+            } else if let Some(ask) = &self.add_dialog.rpc {
+                (ask.options.headers.clone(), ask.options.file_name.clone())
+            } else {
+                (Vec::new(), None)
+            };
+            // RPC 交来的目录已按分类规则选好（或由调用方指定），这里不再归类
+            let (target_dir, route_base) =
+                if rpc { (dir.clone(), None) } else { self.categories.placement(&dir, &url, file_name.as_deref()) };
+            let sha256 = sha256.take();
+            let options = AddOptions { url: url.clone(), dir: target_dir, file_name, headers, route_base, sha256 };
             let result = if crate::ftp_settings::is_ftp(&url) {
                 self.add_dialog.ftp.prepare(&url).and_then(|(ftp, credentials)| {
                     self.engine.enqueue_ftp(options, self.add_dialog.queue, ftp, credentials).map_err(|e| e.to_string())
                 })
-            } else if let Some(probed) = probed.first() {
-                // 复用桥接刚做的探测：一次性或限次链接经不起再请求一次
-                self.engine.enqueue_probed(options, self.add_dialog.queue, probed.probe.clone()).map_err(|e| e.to_string())
+            } else if let Some(browser) = probed.first() {
+                // 刷新时按浏览器看到的来源和文件名匹配，实际下载仍复用本次探测。
+                self.engine
+                    .enqueue_browser_download(
+                        options,
+                        self.add_dialog.queue,
+                        browser.request.source.clone(),
+                        Some(browser.probe.clone()),
+                    )
+                    .map_err(|e| e.to_string())
+            } else if let Some(ask) = &self.add_dialog.rpc {
+                self.engine.enqueue_probed(options, self.add_dialog.queue, ask.probe.clone()).map_err(|e| e.to_string())
             } else {
                 self.engine.enqueue(options, self.add_dialog.queue).map_err(|e| e.to_string())
             };
             match result {
                 Ok(id) => {
+                    if let Some(ask) = self.add_dialog.rpc.take() {
+                        // 调用方已断开也保留任务：用户在对话框里确认过
+                        let _ = ask.reply.send(id);
+                    }
+                    let browser_name = probed.first().map(|b| b.probe.file_name.clone());
                     if hand_over(&self.engine, probed, id) {
                         started.push(id)
                     } else {
-                        let name = self.add_dialog.browser_names.get(&url).cloned().unwrap_or_else(|| url.clone());
+                        let name = browser_name.unwrap_or(url);
                         self.toasts.push_info(swoop_i18n::tr!("已交还浏览器下载"), name);
                     }
                 }
@@ -653,7 +811,7 @@ impl SwoopApp {
             [id] if queue_running => Some(id),
             _ => None,
         };
-        if self.default_dir != dir {
+        if !rpc && self.default_dir != dir {
             self.default_dir = dir;
             self.save_settings();
         }
@@ -742,6 +900,41 @@ mod tests {
     use super::*;
     use swoop_core::{FtpProxyPolicy, FtpTlsMode};
 
+    #[test]
+    fn rpc_confirmation_preserves_one_uri_and_releases_caller_on_cancel() {
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        let url = "https://example.test/release?pattern={1..3}";
+        let mut draft = AddDialog::from_rpc(crate::bridge::RpcAsk {
+            options: AddOptions {
+                url: url.into(),
+                dir: PathBuf::from("/downloads"),
+                file_name: Some("v1.zip".into()),
+                headers: vec![("Cookie".into(), "session=sample".into())],
+                ..Default::default()
+            },
+            probe: swoop_core::ProbeInfo {
+                final_url: url.parse().unwrap(),
+                file_name: "release".into(),
+                size: Some(32),
+                resumable: true,
+                etag: None,
+                last_modified: None,
+                content_type: None,
+            },
+            reply,
+        });
+        assert_eq!(draft.urls(10).unwrap(), [url]);
+        assert_eq!(draft.dir, Path::new("/downloads").display().to_string());
+        draft.refresh_preview(10);
+        assert_eq!(draft.preview.as_ref().unwrap().as_ref().unwrap(), &[url]);
+        let options = &draft.rpc.as_ref().unwrap().options;
+        assert_eq!(options.file_name.as_deref(), Some("v1.zip"));
+        assert_eq!(options.headers[0].0, "Cookie");
+        assert!(!draft.accepts_checksum(&[url.into()]));
+        draft.close();
+        assert_eq!(answer.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
+    }
+
     fn private_draft() -> AddDialog {
         let mut dialog = AddDialog::new(Path::new("."));
         dialog.text = "ftp://first.example.test/private.bin".into();
@@ -779,6 +972,66 @@ mod tests {
         {
             assert_eq!(expand_tilde(r"~\Downloads"), home.join("Downloads"));
             assert!(expand_tilde(r"~\Downloads").starts_with(&home), "不能变成盘符根下的 \\Downloads");
+        }
+    }
+
+    #[test]
+    fn sha256_is_limited_to_one_resolved_download() {
+        let mut draft = private_draft();
+        draft.sha256 = "aB ".repeat(32);
+        let urls = [draft.text.clone(), "https://other.test/file".into()];
+        assert_eq!(draft.checksum_for_links(&urls[..1]).unwrap(), Some("ab".repeat(32)));
+        assert_eq!(draft.checksum_for_links(&urls).unwrap(), None);
+        draft.sha256 = "typo".into();
+        assert!(draft.checksum_for_links(&urls[..1]).is_err());
+    }
+
+    #[test]
+    fn sha256_stays_unset_for_single_browser_or_file_import() {
+        let mut draft = AddDialog::new(Path::new("."));
+        let url = "https://first.test/file".to_owned();
+        draft.begin_from_browser(1, url.clone(), vec![], BrowserDownload::default());
+        draft.finish_from_browser(1, probe("file"), None);
+        draft.sha256 = "aB".repeat(32);
+        assert_eq!(draft.checksum_for_links(std::slice::from_ref(&url)).unwrap(), None);
+        draft.close();
+        draft.open_import(url.clone());
+        draft.sha256 = "aB".repeat(32);
+        assert_eq!(draft.checksum_for_links(std::slice::from_ref(&url)).unwrap(), None);
+        assert_eq!(draft.checksum_for_links(&["https://other.test/file".into()]).unwrap(), Some("ab".repeat(32)));
+        draft.close();
+        draft.open_with(Some(url.clone()));
+        draft.sha256 = "cd".repeat(32);
+        assert_eq!(draft.checksum_for_links(&[url]).unwrap(), Some("cd".repeat(32)));
+    }
+
+    #[test]
+    fn sha256_survives_manual_url_edits_but_not_a_batch_or_new_draft() {
+        let mut draft = private_draft();
+        draft.sha256 = "ab".repeat(32);
+        draft.sha256_open = true;
+        for text in ["", "https://", "https://mirror.test/file"] {
+            draft.text = text.into();
+            draft.text_changed();
+            draft.refresh_preview(10);
+            assert_eq!(draft.sha256, "ab".repeat(32));
+            assert!(draft.sha256_open);
+        }
+        draft.text = "https://mirror.test/{1..2}".into();
+        draft.text_changed();
+        draft.refresh_preview(10);
+        assert!(draft.sha256.is_empty());
+        assert!(!draft.sha256_open);
+        let changes: [fn(&mut AddDialog); 2] = [AddDialog::close, |draft| {
+            draft.open_with(Some("https://other.test/file".into()));
+        }];
+        for change in changes {
+            let mut draft = private_draft();
+            draft.sha256 = "ab".repeat(32);
+            draft.sha256_open = true;
+            change(&mut draft);
+            assert!(draft.sha256.is_empty());
+            assert!(!draft.sha256_open);
         }
     }
 
@@ -822,12 +1075,36 @@ mod tests {
     }
 
     #[test]
+    fn browser_identity_follows_only_its_original_draft_url() {
+        let url = "https://cdn.example.test/book.zip";
+        let source = BrowserDownload {
+            source_page: Some("https://example.test/books/42".into()),
+            file_name: Some("annex.zip".into()),
+            size: Some(120),
+        };
+        let mut draft = AddDialog::new(Path::new("."));
+        draft.begin_from_browser(1, url.into(), vec![], source);
+        let mut info = probe("book.zip");
+        info.size = None;
+        draft.finish_from_browser(1, info, None);
+        let active = &draft.browser_probed[url][0];
+        assert_eq!(active.request.source.source_page.as_deref(), Some("https://example.test/books/42"));
+        assert_eq!(active.request.source.file_name.as_deref(), Some("annex.zip"));
+        assert_eq!(active.request.source.size, Some(120));
+        assert_eq!(active.probe.file_name, "book.zip");
+        assert_eq!(active.probe.size, None, "浏览器提供的大小不能用作探测结果");
+        assert!(!draft.browser_probed.contains_key("https://cdn.example.test/other.zip"));
+        draft.close();
+        assert!(draft.browser_probed.is_empty());
+    }
+
+    #[test]
     fn browser_downloads_are_handed_back_when_cancelled_withdrawn_or_late() {
         use crate::bridge::AskReply;
         use tokio::sync::oneshot::error::TryRecvError;
         let mut dialog = AddDialog::new(Path::new("."));
-        let (reply, mut answer) = AskReply::pair();
-        dialog.begin_from_browser(1, "https://a.test/x.zip".into(), vec![]);
+        let (reply, mut answer) = AskReply::pair(None);
+        dialog.begin_from_browser(1, "https://a.test/x.zip".into(), vec![], BrowserDownload::default());
         dialog.finish_from_browser(1, probe("x.zip"), Some(reply));
         assert!(dialog.browser_probed.contains_key("https://a.test/x.zip"));
         assert!(matches!(answer.try_recv(), Err(TryRecvError::Empty)), "用户决定前一直等着");
@@ -835,8 +1112,8 @@ mod tests {
         assert!(matches!(answer.try_recv(), Err(TryRecvError::Closed)), "取消即交回浏览器");
 
         // 桥接等待超时：已探测完的链接也按令牌撤下，提交时不会再建一份
-        let (reply, answer) = AskReply::pair();
-        dialog.begin_from_browser(2, "https://a.test/y.zip".into(), vec![]);
+        let (reply, answer) = AskReply::pair(None);
+        dialog.begin_from_browser(2, "https://a.test/y.zip".into(), vec![], BrowserDownload::default());
         dialog.finish_from_browser(2, probe("y.zip"), Some(reply));
         drop(answer);
         assert!(dialog.browser_probed["https://a.test/y.zip"][0].abandoned());
@@ -844,9 +1121,30 @@ mod tests {
         assert!(!dialog.open && dialog.browser_probed.is_empty());
 
         // 对话框关掉后才到的探测结果：应答直接丢弃
-        let (reply, mut answer) = AskReply::pair();
+        let (reply, mut answer) = AskReply::pair(None);
         dialog.finish_from_browser(3, probe("z.zip"), Some(reply));
         assert!(matches!(answer.try_recv(), Err(TryRecvError::Closed)));
+    }
+
+    #[test]
+    fn browser_countdown_tracks_the_earliest_remaining_handoff() {
+        use crate::bridge::AskReply;
+        let mut dialog = AddDialog::new(Path::new("."));
+        let early = Instant::now() + std::time::Duration::from_secs(5);
+        let later = early + std::time::Duration::from_secs(5);
+        let mut answers = Vec::new();
+        for (token, deadline) in [(1, Some(later)), (2, None), (3, Some(early))] {
+            let (reply, answer) = AskReply::pair(deadline);
+            dialog.begin_from_browser(token, "https://a.test/x.zip".into(), vec![], BrowserDownload::default());
+            dialog.finish_from_browser(token, probe("x.zip"), Some(reply));
+            answers.push(answer);
+        }
+        assert_eq!(dialog.browser_deadline(), Some(early));
+        assert!(dialog.withdraw_from_browser(3));
+        assert_eq!(dialog.browser_deadline(), Some(later));
+        assert!(dialog.withdraw_from_browser(1));
+        assert_eq!(dialog.browser_deadline(), None);
+        assert!(dialog.open);
     }
 
     #[test]
@@ -857,8 +1155,13 @@ mod tests {
         let mut dialog = AddDialog::new(Path::new("."));
         let mut answers = Vec::new();
         for token in 1..=3 {
-            let (reply, answer) = AskReply::pair();
-            dialog.begin_from_browser(token, url.into(), vec![("Cookie".into(), format!("n={token}"))]);
+            let (reply, answer) = AskReply::pair(None);
+            let source = BrowserDownload {
+                source_page: Some(format!("https://a.test/page/{token}")),
+                file_name: Some(format!("copy-{token}.zip")),
+                size: Some(123),
+            };
+            dialog.begin_from_browser(token, url.into(), vec![("Cookie".into(), format!("n={token}"))], source);
             dialog.finish_from_browser(token, probe("x.zip"), Some(reply));
             answers.push(answer);
         }
@@ -870,7 +1173,13 @@ mod tests {
         // 撤下其中一次：链接和请求头留给另外两次
         assert!(dialog.withdraw_from_browser(1));
         assert!(matches!(answers[0].try_recv(), Err(TryRecvError::Closed)));
-        assert!(dialog.open && dialog.text.contains(url) && dialog.browser_headers.contains_key(url));
+        assert!(dialog.open && dialog.text.contains(url));
+        // 不能把最后一次交接的请求头或来源页带给另一次探测。
+        let active = &dialog.browser_probed[url][0];
+        assert_eq!(active.request.headers[0].1, "n=2");
+        assert_eq!(active.request.source.source_page.as_deref(), Some("https://a.test/page/2"));
+        assert_eq!(active.request.source.file_name.as_deref(), Some("copy-2.zip"));
+        assert_eq!(active.probe.file_name, "x.zip");
         assert_eq!(dialog.browser_probed[url].iter().map(|p| p.token).collect::<Vec<_>>(), [2, 3]);
 
         // 提交：同一个任务接手剩下的每一次，浏览器那边的下载都取消
@@ -898,21 +1207,29 @@ mod tests {
     fn task_is_removed_when_the_browser_took_the_download_back_before_the_reply() {
         use crate::bridge::AskReply;
         let (_rt, engine, dir) = engine();
-        let browser =
-            |token, reply| BrowserProbe { token, url: "https://a.test/x.zip".into(), probe: probe("x.zip"), reply };
+        let browser = |token, reply| BrowserProbe {
+            token,
+            request: BrowserRequest {
+                url: "https://a.test/x.zip".into(),
+                headers: vec![],
+                source: BrowserDownload::default(),
+            },
+            probe: probe("x.zip"),
+            reply,
+        };
 
         // 检查之后、应答之前桥接超时或浏览器断开：浏览器在自己下，不留重复任务
         let id = enqueue(&engine, &dir);
-        let (reply, answer) = AskReply::pair();
+        let (reply, answer) = AskReply::pair(None);
         drop(answer);
         assert!(!hand_over(&engine, vec![browser(1, Some(reply))], id));
         assert!(engine.snapshot_one(id).is_none());
 
         // 至少交到一次：任务保留
         let id = enqueue(&engine, &dir);
-        let (gone, answer) = AskReply::pair();
+        let (gone, answer) = AskReply::pair(None);
         drop(answer);
-        let (waiting, mut answer) = AskReply::pair();
+        let (waiting, mut answer) = AskReply::pair(None);
         assert!(hand_over(&engine, vec![browser(2, Some(gone)), browser(3, Some(waiting))], id));
         assert_eq!(answer.try_recv(), Ok(id));
         assert!(engine.snapshot_one(id).is_some());

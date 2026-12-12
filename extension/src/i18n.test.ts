@@ -10,8 +10,10 @@ type StorageListener = (changes: Record<string, { oldValue?: unknown; newValue?:
 let listeners: StorageListener[] = [];
 let stored: Record<string, unknown>;
 let session: Record<string, unknown>;
+let local: Record<string, unknown>;
 const chromeMock = {
   storage: {
+    local: { get: vi.fn(async () => ({ ...local })), set: vi.fn(async (patch: Record<string, unknown>) => { Object.assign(local, patch); }) },
     sync: { get: vi.fn(async () => ({ ...stored })), set: vi.fn(async (patch: Record<string, unknown>) => {
       const changes = Object.fromEntries(Object.entries(patch).map(([key, newValue]) => [key, { oldValue: stored[key], newValue }]));
       Object.assign(stored, patch);
@@ -25,7 +27,7 @@ const chromeMock = {
     openOptionsPage: vi.fn(),
     getManifest: () => ({ version: "0.3.0" }),
     sendMessage: vi.fn(async (request: { type: string }) => request.type === "media-count"
-      ? { ok: true, count: 3 } : request.type === "refresh" ? true : { ok: false, error: "请在普通网页上使用此功能" }),
+      ? { ok: true, count: 3 } : request.type === "refresh" ? "connected" : { ok: false, error: "请在普通网页上使用此功能" }),
   },
 };
 const get = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -40,10 +42,11 @@ beforeEach(() => {
   vi.clearAllMocks();
   listeners = [];
   stored = { ...DEFAULT_SETTINGS };
-  session = { connected: false, unseenFailure: false };
+  local = { bridgePairing: { port: 51230, token: "paired" } };
+  session = { connection: "offline", unseenFailure: false };
   vi.stubGlobal("chrome", chromeMock);
   vi.stubGlobal("browser", undefined);
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ app: "swoop" })));
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ app: "swoop", protocol: 2, paired: true })));
 });
 
 describe("扩展双语", () => {
@@ -75,6 +78,21 @@ describe("扩展双语", () => {
       expect(value.match(/\{\w+\}/g)?.sort() ?? []).toEqual(key.match(/\{\w+\}/g)?.sort() ?? []);
     }
   });
+  it("验证后仅在本机保存令牌，换端口不沿用旧令牌", async () => {
+    local = {};
+    loadDocument("options");
+    await import("./options");
+    await vi.waitFor(() => expect(get<HTMLInputElement>("port").value).toBe("51230"));
+    get<HTMLInputElement>("pair-token").value = "  new-token  ";
+    get("save").click();
+    await vi.waitFor(() => expect(local.bridgePairing).toEqual({ port: 51230, token: "new-token" }));
+    expect(JSON.stringify(stored)).not.toContain("new-token");
+    expect(get<HTMLInputElement>("pair-token").value).toBe("");
+    get<HTMLInputElement>("port").value = "51999";
+    get("test").click();
+    await vi.waitFor(() => expect(get("test-result").textContent).toContain("配对"));
+    expect(new Headers(vi.mocked(fetch).mock.lastCall?.[1]?.headers).has("Authorization")).toBe(false);
+  });
   it("设置页面真实 change/click 保存语言，校验与连接结果双语，保存失败不改变存储", async () => {
     loadDocument("options");
     await import("./options");
@@ -88,15 +106,20 @@ describe("扩展双语", () => {
     expect(get("msg").textContent).toBe("Port must be between 1024 and 65535.");
     expect(chromeMock.storage.sync.set).not.toHaveBeenCalled();
     get<HTMLInputElement>("port").value = "51230";
+    get<HTMLInputElement>("include-extensions").value = "*.ZIP，pdf";
+    get<HTMLInputElement>("exclude-extensions").value = ".tar.gz";
     get("save").click();
     await vi.waitFor(() => expect(get("msg").textContent).toBe("Saved"));
     expect(stored.language).toBe("en-US");
     expect(stored.enabled).toBe(true);
+    expect(stored.includedExtensions).toEqual(["zip", "pdf"]);
+    expect(stored.excludedExtensions).toEqual(["tar.gz"]);
     get("test").click();
     await vi.waitFor(() => expect(get("test-result").textContent).toBe("✓ Connected"));
     vi.resetModules(); listeners = []; loadDocument("options");
     await import("./options");
     await vi.waitFor(() => expect(document.title).toBe("Swoop extension settings"));
+    expect(get<HTMLInputElement>("include-extensions").value).toBe("zip, pdf");
     get<HTMLSelectElement>("language").value = "zh-CN";
     get<HTMLSelectElement>("language").dispatchEvent(new Event("change"));
     chromeMock.storage.sync.set.mockRejectedValueOnce(new Error("quota"));
@@ -126,7 +149,7 @@ describe("扩展双语", () => {
     stored.port = 51999;
     const original = chromeMock.runtime.sendMessage.getMockImplementation()!;
     const interval = vi.spyOn(globalThis, "setInterval").mockReturnValue(0 as never);
-    chromeMock.runtime.sendMessage.mockImplementation(async () => false as never);
+    chromeMock.runtime.sendMessage.mockImplementation(async () => "offline" as never);
     try {
     loadDocument("welcome");
     await import("./welcome");
@@ -135,7 +158,7 @@ describe("扩展双语", () => {
     expect(get("version").textContent).toBe("v0.3.0");
     expect(get("help").hidden).toBe(false);
     expect(get("port-hint").textContent).toContain("51999");
-    chromeMock.runtime.sendMessage.mockImplementation(async () => true as never);
+    chromeMock.runtime.sendMessage.mockImplementation(async () => "connected" as never);
     get("retry").click();
     await vi.waitFor(() => expect(get("status").textContent).toBe("✓ Connected to Swoop. You're ready to download."));
     expect(get("help").hidden).toBe(true);
@@ -165,8 +188,8 @@ describe("扩展双语", () => {
     await vi.waitFor(() => expect(get("notice").textContent).toBe("链接列表已过期，请返回原网页重新提取"));
   });
   it("徽标与时间双语，已知扩展错误翻译而外部原文不变", () => {
-    expect(badgeFor({ connected: false, unseenFailure: false }, true, "en-US").title).toBe("Swoop: Not connected (start Swoop)");
-    expect(badgeFor({ connected: false, unseenFailure: true }, true, "en-US").title).toBe("Swoop: Last transfer failed");
+    expect(badgeFor({ connection: "offline", unseenFailure: false }, true, "en-US").title).toBe("Swoop: Not connected (start Swoop)");
+    expect(badgeFor({ connection: "offline", unseenFailure: true }, true, "en-US").title).toBe("Swoop: Last transfer failed");
     expect(ago(0, 86_400_000, "en-US")).toBe("1 d ago");
     expect(translateError("Swoop 返回 HTTP 403", "en-US")).toBe("Swoop returned HTTP 403");
     expect(translateError("服务器自定义错误 {token}", "en-US")).toBe("服务器自定义错误 {token}");

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +44,7 @@ pub struct SwoopApp {
     pub add_dialog: AddDialog,
     /// 路径输入框旁「浏览」打开的系统选择对话框
     pub browse: crate::ui::browse::Browse,
+    pub refresh_prompts: VecDeque<crate::ui::detail::RefreshPrompt>,
     pub show_settings: bool,
     pub default_dir: PathBuf,
     pub limit_enabled: bool,
@@ -55,6 +57,12 @@ pub struct SwoopApp {
     pub bridge_port: u16,
     pub bridge_mode: BridgeMode,
     pub bridge: Bridge,
+    pub aria2_rpc_enabled: bool,
+    pub aria2_rpc_port: u16,
+    pub aria2_rpc_secret: String,
+    pub aria2_rpc_error: Option<String>,
+    pub(crate) aria2_rpc: crate::aria2_rpc::Server<crate::bridge::RpcBackend>,
+    pub(crate) rpc_dialogs: VecDeque<AddDialog>,
     /// 最近一次启动桥接失败的原因（端口被占用等），设置页展示
     pub bridge_error: Option<String>,
     pub toasts: Toasts,
@@ -155,6 +163,7 @@ impl SwoopApp {
             let ctx = cc.egui_ctx.clone();
             EngineEvents::spawn(&handle, events, move || ctx.request_repaint())
         };
+        let aria2_rpc = crate::aria2_rpc::Server::new(handle.clone(), bridge.rpc_backend());
         let task_transfer = crate::task_transfer::TaskTransfer::load(&store);
         let categories = crate::categories::Categories::load(&store);
         bridge.set_categories(categories.clone());
@@ -196,6 +205,7 @@ impl SwoopApp {
             // 演示模式默认选中第一条，方便截图看到详情面板
             selected: crate::demo::enabled().then_some(crate::demo::SELECTED),
             detail_last: None,
+            refresh_prompts: VecDeque::new(),
             add_dialog,
             browse: Default::default(),
             show_settings: false,
@@ -210,6 +220,12 @@ impl SwoopApp {
             bridge_mode: settings.bridge_mode,
             bridge,
             bridge_error: None,
+            aria2_rpc_enabled: settings.aria2_rpc_enabled,
+            aria2_rpc_port: settings.aria2_rpc_port,
+            aria2_rpc_secret: settings.aria2_rpc_secret,
+            aria2_rpc_error: None,
+            aria2_rpc,
+            rpc_dialogs: Default::default(),
             toasts,
             tray,
             close_to_tray: settings.close_to_tray,
@@ -257,6 +273,7 @@ impl SwoopApp {
             background_memory: Default::default(),
         };
         app.apply_bridge();
+        app.apply_aria2_rpc();
         app
     }
 
@@ -270,6 +287,13 @@ impl SwoopApp {
         if self.bridge.port() == Some(self.bridge_port) {
             return;
         }
+        if let Err(error) = self.bridge.load_pairing_token(&self.store) {
+            self.bridge.stop();
+            let reason = swoop_i18n::trf!("无法读取或保存配对令牌：{error}");
+            self.toasts.push_error(swoop_i18n::tr!("浏览器集成未启动"), &reason);
+            self.bridge_error = Some(reason);
+            return;
+        }
         match self.bridge.start(self.bridge_port) {
             Ok(_) => self.bridge_error = None,
             Err(e) => {
@@ -279,6 +303,22 @@ impl SwoopApp {
                 self.bridge_error = Some(e);
             }
         }
+    }
+
+    pub fn apply_aria2_rpc(&mut self) {
+        self.aria2_rpc_error =
+            self.aria2_rpc.configure(self.aria2_rpc_enabled, self.aria2_rpc_port, &self.aria2_rpc_secret).err().map(
+                |error| {
+                    let message = if error.kind() == std::io::ErrorKind::AddrInUse {
+                        let port = self.aria2_rpc_port;
+                        swoop_i18n::trf!("端口 {port} 已被占用")
+                    } else {
+                        error.to_string()
+                    };
+                    self.toasts.push_error(swoop_i18n::tr!("aria2 RPC 未启动"), message.clone());
+                    message
+                },
+            );
     }
 
     /// 把当前 UI 状态写回设置表
@@ -294,6 +334,9 @@ impl SwoopApp {
             bridge_enabled: self.bridge_enabled,
             bridge_port: self.bridge_port,
             bridge_mode: self.bridge_mode,
+            aria2_rpc_enabled: self.aria2_rpc_enabled,
+            aria2_rpc_port: self.aria2_rpc_port,
+            aria2_rpc_secret: self.aria2_rpc_secret.clone(),
             close_to_tray: self.close_to_tray,
             tray_speed: self.tray_speed,
             notifications: self.notifications,
@@ -463,7 +506,10 @@ impl SwoopApp {
                 }
             }
             Event::Failed(_, reason) if !carded => {
-                self.toasts.push_error(swoop_i18n::trf!("下载失败：{}", name.unwrap_or_default()), reason);
+                self.toasts.push_error(
+                    swoop_i18n::trf!("下载失败：{}", name.unwrap_or_default()),
+                    crate::ui::format::download_failure(&reason),
+                );
             }
             _ => {}
         }
@@ -517,15 +563,27 @@ impl SwoopApp {
                         self.request_quit(ctx);
                     }
                 }
-                BridgeEvent::Added { id, file_name } => {
+                BridgeEvent::Added { id, file_name, rpc } => {
                     // 卡片或进度窗口已经说明了，不再叠一条吐司
                     if !self.show_progress(ctx, id) {
-                        self.toasts.push_info(swoop_i18n::tr!("已接收浏览器下载"), file_name);
+                        let title = if rpc {
+                            swoop_i18n::tr!("已接收 RPC 下载")
+                        } else {
+                            swoop_i18n::tr!("已接收浏览器下载")
+                        };
+                        self.toasts.push_info(title, file_name);
                     }
                 }
-                BridgeEvent::AskPending { token, url, headers } => {
+                BridgeEvent::RpcAsk(ask) => {
+                    if !ask.reply.is_closed() {
+                        let mut draft = AddDialog::from_rpc(ask);
+                        draft.ftp = crate::ftp_settings::FtpEditor::load(&self.store);
+                        self.rpc_dialogs.push_back(draft);
+                    }
+                }
+                BridgeEvent::AskPending { token, url, headers, source } => {
                     // 新建对话框是独立窗口，主窗口隐藏时也不必调出来
-                    self.add_dialog.begin_from_browser(token, url, headers);
+                    self.add_dialog.begin_from_browser(token, url, headers, source);
                 }
                 BridgeEvent::Ask { token, probe, reply } => {
                     self.add_dialog.finish_from_browser(token, probe, reply);
@@ -535,6 +593,28 @@ impl SwoopApp {
                         self.toasts.push_info(swoop_i18n::tr!("已交还浏览器下载"), reason);
                         // 草稿可能随之关闭，同一批里的下一次询问又会打开新草稿
                         self.retain_browse();
+                    }
+                }
+                BridgeEvent::RefreshProposed { id, token, url, filename, size, deadline } => {
+                    if self.quitting || self.updates.installing() {
+                        self.bridge.respond_refresh(id, token, false);
+                    } else {
+                        self.refresh_prompts.push_back(crate::ui::detail::RefreshPrompt {
+                            id,
+                            token,
+                            url,
+                            filename,
+                            size,
+                            deadline,
+                        });
+                        self.completion.countdown.cancel();
+                        self.show_window(ctx);
+                    }
+                }
+                BridgeEvent::RefreshFinished { id, token, result } => {
+                    self.refresh_prompts.retain(|prompt| (prompt.id, prompt.token) != (id, token));
+                    if let Some(Err(error)) = result {
+                        self.toasts.push_error(swoop_i18n::tr!("刷新地址失败"), error);
                     }
                 }
                 BridgeEvent::Media { source, auth } => {
@@ -587,6 +667,7 @@ impl SwoopApp {
         }
         if self.quitting || !self.close_to_tray || self.tray.is_none() {
             self.quitting = true;
+            self.aria2_rpc.stop();
             self.completion.cancel_all();
             self.updates.cancel();
             if self.media_tasks.active()
@@ -643,6 +724,7 @@ impl SwoopApp {
         self.media_tasks.cancel_all();
         self.grabber.stop();
         self.bridge.stop();
+        self.aria2_rpc.stop();
         if !self.media_tasks.active()
             && !self.grabber.busy()
             && !self.completion.busy()
@@ -671,6 +753,7 @@ impl SwoopApp {
             && !self.completion.busy()
             && !self.startup.busy()
             && self.file_conflict.is_none()
+            && self.refresh_prompts.is_empty()
             && !self.site_auth_editor.as_ref().is_some_and(|editor| editor.busy())
             && !self.network_editor.as_ref().is_some_and(|editor| editor.busy())
             && !self.task_transfer.busy()
@@ -686,6 +769,7 @@ impl SwoopApp {
         };
         self.update_quiescence = Some(guard);
         self.bridge.stop();
+        self.aria2_rpc.stop();
         self.updates.prepare_install(ctx);
     }
 
@@ -912,6 +996,7 @@ impl eframe::App for SwoopApp {
             } else {
                 self.update_quiescence.take();
                 self.apply_bridge();
+                self.apply_aria2_rpc();
             }
         }
         // 等待 FFmpeg 退出、临时文件清理及站点快照保存完成，再真正退出。
@@ -999,6 +1084,7 @@ impl eframe::App for SwoopApp {
         self.grabber_ui(&ctx);
         self.completion_ui(&ctx);
         self.file_conflict_ui(&ctx);
+        self.link_refresh_ui(&ctx);
         self.toasts_ui(&ctx);
         self.popups_ui(&ctx);
         #[cfg(windows)]

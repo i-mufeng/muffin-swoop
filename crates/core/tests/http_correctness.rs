@@ -75,7 +75,11 @@ fn respond(
     let mut range = None;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+        if reader.read_line(&mut line)? == 0 {
+            // 回退到单连接时，其他 worker 可能刚建立连接就被取消，尚未发完请求头。
+            return Ok(());
+        }
+        if line == "\r\n" {
             break;
         }
         if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
@@ -113,6 +117,20 @@ fn respond(
         stream.write_all(b"0\r\n\r\n")?;
     }
     stream.flush()
+}
+
+#[test]
+fn cancelled_connections_are_not_counted_as_full_download_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let seen = Mutex::new(Vec::new());
+    for partial in ["", "GET /file.bin HTTP/1.1\r\n"] {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.write_all(partial.as_bytes()).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        respond(stream, &|_, _| Reply::new("200 OK", vec![]), &seen).unwrap();
+    }
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 fn body(len: usize, seed: u32) -> Vec<u8> {
@@ -695,6 +713,7 @@ fn record(url: &str, status: TaskStatus, ftp_options: Option<FtpTaskOptions>) ->
         created_at: 0,
         completed_at: None,
         headers: Vec::new(),
+        browser_source: Default::default(),
         description: String::new(),
         speed_limit: 0,
         source_changed: false,

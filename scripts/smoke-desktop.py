@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import sqlite3
 import subprocess
@@ -61,7 +62,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
-        if path != "/payload.bin":
+        if path == "/rpc.bin":
+            if self.headers.get("X-Smoke") != "aria2" or self.headers.get("Referer") != "https://example.test/":
+                self.send_error(403)
+                return
+        elif path != "/payload.bin":
             self.send_error(404)
             return
         start, end = 0, len(PAYLOAD) - 1
@@ -90,13 +95,17 @@ def main():
     executable = args.executable.resolve(strict=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="desktop-smoke-", dir=args.output_dir.resolve()))
-    with socket.socket() as sock:
+    with socket.socket() as sock, socket.socket() as rpc_sock:
         sock.bind(("127.0.0.1", 0))
         bridge_port = sock.getsockname()[1]
+        rpc_sock.bind(("127.0.0.1", 0))
+        rpc_port = rpc_sock.getsockname()[1]
+    rpc_secret = secrets.token_hex(16)
     settings = {
         "default_dir": str(root / "downloads"), "clipboard_watch": "0", "auto_resume": "0",
         "bridge_mode": "silent", "bridge_port": str(bridge_port), "notify_complete": "0",
         "notify_failure": "0", "connections": "3",
+        "aria2_rpc_enabled": "1", "aria2_rpc_port": str(rpc_port), "aria2_rpc_secret": rpc_secret,
         "network_policy": json.dumps({"use_system_proxy": False}),
         "categories": json.dumps({"enabled": True, "rules": [{"name": "Smoke", "extensions": "bin", "domains": "", "directory": "Fixtures"}]}),
     }
@@ -130,11 +139,20 @@ def main():
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     base = f"http://127.0.0.1:{bridge_port}"
 
-    def request(path, body=None):
+    def request(path, body=None, *, token=None, endpoint=base):
         data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(base + path, data, {"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(endpoint + path, data, headers)
         with opener.open(req, timeout=2) as response:
             return json.load(response)
+
+    def rpc(method, *params, secret=rpc_secret):
+        body = {"jsonrpc": "2.0", "id": "smoke", "method": method, "params": [f"token:{secret}", *params]}
+        response = request("/jsonrpc", body, endpoint=f"http://127.0.0.1:{rpc_port}")
+        assert response["jsonrpc"] == "2.0" and response["id"] == "smoke", response
+        return response
 
     def control(*command, code=0):
         result = subprocess.run([str(cli), "--data-dir", str(root), *command], capture_output=True, text=True, timeout=10)
@@ -157,7 +175,29 @@ def main():
                         raise
                     time.sleep(0.1)
             assert ping["app"] == "swoop" and ping["media_handoff"] is True
-            response = request("/tasks", {"url": f"http://127.0.0.1:{fixture.server_port}/payload.bin"})
+            assert ping["protocol"] == 2 and ping["paired"] is False and "token" not in ping
+            fixture_base = f"http://127.0.0.1:{fixture.server_port}"
+            payload = {"url": fixture_base + "/payload.bin", "source_page": fixture_base + "/site.html",
+                       "filename": "browser.bin", "size": len(PAYLOAD),
+                       "await_user": True, "handoff_timeout_ms": 13000}
+            try:
+                request("/tasks", payload)
+            except urllib.error.HTTPError as error:
+                assert error.code == 401 and json.load(error)["code"] == "pairing_required"
+            else:
+                raise AssertionError("unpaired browser submission accepted")
+            with sqlite3.connect(database) as db:
+                token, = db.execute("SELECT value FROM settings WHERE key='bridge_pairing_token'").fetchone()
+            assert request("/ping", token=token)["paired"] is True
+            try:
+                request("/tasks", {**payload, "handoff_timeout_ms": 0}, token=token)
+            except urllib.error.HTTPError as error:
+                assert error.code == 409
+            else:
+                raise AssertionError("expired browser submission accepted")
+            with sqlite3.connect(database) as db:
+                assert db.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
+            response = request("/tasks", payload, token=token)
             task_id = response["id"]
             while True:
                 with sqlite3.connect(database) as db:
@@ -172,17 +212,25 @@ def main():
             path = Path(row[1]) / row[2]
             assert path.parent == root / "downloads" / "Fixtures", path
             assert path.read_bytes() == PAYLOAD
+            with sqlite3.connect(database) as db:
+                source, = db.execute("SELECT browser_source FROM tasks WHERE id=?", (task_id,)).fetchone()
+                assert json.loads(source) == {"source_page": payload["source_page"], "file_name": "browser.bin",
+                                              "size": len(PAYLOAD)}
             expected_tasks = 1
             if args.with_cli_actions:
                 control("--json", "--version")
                 control("pause", "0", code=2)
                 control("queue-stop", "1")
-                added = control("add", f"http://127.0.0.1:{fixture.server_port}/payload.bin", "--name", "CLI 文件 02.bin")
+                checksum = hashlib.sha256(PAYLOAD).hexdigest()
+                added = control("add", payload["url"], "--name", "CLI 文件 02.bin",
+                                "--sha256", f" {checksum[:32].upper()} {checksum[32:]} ")
                 cli_id = added["data"]["id"]
                 assert cli_id != task_id
                 state = control("status")["data"]
                 queued = next(task for task in state["tasks"] if task["id"] == cli_id)
                 assert queued["status"] == "queued", queued
+                with sqlite3.connect(database) as db:
+                    assert db.execute("SELECT sha256 FROM tasks WHERE id=?", (cli_id,)).fetchone() == (checksum,)
                 control("queue-start", "1")
                 while True:
                     with sqlite3.connect(database) as db:
@@ -231,7 +279,6 @@ def main():
                             raise TimeoutError(f"media stop did not finish: {state}")
                         time.sleep(0.05)
 
-                fixture_base = f"http://127.0.0.1:{fixture.server_port}"
                 media_path = root / "CLI 媒体.mp4"
                 media_added = control("media-add", fixture_base + "/pending.m3u8?token=never-output", "--output", str(media_path))
                 assert media_added["data"]["accepted"] is True
@@ -365,8 +412,29 @@ def main():
                 media_paused(job)
                 assert old.read_bytes() == b"original media bytes"
                 control("conflict-policy", "ask")
+            # A real JSON-RPC client, with a secret independent of browser pairing.
+            assert rpc("aria2.getVersion", secret=token)["error"]["message"] == "Unauthorized"
+            destination = root / "rpc"
+            destination.mkdir()
+            options = {"dir": str(destination), "out": "RPC 文件.bin", "header": ["X-Smoke: aria2"],
+                       "referer": "https://example.test/"}
+            gid = rpc("aria2.addUri", [fixture_base + "/rpc.bin"], options)["result"]
+            assert len(gid) == 16 and int(gid, 16) > 0
+            expected_tasks += 1
+            until = time.monotonic() + 15
+            while True:
+                state = rpc("aria2.tellStatus", gid)["result"]
+                if state["status"] == "complete":
+                    break
+                if state["status"] == "error" or time.monotonic() >= until:
+                    raise AssertionError(state)
+                time.sleep(0.05)
+            assert state["completedLength"] == state["totalLength"] == str(len(PAYLOAD))
+            rpc_path = destination / options["out"]
+            assert same_path(state["files"][0]["path"]) == same_path(rpc_path)
+            assert rpc_path.read_bytes() == PAYLOAD
             # Media handoff is a queued UI draft, never an HTTP manifest task.
-            accepted = request("/tasks", {"url": "https://media.example.test/master.m3u8", "media": "hls"})
+            accepted = request("/tasks", {"url": "https://media.example.test/master.m3u8", "media": "hls"}, token=token)
             assert accepted["id"] is None and accepted["file_name"] == "master.mp4"
             with sqlite3.connect(database) as db:
                 assert db.execute("SELECT count(*) FROM tasks").fetchone()[0] == expected_tasks
@@ -374,6 +442,7 @@ def main():
             report = {"result": "passed", "executable": str(executable), "isolated_data": str(root),
                       "bytes": len(PAYLOAD), "sha256": hashlib.sha256(PAYLOAD).hexdigest(),
                       "category_directory": str(path.parent), "media_handoff": True,
+                      "browser_pairing": True, "aria2_rpc": True, "cli_sha256": args.with_cli_actions,
                       "cli_actions": args.with_cli_actions, "scanner_fixture": args.with_cli_actions,
                       "media_cli_control": args.with_cli_actions, "grabber_cli_control": args.with_cli_actions,
                       "cli_settings_failure": args.with_cli_actions, "file_conflict_cli": args.with_cli_actions,

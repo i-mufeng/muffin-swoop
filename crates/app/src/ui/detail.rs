@@ -1,6 +1,8 @@
 //! 右侧详情面板：选中任务的速度曲线、基本信息和各连接区段。
 //! 点选列表行打开，× / Esc / 再点一次同一行收起，带滑入滑出动画。
 
+use std::path::{Path, PathBuf};
+
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Mesh, Pos2, Rect, RichText, Sense,
@@ -22,9 +24,46 @@ const LABEL_W: f32 = 64.0;
 
 enum DetailAction {
     Edit(TaskId),
+    Refresh(TaskId),
+    CancelRefresh(TaskId),
     Close,
     CopyLink(String),
     Reveal(TaskId),
+    RevealPath(PathBuf),
+}
+
+#[derive(Debug, PartialEq)]
+enum ChecksumResult<'a> {
+    Pending,
+    Verified,
+    /// `kept` 是覆盖/同步时另存的下载结果；普通下载不符时文件就在任务路径上。
+    Mismatch {
+        expected: &'a str,
+        actual: &'a str,
+        kept: Option<&'a Path>,
+    },
+}
+
+fn checksum_result<'a>(expected: Option<&'a str>, status: &'a TaskStatus) -> Option<ChecksumResult<'a>> {
+    let expected = expected?;
+    if *status == TaskStatus::Completed {
+        return Some(ChecksumResult::Verified);
+    }
+    if let TaskStatus::Failed(reason) = status
+        && let Some((actual, kept)) = format::checksum_mismatch(reason)
+    {
+        return Some(ChecksumResult::Mismatch { expected, actual, kept });
+    }
+    Some(ChecksumResult::Pending)
+}
+
+pub struct RefreshPrompt {
+    pub id: TaskId,
+    pub token: u64,
+    pub url: String,
+    pub filename: String,
+    pub size: u64,
+    pub deadline: std::time::Instant,
 }
 
 impl SwoopApp {
@@ -44,6 +83,7 @@ impl SwoopApp {
         };
         let history = crate::demo::speed_history(&t).unwrap_or_else(|| self.engine.speed_history(t.id));
 
+        let armed = t.status.is_expired_link() && self.bridge.refresh_armed(t.id);
         let p = self.palette;
         let mut open = self.selected.is_some();
         let mut action = None;
@@ -58,13 +98,24 @@ impl SwoopApp {
                 let edge = Rect::from_min_max(pos2(r.left() - 16.0, r.top() - 16.0), pos2(r.left() - 15.0, r.bottom()));
                 ui.painter().with_clip_rect(edge).vline(edge.left(), edge.y_range(), Stroke::new(1.0, p.border));
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    action = detail_contents(ui, &p, &t, &history);
+                    action = detail_contents(ui, &p, &t, &history, armed);
                     ui.add_space(16.0);
                 });
             });
 
         match action {
             Some(DetailAction::Edit(id)) => self.edit_task(id),
+            Some(DetailAction::Refresh(id)) => {
+                if self.bridge.port().is_none() {
+                    self.open_settings_integration(ui.ctx());
+                } else {
+                    match self.bridge.arm_refresh(id) {
+                        Ok(page) => ui.ctx().open_url(egui::OpenUrl::new_tab(page)),
+                        Err(error) => self.toasts.push_error(swoop_i18n::tr!("刷新地址失败"), error),
+                    }
+                }
+            }
+            Some(DetailAction::CancelRefresh(id)) => self.bridge.cancel_refresh(id),
             Some(DetailAction::Close) => self.selected = None,
             Some(DetailAction::CopyLink(url)) => self.copy_link(ui.ctx(), url),
             Some(DetailAction::Reveal(id)) => {
@@ -72,7 +123,64 @@ impl SwoopApp {
                     super::task_list::reveal_in_file_manager(&t.path);
                 }
             }
+            Some(DetailAction::RevealPath(path)) => super::task_list::reveal_in_file_manager(&path),
             None => {}
+        }
+    }
+
+    pub fn link_refresh_ui(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.refresh_prompts.front() else { return };
+        let remaining = prompt.deadline.saturating_duration_since(std::time::Instant::now());
+        let Some(task) = self
+            .tasks
+            .iter()
+            .find(|task| task.id == prompt.id && task.status.is_expired_link())
+            .filter(|_| !remaining.is_zero())
+        else {
+            self.bridge.respond_refresh(prompt.id, prompt.token, false);
+            self.refresh_prompts.pop_front();
+            return;
+        };
+        let p = self.palette;
+        let mut accept = false;
+        let mut close = false;
+        ctx.request_repaint_after(remaining.min(std::time::Duration::from_secs(1)));
+        let modal = super::dialog::modal(("link_refresh", prompt.token), &p).show(ctx, |ui| {
+            use super::dialog;
+            ui.set_width(480.0);
+            close = dialog::header(ui, &p, egui_phosphor::regular::LINK, swoop_i18n::tr!("确认刷新下载地址"), None);
+            dialog::body(ui, "link_refresh_body", |ui| {
+                dialog::group(ui, &p, None, |ui| {
+                    dialog::field_row(ui, &p, swoop_i18n::tr!("文件名"), LABEL_W, |ui| {
+                        ui.add(Label::new(RichText::new(&prompt.filename).strong().color(p.text)).truncate())
+                            .on_hover_text(&prompt.filename);
+                    });
+                    dialog::field_row(ui, &p, swoop_i18n::tr!("文件大小"), LABEL_W, |ui| {
+                        ui.label(format::bytes(prompt.size));
+                    });
+                    let urls = [(swoop_i18n::tr!("原地址"), &task.url), (swoop_i18n::tr!("新地址"), &prompt.url)];
+                    for (label, url) in urls {
+                        dialog::field_row(ui, &p, label, LABEL_W, |ui| {
+                            ui.add(Label::new(RichText::new(url).color(p.text)).truncate()).on_hover_text(url);
+                        });
+                    }
+                });
+            });
+            dialog::footer(ui, &p, |ui| {
+                accept = super::primary_button(ui, &p, swoop_i18n::tr!("更新并继续下载")).clicked()
+                    || dialog::enter_pressed(ui);
+                close |= super::ghost_button(ui, &p, swoop_i18n::tr!("取消")).clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let seconds = remaining.as_secs_f64().ceil() as u64;
+                    ui.label(
+                        RichText::new(swoop_i18n::trf!("{seconds} 秒后交回浏览器")).size(12.0).color(p.text_muted),
+                    );
+                });
+            });
+        });
+        if accept || close || modal.should_close() {
+            self.bridge.respond_refresh(prompt.id, prompt.token, accept);
+            self.refresh_prompts.pop_front();
         }
     }
 }
@@ -88,7 +196,7 @@ fn reveal_label() -> &'static str {
     }
 }
 
-fn detail_contents(ui: &mut Ui, p: &Palette, t: &TaskSnapshot, history: &[f64]) -> Option<DetailAction> {
+fn detail_contents(ui: &mut Ui, p: &Palette, t: &TaskSnapshot, history: &[f64], armed: bool) -> Option<DetailAction> {
     use egui_phosphor::regular as i;
     let mut action = None;
     ui.spacing_mut().item_spacing.y = 4.0;
@@ -116,7 +224,42 @@ fn detail_contents(ui: &mut Ui, p: &Palette, t: &TaskSnapshot, history: &[f64]) 
     let name = if t.file_name.is_empty() { swoop_i18n::tr!("正在获取文件信息…") } else { &t.file_name };
     wrapped_text(ui, name, FontId::proportional(15.0), p.text, 3);
     ui.add_space(6.0);
-    status_pill(ui, p, &t.status);
+    if t.status.is_expired_link() && (t.url.starts_with("https://") || t.url.starts_with("http://")) {
+        ui.horizontal_wrapped(|ui| {
+            status_pill(ui, p, &t.status);
+            if armed {
+                ui.label(RichText::new(swoop_i18n::tr!("等待浏览器下载")).color(p.text_muted));
+                if icon_button(ui, p, i::X, swoop_i18n::tr!("取消等待")).clicked() {
+                    action = Some(DetailAction::CancelRefresh(t.id));
+                }
+            } else if super::ghost_button(ui, p, swoop_i18n::tr!("从浏览器刷新地址")).clicked() {
+                action = Some(DetailAction::Refresh(t.id));
+            }
+        });
+    } else {
+        status_pill(ui, p, &t.status);
+    }
+    let checksum = checksum_result(t.sha256.as_deref(), &t.status);
+    if let Some(result) = &checksum {
+        ui.add_space(6.0);
+        let (label, color) = match result {
+            ChecksumResult::Verified => (swoop_i18n::tr!("校验通过"), p.success),
+            ChecksumResult::Pending => (swoop_i18n::tr!("待校验"), p.text_muted),
+            ChecksumResult::Mismatch { .. } => (swoop_i18n::tr!("校验不符"), p.danger),
+        };
+        info_row(ui, p, "SHA-256", RichText::new(label).color(color), None);
+        if let ChecksumResult::Mismatch { expected, actual, kept } = result {
+            let digest = |s: &str| RichText::new(s).monospace().size(12.0).color(p.text);
+            wrapped_info_row(ui, p, swoop_i18n::tr!("当前期望值"), digest(expected));
+            wrapped_info_row(ui, p, swoop_i18n::tr!("上次实际值"), digest(actual));
+            if let Some(kept) = kept {
+                let shown = RichText::new(format::tilde(kept)).size(12.5).color(p.accent);
+                if wrapped_link_row(ui, p, swoop_i18n::tr!("保留于"), shown, reveal_label()).clicked() {
+                    action = Some(DetailAction::RevealPath(kept.to_path_buf()));
+                }
+            }
+        }
+    }
     ui.add_space(14.0);
 
     speed_card(ui, p, t, history);
@@ -170,19 +313,15 @@ fn detail_contents(ui: &mut Ui, p: &Palette, t: &TaskSnapshot, history: &[f64]) 
     if let Some(at) = t.completed_at {
         info_row(ui, p, swoop_i18n::tr!("完成于"), text(format::ago(at)), None);
     }
-    if let TaskStatus::Failed(reason) = &t.status {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let (rect, _) = ui.allocate_exact_size(vec2(info_label_width(ui), 20.0), Sense::hover());
-            ui.painter_at(rect).text(
-                rect.left_center(),
-                Align2::LEFT_CENTER,
-                swoop_i18n::tr!("失败原因"),
-                FontId::proportional(12.5),
-                p.text_muted,
-            );
-            ui.add(Label::new(RichText::new(reason).size(12.5).color(p.danger)).wrap());
-        });
+    if let TaskStatus::Failed(reason) = &t.status
+        && !matches!(checksum, Some(ChecksumResult::Mismatch { .. }))
+    {
+        wrapped_info_row(
+            ui,
+            p,
+            swoop_i18n::tr!("失败原因"),
+            RichText::new(format::download_failure(reason)).size(12.5).color(p.danger),
+        );
     }
 
     // 区段：一行一段，动态分段后会比连接数多
@@ -268,6 +407,9 @@ fn info_label_width(ui: &Ui) -> f32 {
         swoop_i18n::tr!("剩余时间"),
         swoop_i18n::tr!("已下载"),
         swoop_i18n::tr!("失败原因"),
+        swoop_i18n::tr!("当前期望值"),
+        swoop_i18n::tr!("上次实际值"),
+        swoop_i18n::tr!("保留于"),
         swoop_i18n::tr!("连接"),
         swoop_i18n::tr!("完成于"),
     ]
@@ -277,6 +419,40 @@ fn info_label_width(ui: &Ui) -> f32 {
     })
     .fold(LABEL_W, f32::max)
     .min(ui.available_width() * 0.48)
+}
+
+fn wrapped_info_row(ui: &mut Ui, p: &Palette, label: &str, value: RichText) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(info_label_width(ui), 20.0), Sense::hover());
+        ui.painter_at(rect).text(
+            rect.left_center(),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.5),
+            p.text_muted,
+        );
+        ui.add(Label::new(value).wrap().selectable(true));
+    });
+}
+
+/// 可换行、整段可点的值，用于较长的路径
+fn wrapped_link_row(ui: &mut Ui, p: &Palette, label: &str, value: RichText, hint: &str) -> egui::Response {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(info_label_width(ui), 20.0), Sense::hover());
+        ui.painter_at(rect).text(
+            rect.left_center(),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.5),
+            p.text_muted,
+        );
+        ui.add(Label::new(value).wrap().sense(Sense::click()))
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(hint)
+    })
+    .inner
 }
 
 // ───────────────────────── 速度曲线 ─────────────────────────
@@ -499,6 +675,54 @@ fn segment_row(ui: &mut Ui, p: &Palette, idx: usize, seg: &SegmentSnapshot, colo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checksum_details_distinguish_pending_verified_and_ordinary_failure() {
+        let expected = "ab".repeat(32);
+        assert_eq!(checksum_result(None, &TaskStatus::Completed), None);
+        assert_eq!(checksum_result(Some(&expected), &TaskStatus::Completed), Some(ChecksumResult::Verified));
+        assert_eq!(checksum_result(Some(&expected), &TaskStatus::Paused), Some(ChecksumResult::Pending));
+        assert_eq!(
+            checksum_result(Some(&expected), &TaskStatus::Failed("HTTP 403".into())),
+            Some(ChecksumResult::Pending)
+        );
+    }
+
+    #[test]
+    fn checksum_details_recognize_only_the_engines_mismatch_reason() {
+        let expected = "ab".repeat(32);
+        let actual = "cd".repeat(32);
+        let reason = swoop_core::Error::ChecksumMismatch { expected: expected.clone(), actual: actual.clone() };
+        let status = TaskStatus::Failed(reason.to_string());
+        assert_eq!(
+            checksum_result(Some(&expected), &status),
+            Some(ChecksumResult::Mismatch { expected: &expected, actual: &actual, kept: None })
+        );
+        assert_eq!(checksum_result(None, &status), None);
+        let unrelated = TaskStatus::Failed(format!("HTTP error {actual}"));
+        assert_eq!(checksum_result(Some(&expected), &unrelated), Some(ChecksumResult::Pending));
+        let truncated = TaskStatus::Failed(reason.to_string().replace(&actual, &actual[..63]));
+        assert_eq!(checksum_result(Some(&expected), &truncated), Some(ChecksumResult::Pending));
+    }
+
+    #[test]
+    fn checksum_details_point_at_the_copy_kept_by_overwrite_or_sync() {
+        let expected = "ab".repeat(32);
+        let actual = "cd".repeat(32);
+        let kept = Path::new("/下载 目录/a.zip (1).sha256-mismatch");
+        let reason = swoop_core::Error::RetainedDownload {
+            mismatch: Box::new(swoop_core::Error::ChecksumMismatch {
+                expected: expected.clone(),
+                actual: actual.clone(),
+            }),
+            path: kept.to_path_buf(),
+        };
+        let status = TaskStatus::Failed(reason.to_string());
+        assert_eq!(
+            checksum_result(Some(&expected), &status),
+            Some(ChecksumResult::Mismatch { expected: &expected, actual: &actual, kept: Some(kept) })
+        );
+    }
 
     #[test]
     fn nice_axis_steps() {

@@ -11,18 +11,29 @@ import { join } from "node:path";
 function readVarint(buf, i) {
   let n = 0;
   let shift = 0;
-  for (;;) {
+  while (i < buf.length && shift < 32) {
     const b = buf[i++];
     n |= (b & 0x7f) << shift;
     shift += 7;
     if (!(b & 0x80)) return [n, i];
   }
+  throw new Error("CRX3 varint 损坏");
 }
-/** 取 bytes 字段：返回 [值, 下一个偏移]。 */
-function readField(buf, i) {
-  const [key, j] = readVarint(buf, i);
-  const [len, k] = readVarint(buf, j);
-  return [key >> 3, buf.subarray(k, k + len), k + len];
+
+/** 独立读取本打包器单签名 CRX3 的各层 protobuf，按字段号取值，不依赖写入顺序。 */
+function readFields(buf) {
+  const fields = new Map();
+  for (let i = 0; i < buf.length;) {
+    const [key, j] = readVarint(buf, i);
+    const [len, k] = readVarint(buf, j);
+    const num = key >>> 3;
+    if ((key & 7) !== 2 || !num || fields.has(num) || len < 0 || k + len > buf.length) {
+      throw new Error("CRX3 字段损坏");
+    }
+    fields.set(num, buf.subarray(k, k + len));
+    i = k + len;
+  }
+  return fields;
 }
 
 describe("buildCrx", () => {
@@ -31,7 +42,7 @@ describe("buildCrx", () => {
     mkdirSync(join(dir, "dist"));
     writeFileSync(join(dir, "dist", "manifest.json"), JSON.stringify({ manifest_version: 3, version: "0.0.1" }));
     const zip = zipDirectory(join(dir, "dist"));
-    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
     const pem = privateKey.export({ type: "pkcs8", format: "pem" });
     const { crx, id } = buildCrx(zip, pem);
     rmSync(dir, { recursive: true, force: true });
@@ -40,26 +51,28 @@ describe("buildCrx", () => {
     expect(crx.readUInt32LE(4)).toBe(3);
     const headerLen = crx.readUInt32LE(8);
     const header = crx.subarray(12, 12 + headerLen);
-    expect(crx.subarray(12 + headerLen)).toEqual(zip);
+    const archive = crx.subarray(12 + headerLen);
+    expect(archive).toEqual(zip);
 
-    // CrxFileHeader：field 1 = sha256_with_rsa，field 2 = signed_header_data
-    const [f1, sigSetRaw, off] = readField(header, 0);
-    expect(f1).toBe(1);
-    const [f2, signedData] = readField(header, off);
-    expect(f2).toBe(2);
+    // 字段号来自 https://chromium.googlesource.com/chromium/src/+/main/components/crx_file/crx3.proto
+    const fields = readFields(header);
+    expect([...fields.keys()].sort((a, b) => a - b)).toEqual([2, 10000]);
+    const proof = readFields(fields.get(2)); // sha256_with_rsa 直接包含 AsymmetricKeyProof
+    const pubRaw = proof.get(1);
+    const sig = proof.get(2);
+    expect(pubRaw).toEqual(publicKey.export({ type: "spki", format: "der" }));
 
-    // SignatureSet -> Signature { public_key, signature }
-    const [, sigRaw] = readField(sigSetRaw, 0);
-    const [, pubRaw, off2] = readField(sigRaw, 0);
-    const [, sig] = readField(sigRaw, off2);
+    // 同一公钥始终生成同一个扩展 ID：公钥 SHA-256 的前 16 字节，十六进制数字映射为 a–p。
+    const signedData = fields.get(10000);
+    const crxId = readFields(signedData).get(1);
+    const digest = createHash("sha256").update(pubRaw).digest().subarray(0, 16);
+    expect(crxId).toEqual(digest);
+    const expectedId = digest.toString("hex").replace(/./g, (digit) => "abcdefghijklmnop"[parseInt(digit, 16)]);
+    expect(id).toBe(expectedId);
+    expect(buildCrx(Buffer.from("another archive"), pem).id).toBe(expectedId);
 
-    // SignedData { crx_id }
-    const [, crxId] = readField(signedData, 0);
-    const pubDer = createPublicKey({ key: pubRaw, format: "der", type: "spki" }).export({ type: "spki", format: "der" });
-    expect([...createHash("sha256").update(pubDer).digest().subarray(0, 16)]).toEqual([...crxId]);
-    expect(id).toHaveLength(32);
-
-    // 重建签名输入并验签（与 crx3.cc 一致）
+    // 只用成品包里的数据重建签名输入并验签（与 Chromium 的 crx_verifier.cc 一致）。
+    const key = createPublicKey({ key: pubRaw, format: "der", type: "spki" });
     const toSign = Buffer.concat([
       Buffer.from("CRX3 SignedData\0", "binary"),
       (() => {
@@ -68,9 +81,11 @@ describe("buildCrx", () => {
         return b;
       })(),
       signedData,
-      zip,
+      archive,
     ]);
-    expect(verify("RSA-SHA256", toSign, createPublicKey({ key: pubDer, format: "der", type: "spki" }), sig)).toBe(true);
+    expect(verify("RSA-SHA256", toSign, key, sig)).toBe(true);
+    toSign[toSign.length - 1] ^= 1;
+    expect(verify("RSA-SHA256", toSign, key, sig)).toBe(false);
   });
 });
 

@@ -486,7 +486,9 @@ fn status_line(p: &Palette, t: &TaskSnapshot) -> (String, Color32) {
         TaskStatus::Completed => {
             format!("{} · {}", swoop_i18n::tr!("下载完成"), format::bytes(t.total.unwrap_or(t.downloaded)))
         }
-        TaskStatus::Failed(reason) => return (swoop_i18n::trf!("下载失败：{}", reason), p.danger),
+        TaskStatus::Failed(reason) => {
+            return (swoop_i18n::trf!("下载失败：{}", format::download_failure(reason)), p.danger);
+        }
     };
     (text, p.text_muted)
 }

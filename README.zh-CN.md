@@ -37,12 +37,14 @@ Swoop 是一个围绕多连接下载引擎构建的原生下载管理器。普�
 
 | 平台 | 包 |
 | --- | --- |
-| macOS（Apple Silicon） | `.dmg` / 签名更新 `.zip` |
-| Windows（x64 / ARM64） | 用户级 NSIS 安装包 |
+| macOS（Apple Silicon） | `macos-arm64` DMG 和 ZIP |
+| Windows x64 | `windows-x86_64` NSIS 安装包和 ZIP |
+| Windows ARM64 | `windows-arm64` NSIS 安装包和 ZIP |
 
 - 默认按当前用户安装，不强制写入系统目录；仅登记浏览器扩展等系统级操作会请求一次管理员授权（UAC）。
+- Release 页面上的每个安装包和 ZIP 都附有同名 `.sha256` 校验文件。
 - Windows 安装包已在 Windows 平台原生构建发布，暂无 Authenticode 签名，首次运行可能触发 SmartScreen；交互桌面验收项保留，详见 [验收说明](docs/desktop-validation.md)。
-- 内置**签名自动更新**（Ed25519），使用内置的官方更新源与公钥，设置里只有「自动更新」开关（默认关闭）；装在 Program Files 的按机器安装请用安装包覆盖升级。见 [更新说明](docs/updates.md)。
+- 内置**签名自动更新**（Ed25519），使用内置的官方更新源与公钥，设置里只有「自动更新」开关（默认关闭）；装在 Program Files 的按机器安装请用安装包覆盖升级。Microsoft Store 版通过商店更新。见 [更新说明](docs/updates.md)。
 - **只有媒体下载（HLS/DASH/MMS）需要 FFmpeg**，且不随应用分发：已安装的 FFmpeg 会被自动找到（程序目录、`PATH`、WinGet、scoop、Chocolatey、常见安装目录），也可手动选择。普通文件下载完全运行在 Swoop 自研引擎上。
 
 ## 功能
@@ -53,18 +55,23 @@ Swoop 是一个围绕多连接下载引擎构建的原生下载管理器。普�
 - **动态分段再平衡**——先完成的连接会从剩余最大的区段「窃取」一半继续下载，单个慢连接永远不会拖住整个文件。
 - **HTTP 断点续传**——按区段持续落盘进度；暂停、退出后从断点继续。续传前重新校验 ETag 与文件大小，远端文件变化则完整重下。
 - **安全的原地写入**——文件预分配，经 `.swoop` 临时文件写入；移除未完成任务自动清理部分数据。Windows 上下载完成的文件会标记为来自互联网（Mark-of-the-Web，可关闭）。
+- **完整性与容错**——可选 SHA-256 校验（不符则失败并保留文件）；开始前检查磁盘空间；服务器限流（429/503）时按 `Retry-After` 等待。
 - **FTP / FTPS** 与 HTTP 共用队列、限速、配额与同名处理；暂停和重试按 `REST` 续传，先校验大小、修改时间与 64 KiB 重叠字节，并跟随手动或系统代理。见 [FTP 说明](docs/ftp.md)。
 
 ### 媒体与站点
 
-- **流媒体录制**——HLS（含 AES-128）与无 DRM 的 DASH，可选清晰度、音轨与字幕（点播的 TTML/IMSC 文本字幕和 MP4 封装的 WebVTT 会转成 WebVTT）；带时长上限的直播录制；MMSH/MMST；经 FFmpeg 转封装为 MP4/MKV。校验过的分片会缓存复用。见 [媒体说明](crates/media/README.md)。
+- **流媒体录制**——HLS（含 AES-128）与无 DRM 的 DASH，可选清晰度、音轨与字幕（点播的 TTML/IMSC 文本字幕和 MP4 封装的 WebVTT 会转成 WebVTT）；带时长上限的直播录制；MMSH/MMST；经 FFmpeg 转封装为 MP4/MKV。配置缓存目录后，可复用校验过的分片。见 [媒体说明](crates/media/README.md)。
 - **站点抓取**——镜像 HTML/CSS/SVG 页面、媒体与字幕引用、懒加载图片；支持域名/深度/类型过滤、robots.txt（含 Crawl-delay）、可选的站点地图发现、预算限制与可恢复项目。动态页面可用隔离的 Chromium 实例渲染。见 [抓取说明](docs/grabber.md)。
 
 ### 浏览器集成
 
-- **Chromium 与 Firefox 扩展（MV3）**在浏览器下载面板弹出*之前*接管下载——Chromium 在文件名确定阶段介入，Swoop 无法接管或你在 Swoop 的确认对话框里取消时，下载交还给浏览器。见 [协议与安全](docs/browser-extension.md)。
+升级到 0.9.0 时，请同步更新桌面端和扩展。在桌面「设置 → 集成」复制配对令牌，粘贴到扩展设置并保存。每个浏览器配置文件各配对一次，重置令牌会撤销之前的配对。
+
+- **Chromium 与 Firefox 扩展（MV3）**会接管符合规则的下载。Chromium 在确定文件名时等待交接，Firefox 在下载开始后暂停下载并尝试交接。Swoop 无法接管或你在确认对话框里取消时，浏览器会继续下载。见 [协议与安全](docs/browser-extension.md)。
   Edge 用户可从 [Edge 加载项商店一键安装](https://microsoftedge.microsoft.com/addons/detail/swoop/ecoapkmgaijhekboiplkojnpefddffkh)；360 极速/安全、QQ 等国产 Chromium 浏览器可将 Releases 中的 `.crx` 拖入扩展管理页安装（360 安全浏览器用 `se://extensions/`，360 极速用 `chrome://myextensions/`）。
 - **被动媒体检测**记录页面上的音视频候选供你选择；不会自动开始下载。
+- **配对令牌**保护本机桥接；可按扩展名包含/排除接管，按住 Alt（macOS 为 Option）点击则交给浏览器；链接过期（403/410）的任务可从浏览器刷新地址继续。
+- **aria2 RPC 兼容接口**（默认关闭，仅 127.0.0.1）——网盘直链下载助手、Aria2 Explorer 等工具可直接投递任务。见 [aria2 RPC 说明](docs/aria2-rpc.md)。
 - 右键任意链接、图片、视频即可发送到 Swoop；扩展弹窗可列出当前页全部链接。
 
 ### 组织与控制
@@ -108,8 +115,13 @@ scripts/        打包、安装包与字体子集工具
 需要 **Rust 1.95+**（eframe/egui 0.36 的最低要求）。
 
 ```bash
-cargo run -p swoop-app              # 启动应用
-cargo test --workspace --locked     # 单元测试 + 本地 HTTP/FTP 端到端测试
+cargo run -p swoop-app --locked
+
+# 在虚拟环境中安装 FTP 测试依赖
+python3 -m venv target/ftp-fixture-venv
+export SWOOP_FTP_TEST_PYTHON="$PWD/target/ftp-fixture-venv/bin/python"
+"$SWOOP_FTP_TEST_PYTHON" -m pip install -r crates/ftp/tests/requirements.txt
+cargo test --workspace --all-targets --locked
 ```
 
 调试界面的常用开关（Windows 用 `set` 设置环境变量）：
@@ -138,7 +150,7 @@ npm run package     # 产出商店包 zip 到 target/packages/（附 .sha256）
 
 ## 配置
 
-所有设置保存在平台应用支持目录下按用户隔离的 SQLite 数据库（WAL）中；设置以事务方式成组保存，默认值与说明汇总见 [配置说明](docs/configuration.md)。常用项：
+桌面端默认在当前用户的应用数据目录下用 SQLite 数据库（WAL）保存设置和任务。可通过 `SWOOP_DATA_DIR` 指定其他目录。默认值与生效时间见[配置说明](docs/configuration.md)。
 
 | 设置 | 默认值 | 生效时机 |
 | --- | --- | --- |
@@ -154,10 +166,10 @@ npm run package     # 产出商店包 zip 到 target/packages/（附 .sha256）
 
 ## 隐私说明
 
-- 数据库只存放在你自己的用户目录下。
-- 浏览器交来的任务会把请求头（含 Cookie）以明文存入任务表——续传所必需——且仅限该本地数据库。
-- 系统通知只显示文件名；错误中的 URL 与请求头留在应用内。
-- 按站点凭据可以选择存放在系统凭据库中，而不是数据库里。
+- 请妥善保管数据目录。应用运行时，`.swoop-control/locator.json` 含本机控制端口和临时令牌。
+- 为支持续传和刷新地址，普通文件任务可能在本地数据库中明文保存请求头（含 Cookie）与来源页 URL。数据库还保存配对令牌和已设置的 RPC 密钥，详见[隐私说明](PRIVACY.md)。
+- 系统通知不显示错误详情。
+- 在站点或代理设置输入的密码可仅保留在内存中，也可保存到系统凭据库。数据库可能保留用户名和凭据引用。
 
 ## 参与贡献
 
@@ -165,7 +177,9 @@ npm run package     # 产出商店包 zip 到 target/packages/（附 .sha256）
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace --locked
+cargo test --workspace --all-targets --locked
+cargo test --workspace --doc --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cd extension && npm test && npm run typecheck
 ```
 

@@ -14,9 +14,7 @@
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
-  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
-  xmlns:virtualization="http://schemas.microsoft.com/appx/manifest/virtualization/windows10"
-  IgnorableNamespaces="uap rescap desktop desktop6 virtualization">
+  IgnorableNamespaces="uap rescap desktop">
   <Identity
     Name="__PACKAGE_NAME__"
     Publisher="__PUBLISHER__"
@@ -26,22 +24,6 @@
     <DisplayName>__DISPLAY_NAME__</DisplayName>
     <PublisherDisplayName>__PUBLISHER_DISPLAY_NAME__</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
-    <!-- Windows 10 fallback; Windows 11 uses only the narrow exclusions below.
-         Browsers outside the package must see extension registration and payloads. -->
-    <desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>
-    <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>
-    <virtualization:RegistryWriteVirtualization>
-      <virtualization:ExcludedKeys>
-        <virtualization:ExcludedKey>HKEY_CURRENT_USER\Software\Policies\Microsoft\Edge\ExtensionInstallForcelist</virtualization:ExcludedKey>
-        <virtualization:ExcludedKey>HKEY_CURRENT_USER\Software\Google\Chrome\Extensions</virtualization:ExcludedKey>
-        <virtualization:ExcludedKey>HKEY_CURRENT_USER\Software\Chromium\Extensions</virtualization:ExcludedKey>
-      </virtualization:ExcludedKeys>
-    </virtualization:RegistryWriteVirtualization>
-    <virtualization:FileSystemWriteVirtualization>
-      <virtualization:ExcludedDirectories>
-        <virtualization:ExcludedDirectory>$(KnownFolder:RoamingAppData)\com.muffin.swoop\extension</virtualization:ExcludedDirectory>
-      </virtualization:ExcludedDirectories>
-    </virtualization:FileSystemWriteVirtualization>
   </Properties>
   <Dependencies>
     <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.18362.0" MaxVersionTested="10.0.26100.0" />
@@ -69,8 +51,8 @@
       <Extensions>
         <desktop:Extension Category="windows.fullTrustProcess" Executable="swoop.exe" />
         <!-- Login startup for the packaged app (crates/app/src/startup.rs). A packaged process
-             cannot use the HKCU Run key: Windows 11 virtualizes the write and Windows 10 would
-             record a versioned WindowsApps path. Off until the user turns it on in Settings. -->
+             cannot use the HKCU Run key: the write is virtualized into the package, and the
+             recorded WindowsApps path is versioned anyway. Off until the user turns it on in Settings. -->
         <desktop:Extension Category="windows.startupTask" Executable="swoop.exe" EntryPoint="Windows.FullTrustApplication">
           <desktop:StartupTask TaskId="SwoopStartup" Enabled="false" DisplayName="__DISPLAY_NAME__" />
         </desktop:Extension>
@@ -80,6 +62,5 @@
   <Capabilities>
     <Capability Name="internetClient" />
     <rescap:Capability Name="runFullTrust" />
-    <rescap:Capability Name="unvirtualizedResources" />
   </Capabilities>
 </Package>

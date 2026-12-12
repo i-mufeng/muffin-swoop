@@ -23,7 +23,9 @@ use crate::queue::{MAIN_QUEUE_ID, QueueClock, QueueId, QueueRecord, SystemQueueC
 use crate::quota::{Quota, QuotaPolicy, QuotaSnapshot};
 use crate::segment::{SegmentMap, SegmentState};
 use crate::store::{Store, TaskRecord};
-use crate::task::{SegmentSnapshot, TaskId, TaskProperties, TaskSnapshot, TaskStatus};
+use crate::task::{
+    BrowserDownload, LinkRefreshTarget, SegmentSnapshot, TaskId, TaskProperties, TaskSnapshot, TaskStatus,
+};
 use crate::util::{open_resume_file, part_path, sanitize_file_name, write_at};
 use crate::{FileConflictPolicy, FtpCredentials, FtpTaskOptions};
 
@@ -179,6 +181,7 @@ struct TaskShared {
     /// 原样保留用于持久化；请求时用解析好的 `header_map`
     headers: Vec<(String, String)>,
     header_map: HeaderMap,
+    browser_source: Mutex<BrowserDownload>,
     description: Mutex<String>,
     /// 规范化后的期望 SHA-256（小写十六进制）
     sha256: Mutex<Option<String>>,
@@ -564,6 +567,7 @@ impl Engine {
                 id: rec.id,
                 url,
                 headers: rec.headers,
+                browser_source: Mutex::new(rec.browser_source),
                 header_map,
                 description: Mutex::new(rec.description),
                 sha256: Mutex::new(rec.sha256),
@@ -750,7 +754,7 @@ impl Engine {
     pub fn enqueue(&self, opts: AddOptions, queue: QueueId) -> Result<TaskId> {
         let url = parse_download_url(&opts.url)?;
         let ftp = is_ftp(&url).then(|| self.ftp_options_for_url(&url)).transpose()?;
-        self.enqueue_transport(opts, queue, ftp, None, None)
+        self.enqueue_transport(opts, queue, ftp, None, None, BrowserDownload::default())
     }
 
     /// 同 [`Engine::add`]，但带上刚用 [`Engine::probe_url`] 拿到的探测结果，
@@ -761,11 +765,27 @@ impl Engine {
 
     /// 同 [`Engine::add_probed`]，但加入指定队列（询问模式下用户在对话框里选的队列）。
     pub fn enqueue_probed(&self, opts: AddOptions, queue: QueueId, probe: ProbeInfo) -> Result<TaskId> {
+        self.enqueue_browser_download(opts, queue, BrowserDownload::default(), Some(probe))
+    }
+
+    /// 浏览器提供的文件信息用来识别失效任务；只有刚取得的探测结果才能用于实际下载。
+    pub fn enqueue_browser_download(
+        &self,
+        opts: AddOptions,
+        queue: QueueId,
+        mut source: BrowserDownload,
+        probe: Option<ProbeInfo>,
+    ) -> Result<TaskId> {
         let url = parse_download_url(&opts.url)?;
         if is_ftp(&url) {
             return self.enqueue(opts, queue);
         }
-        self.enqueue_transport(opts, queue, None, None, Some((Instant::now(), probe)))
+        source.source_page = source.source_page.as_deref().and_then(|page| refresh_page(page, false));
+        if let Some(info) = &probe {
+            source.file_name.get_or_insert_with(|| info.file_name.clone());
+            source.size = info.size.or(source.size);
+        }
+        self.enqueue_transport(opts, queue, None, None, probe.map(|info| (Instant::now(), info)), source)
     }
 
     /// FTP/FTPS 与普通下载共用队列。凭据只在本次会话内保留。
@@ -789,7 +809,7 @@ impl Engine {
             // 之后就无法与隐式默认端口 990 区分。
             opts.url = swoop_ftp::FtpRequest::new(&opts.url)?.with_tls(ftp.tls)?.connection_url();
         }
-        self.enqueue_transport(opts, queue, Some(ftp), credentials, None)
+        self.enqueue_transport(opts, queue, Some(ftp), credentials, None, BrowserDownload::default())
     }
 
     fn enqueue_transport(
@@ -799,6 +819,7 @@ impl Engine {
         mut ftp_options: Option<FtpTaskOptions>,
         ftp_credentials: Option<FtpCredentials>,
         prefetched_probe: Option<(Instant, ProbeInfo)>,
+        browser_source: BrowserDownload,
     ) -> Result<TaskId> {
         let url = parse_download_url(&opts.url)?;
         if let Some(ftp) = &mut ftp_options {
@@ -842,6 +863,7 @@ impl Engine {
                     created_at: unix_secs(created_at),
                     completed_at: None,
                     headers: opts.headers.clone(),
+                    browser_source: browser_source.clone(),
                     description: String::new(),
                     sha256: sha256.clone(),
                     speed_limit: 0,
@@ -860,6 +882,7 @@ impl Engine {
             id,
             url,
             headers: opts.headers,
+            browser_source: Mutex::new(browser_source),
             header_map,
             description: Mutex::new(String::new()),
             sha256: Mutex::new(sha256),
@@ -1059,13 +1082,48 @@ impl Engine {
     /// 仅等待或暂停/失败且旧运行完全退出的任务可换地址。改变 URL 默认移除所有旧请求头。
     /// 已有片段需在下次探测时通过强 ETag + 已知文件大小核验，否则从零开始。
     pub fn update_task_url(&self, id: TaskId, url: &str, headers: Option<Vec<(String, String)>>) -> Result<()> {
+        self.change_task_url(id, url, headers, None)
+    }
+
+    pub fn link_refresh_target(&self, id: TaskId) -> Option<LinkRefreshTarget> {
+        let tasks = self.inner.tasks.lock().unwrap();
+        link_refresh_target(&tasks.get(&id)?.shared)
+    }
+
+    /// 在同一任务锁内检查用户确认的失败版本、替换全部请求头并重新排队。
+    pub fn refresh_task_url(
+        &self,
+        target: &LinkRefreshTarget,
+        url: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<()> {
+        self.change_task_url(target.id, url, Some(headers), Some(target))
+    }
+
+    fn change_task_url(
+        &self,
+        id: TaskId,
+        url: &str,
+        headers: Option<Vec<(String, String)>>,
+        refresh: Option<&LinkRefreshTarget>,
+    ) -> Result<()> {
         let port_written = ftp::default_port_written(url);
         let url = parse_download_url(url)?;
         let mut tasks = self.inner.tasks.lock().unwrap();
         let entry = tasks.get_mut(&id).ok_or(Error::TaskNotFound)?;
-        let status = entry.shared.status();
+        let state = entry.shared.status.lock().unwrap();
+        let generation = state.generation + 1;
+        let mut status = state.status.clone();
+        drop(state);
         if entry.running || !matches!(status, TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Failed(_)) {
             return Err(Error::InvalidTaskUpdate("请先暂停任务并等待运行结束，再修改地址".into()));
+        }
+        if let Some(target) = refresh {
+            self.require_admission()?;
+            if is_ftp(&url) || link_refresh_target(&entry.shared).as_ref() != Some(target) {
+                return Err(Error::InvalidTaskUpdate("下载任务已变化，请重新选择刷新地址".into()));
+            }
+            status = TaskStatus::Queued;
         }
         let changed = entry.shared.url != url;
         let headers = headers.unwrap_or_else(|| if changed { Vec::new() } else { entry.shared.headers.clone() });
@@ -1097,8 +1155,33 @@ impl Engine {
         };
         let credentials = if changed { None } else { entry.shared.ftp_credentials.lock().unwrap().clone() };
         // 即使 URL 未变，新的认证/协商头也可能选择另一份实体。
-        rec.source_changed |= changed || entry.shared.headers != headers;
-        if let Some(store) = &self.inner.store {
+        let request_changed = changed || entry.shared.headers != headers;
+        rec.source_changed |= refresh.is_some() || request_changed;
+        if let Some(target) = refresh {
+            rec.browser_source = BrowserDownload {
+                source_page: target.referrer.clone(),
+                file_name: Some(target.file_name.clone()),
+                size: target.size,
+            };
+        } else if request_changed {
+            rec.browser_source = BrowserDownload::default();
+            if status.is_expired_link() {
+                status = TaskStatus::Paused;
+            }
+        }
+        rec.status = status.clone();
+        if refresh.is_some() {
+            let mut queues = self.inner.queues.lock().unwrap();
+            let rejoin_main = !queues.values().any(|q| q.task_ids.contains(&id));
+            let main = queues.get_mut(&MAIN_QUEUE_ID).ok_or(Error::QueueNotFound)?;
+            if let Some(store) = &self.inner.store {
+                store.save_refreshed_task(&rec)?;
+            }
+            if rejoin_main {
+                main.task_ids.push(id);
+            }
+            entry.connections = self.connections();
+        } else if let Some(store) = &self.inner.store {
             store.save_task(&rec)?;
         }
         let history = entry.shared.history.lock().unwrap().clone();
@@ -1107,6 +1190,7 @@ impl Engine {
             url,
             headers,
             header_map,
+            browser_source: Mutex::new(rec.browser_source),
             description: Mutex::new(rec.description),
             sha256: Mutex::new(rec.sha256),
             limiter: entry.shared.limiter.clone(),
@@ -1124,7 +1208,7 @@ impl Engine {
             part_file: AtomicBool::new(rec.part_file),
             discard: AtomicBool::new(false),
             user_named: rec.user_named,
-            status: Mutex::new(RunStatus { status, generation: 0 }),
+            status: Mutex::new(RunStatus { status, generation }),
             run_lock: tokio::sync::Mutex::new(()),
             total: AtomicU64::new(rec.total.unwrap_or(0)),
             downloaded: AtomicU64::new(rec.downloaded),
@@ -1140,6 +1224,9 @@ impl Engine {
             history: Mutex::new(history),
         });
         let _ = self.inner.events.send(Event::Changed(id));
+        if refresh.is_some() {
+            self.inner.queue_wake.notify_one();
+        }
         Ok(())
     }
 
@@ -1166,6 +1253,48 @@ impl Engine {
         let tasks = self.inner.tasks.lock().unwrap();
         tasks.values().map(|e| e.shared.speed()).sum()
     }
+}
+
+fn refresh_page(value: &str, legacy_referer: bool) -> Option<String> {
+    let mut url = Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    url.set_fragment(None);
+    // 跨站 Referer 经常只剩 origin，无法从中还原实际页面。
+    if legacy_referer && url.path() == "/" && url.query().is_none() {
+        return None;
+    }
+    Some(url.into())
+}
+
+fn link_refresh_target(shared: &TaskShared) -> Option<LinkRefreshTarget> {
+    let state = shared.status.lock().unwrap();
+    if is_ftp(&shared.url) || !state.status.is_expired_link() {
+        return None;
+    }
+    let generation = state.generation;
+    drop(state);
+    let source = shared.browser_source.lock().unwrap();
+    let referrer = source
+        .source_page
+        .clone()
+        .or_else(|| refresh_page(shared.header_map.get(header::REFERER)?.to_str().ok()?, true));
+    // 旧库只有本地文件名和已下载实体的大小。手动换源后不能再以它们代表新地址。
+    let same_source = !shared.source_changed.load(Ordering::Relaxed);
+    let file_name = source
+        .file_name
+        .clone()
+        .or_else(|| same_source.then(|| shared.file_name.lock().unwrap().clone()))
+        .unwrap_or_default();
+    Some(LinkRefreshTarget {
+        id: shared.id,
+        generation,
+        url: shared.url.to_string(),
+        file_name,
+        size: source.size.or_else(|| shared.total().filter(|_| same_source)),
+        referrer,
+    })
 }
 
 fn is_ftp(url: &Url) -> bool {
@@ -1232,6 +1361,7 @@ fn record_of(s: &TaskShared) -> TaskRecord {
         created_at: unix_secs(s.created_at),
         completed_at: completed_at.map(unix_secs),
         headers: s.headers.clone(),
+        browser_source: s.browser_source.lock().unwrap().clone(),
         description: s.description.lock().unwrap().clone(),
         sha256: s.sha256.lock().unwrap().clone(),
         speed_limit: s.limiter.rate(),
@@ -1306,10 +1436,14 @@ async fn probe_task(network: &RunNetwork, shared: &TaskShared, cancel: &Cancella
         ftp.probe_with_retry(&network.policy, cancel).await
     } else {
         let prefetched = shared.prefetched_probe.lock().unwrap().take();
-        match prefetched {
-            Some((at, info)) if at.elapsed() < PREFETCHED_PROBE_TTL => Ok(info),
-            _ => probe_with_retry(network, &shared.url, &shared.header_map, cancel).await,
-        }
+        let info = match prefetched {
+            Some((at, info)) if at.elapsed() < PREFETCHED_PROBE_TTL => info,
+            _ => probe_with_retry(network, &shared.url, &shared.header_map, cancel).await?,
+        };
+        let mut source = shared.browser_source.lock().unwrap();
+        source.file_name.get_or_insert_with(|| info.file_name.clone());
+        source.size = info.size.or(source.size);
+        Ok(info)
     }
 }
 
@@ -1358,6 +1492,7 @@ fn spawn_run(inner: Arc<Inner>, shared: Arc<TaskShared>, cancel: CancellationTok
             Err(e) => {
                 // run_lock 保证这里清理的还是旧运行的区段，新运行尚未创建 worker。
                 shared.segments.lock().unwrap().reset_active();
+                // 校验不符另存的副本位置也写进快照，详情面板据此指出保留文件，重启后仍在。
                 let failed = shared.set_run_status(generation, TaskStatus::Failed(e.to_string()));
                 persist(&inner, &shared);
                 if failed {
@@ -1474,7 +1609,7 @@ async fn run_task(
             let changed_source_unverified = shared.source_changed.load(Ordering::Relaxed)
                 && !(info.size.is_some()
                     && shared.total() == info.size
-                    && matches!((&old_etag, &entity_tag), (Some(old), Some(new)) if old == new && old.starts_with('"') && old.ends_with('"')));
+                    && matches!((&old_etag, &entity_tag), (Some(old), Some(new)) if old == new && crate::sync::strong_etag(old)));
             if etag_changed || size_changed || changed_source_unverified {
                 tracing::info!(task = id.0, "远端文件已变化，从头下载");
                 *map = SegmentMap::default();

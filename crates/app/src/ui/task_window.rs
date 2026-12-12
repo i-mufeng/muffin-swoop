@@ -183,7 +183,8 @@ fn task_contents(
         }
         TaskStatus::Failed(reason) => {
             row(ui, swoop_i18n::tr!("已下载"), size);
-            ui.add(Label::new(RichText::new(reason).size(12.5).color(p.danger)).truncate()).on_hover_text(reason);
+            let reason = format::download_failure(reason);
+            ui.add(Label::new(RichText::new(&reason).size(12.5).color(p.danger)).truncate()).on_hover_text(reason);
         }
         _ => {
             row(ui, swoop_i18n::tr!("已下载"), size);
