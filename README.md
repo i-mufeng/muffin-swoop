@@ -4,7 +4,7 @@
 
 <h1 align="center">Swoop</h1>
 
-<p align="center"><strong>A fast, efficient, and lightweight download manager — written in Rust.</strong></p>
+<p align="center"><strong>A native download manager for Windows and macOS, built with Rust and egui.</strong></p>
 
 <p align="center">
   English · <a href="README.zh-CN.md">简体中文</a>
@@ -19,40 +19,47 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/i-mufeng/muffin-swoop/releases/latest"><strong>Download</strong></a> ·
-  <a href="#features"><strong>Features</strong></a> ·
-  <a href="#development"><strong>Development</strong></a> ·
-  <a href="docs/"><strong>Docs</strong></a>
+  <a href="https://swoop.muffin.xin/">Website</a> ·
+  <a href="#download"><strong>Download</strong></a> ·
+  <a href="#features">Features</a> ·
+  <a href="#development">Build from source</a> ·
+  <a href="https://github.com/i-mufeng/muffin-swoop/issues">Report an issue</a>
 </p>
 
-<p align="center">
-  <img src="assets/screenshots/home-dark.png" alt="Swoop main window — dark theme, English UI">
-</p>
-
-Swoop is a native download manager built around a multi-connection download engine. It downloads ordinary files with no extra runtime, takes over downloads from your browser, records streams, and mirrors whole sites — all in one small, fast binary.
+Pause a large download and resume it after restarting Swoop when the server supports byte ranges. Schedule a batch for later, limit its speed, or watch individual segments in the desktop app. Paste a link to get started. Ordinary downloads need no browser extension or extra runtime.
 
 ## Download
 
-Grab the latest build from [GitHub Releases](https://github.com/i-mufeng/muffin-swoop/releases/latest):
+| Platform | [v0.8.2 desktop builds](https://github.com/i-mufeng/muffin-swoop/releases/tag/v0.8.2) | Installation notes |
+| --- | --- | --- |
+| Windows x64 | [ZIP](https://github.com/i-mufeng/muffin-swoop/releases/download/v0.8.2/Swoop-0.8.2-windows-x86_64-release.zip) · [Installer](https://github.com/i-mufeng/muffin-swoop/releases/download/v0.8.2/Swoop-0.8.2-windows-x86_64-release-setup.exe) | The installer [attempts to register browser extensions](https://github.com/i-mufeng/muffin-swoop/blob/v0.8.2/scripts/windows-installer/installer.nsi#L598-L606) and may request administrator access. Choose the ZIP to skip the installer. |
+| macOS on Apple Silicon | [DMG](https://github.com/i-mufeng/muffin-swoop/releases/download/v0.8.2/Swoop-0.8.2-macos-arm64-release.dmg) · [ZIP](https://github.com/i-mufeng/muffin-swoop/releases/download/v0.8.2/Swoop-0.8.2-macos-arm64-release.zip) | Requires an Apple Silicon Mac. |
 
-| Platform | Package |
-| --- | --- |
-| macOS (Apple Silicon) | `macos-arm64` DMG and ZIP |
-| Windows x64 | `windows-x86_64` NSIS installer and ZIP |
-| Windows ARM64 | `windows-arm64` NSIS installer and ZIP |
+The Windows installer lacks Authenticode signing. The Mac builds lack Developer ID signing and notarization. See [release notes, extensions and SHA-256 checksums](https://github.com/i-mufeng/muffin-swoop/releases/tag/v0.8.2) or [check for a newer release](https://github.com/i-mufeng/muffin-swoop/releases/latest). Media downloads require a separate installation of FFmpeg.
 
-- Installs per user by default — no system directories required; a single UAC prompt is only used for system-level steps such as registering the browser extension.
-- Every installer and ZIP on the release page has a matching `.sha256` checksum file.
-- Windows packages are built natively on Windows and published with the release; they are not Authenticode-signed yet, so SmartScreen may warn on first run. Interactive desktop validation items remain open; see [desktop validation](docs/desktop-validation.md).
-- **Signed auto-update** (Ed25519) from the built-in official feed and public key; the only setting is the automatic check (off by default). For per-machine installs under Program Files, use the installer. The Microsoft Store edition uses Store updates. See [updates](docs/updates.md).
-- **FFmpeg is only needed for media downloads** (HLS/DASH/MMS) and is not bundled; an installed copy is found automatically (next to Swoop, `PATH`, WinGet, scoop, Chocolatey, common install folders) or can be picked by hand. Ordinary file downloads run entirely on Swoop's own engine.
+<p align="center">
+  <img src="website/public/shots/home-dark-en.png" alt="Swoop with sample downloads, individual progress bars and a speed graph">
+  <br><sub>Sample tasks · <a href="website/public/shots/home-light-en.png">Light theme</a></sub>
+</p>
+
+### What happens when you choose Overwrite?
+
+Swoop stages the new download in the same directory. Pause the transfer and the original is still readable. Before replacing it, Swoop checks that the download succeeded and the original is unchanged. If you edit the file during the download, Swoop preserves your edit and stops the replacement.
+
+Try this with a disposable file in an empty folder. Add a download with the same name, choose **Overwrite** for this task, then pause and inspect the original before continuing. See the [implementation notes](https://github.com/i-mufeng/muffin-swoop/blob/v0.8.2/docs/file-conflicts.md) and [reproducible tests](https://github.com/i-mufeng/muffin-swoop/blob/v0.8.2/crates/core/tests/local_server.rs#L1457-L1577).
 
 ## Features
+
+> **Version guide** · The sections below describe the development branch. For the released app, see the [v0.8.2 guide](https://github.com/i-mufeng/muffin-swoop/blob/v0.8.2/README.md). Windows ARM64 builds, browser-based link refresh, extension pairing, local aria2 RPC and expected SHA-256 checks are part of [0.9.0 development](https://github.com/i-mufeng/muffin-swoop/blob/main/docs/releases/v0.9.0.md).
+
+### Updates
+
+- **Signed auto-update** (Ed25519) from the built-in official feed and public key; the only setting is the automatic check (off by default). For per-machine installs under Program Files, use the installer. The Microsoft Store edition uses Store updates. See [updates](docs/updates.md).
 
 ### Download engine
 
 - **Multi-connection segmented downloads** — 8 connections by default, adjustable from 1 to 32 per task.
-- **Dynamic segment rebalancing** — a connection that finishes early steals half of the largest remaining segment, so a single slow connection never holds the whole file hostage.
+- **Dynamic segment rebalancing** — an idle worker can split the largest remaining range in half when both parts are large enough.
 - **Resumable HTTP downloads** — per-segment progress is persisted continuously; pause, quit, and continue from the exact byte. Before resuming, Swoop re-validates ETag and file size and restarts cleanly if the remote file changed.
 - **Safe in-place writes** — files are pre-allocated and written through `.swoop` temporary files; removing an unfinished task cleans up its partial data. On Windows, finished downloads are marked as coming from the internet (Mark-of-the-Web, can be turned off).
 - **Integrity & resilience** — optional SHA-256 verification (a mismatch fails the task and keeps the file); free disk space is checked before starting; `Retry-After` is honoured when a server throttles with 429/503.

@@ -4,7 +4,7 @@
 
 <h1 align="center">Swoop</h1>
 
-<p align="center"><strong>快速、高效、轻量的下载管理器——用 Rust 编写。</strong></p>
+<p align="center"><strong>用 Rust 和 egui 编写的 Windows 与 macOS 原生下载管理器。</strong></p>
 
 <p align="center">
   <a href="README.md">English</a> · 简体中文
@@ -19,40 +19,47 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/i-mufeng/muffin-swoop/releases/latest"><strong>下载</strong></a> ·
-  <a href="#功能"><strong>功能</strong></a> ·
-  <a href="#开发"><strong>开发</strong></a> ·
-  <a href="docs/"><strong>文档</strong></a>
+  <a href="https://swoop.muffin.xin/">官网</a> ·
+  <a href="#下载"><strong>下载</strong></a> ·
+  <a href="#功能">功能</a> ·
+  <a href="#开发">从源码构建</a> ·
+  <a href="https://github.com/i-mufeng/muffin-swoop/issues">反馈问题</a>
 </p>
 
-<p align="center">
-  <img src="assets/screenshots/home-dark.png" alt="Swoop 主界面——深色主题，英文界面">
-</p>
-
-Swoop 是一个围绕多连接下载引擎构建的原生下载管理器。普通文件下载不需要任何额外运行时，它还能接管浏览器下载、录制流媒体、镜像整个站点——全部集成在一个小巧快速的二进制文件里。
+下载大文件时可以先暂停，重启 Swoop 后在服务器支持分段请求的情况下继续下载。你也可以把一批任务排到夜间，设置限速，查看每个分段的实时进度。普通文件粘贴链接就能下载，无需浏览器扩展或额外运行时。
 
 ## 下载
 
-从 [GitHub Releases](https://github.com/i-mufeng/muffin-swoop/releases/latest) 获取最新构建：
+| 平台 | [v0.8.2 桌面版](https://github.com/i-mufeng/muffin-swoop/releases/tag/v0.8.2) | 安装说明 |
+| --- | --- | --- |
+| Windows x64 | [ZIP 压缩包](https://github.com/i-mufeng/muffin-swoop/releases/download/v0.8.2/Swoop-0.8.2-windows-x86_64-release.zip) · [安装程序](https://github.com/i-mufeng/muffin-swoop/releases/download/v0.8.2/Swoop-0.8.2-windows-x86_64-release-setup.exe) | 安装程序会[尝试登记浏览器扩展](https://github.com/i-mufeng/muffin-swoop/blob/v0.8.2/scripts/windows-installer/installer.nsi#L598-L606)，可能请求管理员权限。想跳过安装流程可选 ZIP。 |
+| macOS（Apple Silicon） | [DMG](https://github.com/i-mufeng/muffin-swoop/releases/download/v0.8.2/Swoop-0.8.2-macos-arm64-release.dmg) · [ZIP 压缩包](https://github.com/i-mufeng/muffin-swoop/releases/download/v0.8.2/Swoop-0.8.2-macos-arm64-release.zip) | 适用于搭载 Apple 芯片的 Mac。 |
 
-| 平台 | 包 |
-| --- | --- |
-| macOS（Apple Silicon） | `macos-arm64` DMG 和 ZIP |
-| Windows x64 | `windows-x86_64` NSIS 安装包和 ZIP |
-| Windows ARM64 | `windows-arm64` NSIS 安装包和 ZIP |
+Windows 安装程序尚未进行 Authenticode 签名，Mac 构建尚未进行 Developer ID 签名和公证。可查看[发布说明、扩展和 SHA-256 校验文件](https://github.com/i-mufeng/muffin-swoop/releases/tag/v0.8.2)或[检查新版](https://github.com/i-mufeng/muffin-swoop/releases/latest)。媒体下载需要另行安装 FFmpeg。
 
-- 默认按当前用户安装，不强制写入系统目录；仅登记浏览器扩展等系统级操作会请求一次管理员授权（UAC）。
-- Release 页面上的每个安装包和 ZIP 都附有同名 `.sha256` 校验文件。
-- Windows 安装包已在 Windows 平台原生构建发布，暂无 Authenticode 签名，首次运行可能触发 SmartScreen；交互桌面验收项保留，详见 [验收说明](docs/desktop-validation.md)。
-- 内置**签名自动更新**（Ed25519），使用内置的官方更新源与公钥，设置里只有「自动更新」开关（默认关闭）；装在 Program Files 的按机器安装请用安装包覆盖升级。Microsoft Store 版通过商店更新。见 [更新说明](docs/updates.md)。
-- **只有媒体下载（HLS/DASH/MMS）需要 FFmpeg**，且不随应用分发：已安装的 FFmpeg 会被自动找到（程序目录、`PATH`、WinGet、scoop、Chocolatey、常见安装目录），也可手动选择。普通文件下载完全运行在 Swoop 自研引擎上。
+<p align="center">
+  <img src="website/public/shots/home-dark-zh.png" alt="Swoop 中文界面，展示示例下载任务、分段进度和速度曲线">
+  <br><sub>演示数据 · <a href="website/public/shots/home-light-zh.png">查看浅色主题</a></sub>
+</p>
+
+### 选了覆盖，旧文件什么时候会被替换？
+
+Swoop 先把新文件下载到同一目录的暂存位置。中途暂停时，旧文件仍然可读。只有下载成功、确认原件未变后，程序才会替换它。如果你在下载期间编辑了旧文件，程序会保留改动，停止替换。
+
+可以在空目录放一个可丢弃的样例文件，添加同名下载，仅对本次任务选择**覆盖**。暂停后检查旧文件，再继续下载。参见[同名处理说明](https://github.com/i-mufeng/muffin-swoop/blob/v0.8.2/docs/file-conflicts.md)和[可复现的测试](https://github.com/i-mufeng/muffin-swoop/blob/v0.8.2/crates/core/tests/local_server.rs#L1457-L1577)。
 
 ## 功能
+
+> **版本说明** · 下文介绍开发分支。使用已发布的客户端请参考 [v0.8.2 指南](https://github.com/i-mufeng/muffin-swoop/blob/v0.8.2/README.zh-CN.md)。Windows ARM64 构建、从浏览器刷新过期链接、扩展配对、本机 aria2 RPC 和自填 SHA-256 校验值属于 [0.9.0 开发内容](https://github.com/i-mufeng/muffin-swoop/blob/main/docs/releases/v0.9.0.md)。
+
+### 版本更新
+
+- 内置**签名自动更新**（Ed25519），使用内置的官方更新源与公钥，设置里只有「自动更新」开关（默认关闭）；装在 Program Files 的按机器安装请用安装包覆盖升级。Microsoft Store 版通过商店更新。见 [更新说明](docs/updates.md)。
 
 ### 下载引擎
 
 - **多连接分段下载**——默认 8 连接，每任务可调 1–32。
-- **动态分段再平衡**——先完成的连接会从剩余最大的区段「窃取」一半继续下载，单个慢连接永远不会拖住整个文件。
+- **动态分段再平衡**——空闲连接可以分担剩余字节最多的区段，拆分后的两段都要达到最小长度。
 - **HTTP 断点续传**——按区段持续落盘进度；暂停、退出后从断点继续。续传前重新校验 ETag 与文件大小，远端文件变化则完整重下。
 - **安全的原地写入**——文件预分配，经 `.swoop` 临时文件写入；移除未完成任务自动清理部分数据。Windows 上下载完成的文件会标记为来自互联网（Mark-of-the-Web，可关闭）。
 - **完整性与容错**——可选 SHA-256 校验（不符则失败并保留文件）；开始前检查磁盘空间；服务器限流（429/503）时按 `Retry-After` 等待。
