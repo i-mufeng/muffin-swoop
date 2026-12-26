@@ -103,6 +103,8 @@ def main():
     rpc_secret = secrets.token_hex(16)
     settings = {
         "default_dir": str(root / "downloads"), "clipboard_watch": "0", "auto_resume": "0",
+        # Skip first-run Edge registration. This test uses its own HTTP client.
+        "browser_welcome_seen_v1": "true",
         "bridge_mode": "silent", "bridge_port": str(bridge_port), "notify_complete": "0",
         "notify_failure": "0", "connections": "3",
         "aria2_rpc_enabled": "1", "aria2_rpc_port": str(rpc_port), "aria2_rpc_secret": rpc_secret,
@@ -139,11 +141,9 @@ def main():
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     base = f"http://127.0.0.1:{bridge_port}"
 
-    def request(path, body=None, *, token=None, endpoint=base):
+    def request(path, body=None, *, endpoint=base):
         data = None if body is None else json.dumps(body).encode()
         headers = {"Content-Type": "application/json"}
-        if token is not None:
-            headers["Authorization"] = f"Bearer {token}"
         req = urllib.request.Request(endpoint + path, data, headers)
         with opener.open(req, timeout=2) as response:
             return json.load(response)
@@ -175,29 +175,22 @@ def main():
                         raise
                     time.sleep(0.1)
             assert ping["app"] == "swoop" and ping["media_handoff"] is True
-            assert ping["protocol"] == 2 and ping["paired"] is False and "token" not in ping
+            assert ping["protocol"] == 2 and "paired" not in ping and "token" not in ping
+            assert request("/refresh") == {"candidates": []}
             fixture_base = f"http://127.0.0.1:{fixture.server_port}"
             payload = {"url": fixture_base + "/payload.bin", "source_page": fixture_base + "/site.html",
                        "filename": "browser.bin", "size": len(PAYLOAD),
                        "await_user": True, "handoff_timeout_ms": 13000}
             try:
-                request("/tasks", payload)
-            except urllib.error.HTTPError as error:
-                assert error.code == 401 and json.load(error)["code"] == "pairing_required"
-            else:
-                raise AssertionError("unpaired browser submission accepted")
-            with sqlite3.connect(database) as db:
-                token, = db.execute("SELECT value FROM settings WHERE key='bridge_pairing_token'").fetchone()
-            assert request("/ping", token=token)["paired"] is True
-            try:
-                request("/tasks", {**payload, "handoff_timeout_ms": 0}, token=token)
+                request("/tasks", {**payload, "handoff_timeout_ms": 0})
             except urllib.error.HTTPError as error:
                 assert error.code == 409
             else:
                 raise AssertionError("expired browser submission accepted")
             with sqlite3.connect(database) as db:
                 assert db.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
-            response = request("/tasks", payload, token=token)
+                assert db.execute("SELECT 1 FROM settings WHERE key='bridge_pairing_token'").fetchone() is None
+            response = request("/tasks", payload)
             task_id = response["id"]
             while True:
                 with sqlite3.connect(database) as db:
@@ -412,8 +405,8 @@ def main():
                 media_paused(job)
                 assert old.read_bytes() == b"original media bytes"
                 control("conflict-policy", "ask")
-            # A real JSON-RPC client, with a secret independent of browser pairing.
-            assert rpc("aria2.getVersion", secret=token)["error"]["message"] == "Unauthorized"
+            # The separate aria2 endpoint still enforces its configured secret.
+            assert rpc("aria2.getVersion", secret="wrong")["error"]["message"] == "Unauthorized"
             destination = root / "rpc"
             destination.mkdir()
             options = {"dir": str(destination), "out": "RPC 文件.bin", "header": ["X-Smoke: aria2"],
@@ -434,7 +427,7 @@ def main():
             assert same_path(state["files"][0]["path"]) == same_path(rpc_path)
             assert rpc_path.read_bytes() == PAYLOAD
             # Media handoff is a queued UI draft, never an HTTP manifest task.
-            accepted = request("/tasks", {"url": "https://media.example.test/master.m3u8", "media": "hls"}, token=token)
+            accepted = request("/tasks", {"url": "https://media.example.test/master.m3u8", "media": "hls"})
             assert accepted["id"] is None and accepted["file_name"] == "master.mp4"
             with sqlite3.connect(database) as db:
                 assert db.execute("SELECT count(*) FROM tasks").fetchone()[0] == expected_tasks
@@ -442,7 +435,7 @@ def main():
             report = {"result": "passed", "executable": str(executable), "isolated_data": str(root),
                       "bytes": len(PAYLOAD), "sha256": hashlib.sha256(PAYLOAD).hexdigest(),
                       "category_directory": str(path.parent), "media_handoff": True,
-                      "browser_pairing": True, "aria2_rpc": True, "cli_sha256": args.with_cli_actions,
+                      "browser_handoff": True, "aria2_rpc": True, "cli_sha256": args.with_cli_actions,
                       "cli_actions": args.with_cli_actions, "scanner_fixture": args.with_cli_actions,
                       "media_cli_control": args.with_cli_actions, "grabber_cli_control": args.with_cli_actions,
                       "cli_settings_failure": args.with_cli_actions, "file_conflict_cli": args.with_cli_actions,

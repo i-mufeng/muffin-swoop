@@ -929,7 +929,7 @@ impl Engine {
     pub async fn probe_url(&self, url: &str, headers: &[(String, String)]) -> Result<ProbeInfo> {
         let port_written = ftp::default_port_written(url);
         let url = parse_download_url(url)?;
-        let network = self.inner.network.lock().unwrap().clone();
+        let mut network = self.inner.network.lock().unwrap().clone();
         if is_ftp(&url) {
             if !headers.is_empty() {
                 return Err(Error::InvalidTaskUpdate("FTP 不接受 HTTP 请求头".into()));
@@ -939,6 +939,7 @@ impl Engine {
             let ftp = ftp::Runtime::new(&url, &options, None, &network).await?;
             ftp.probe_with_retry(&network.policy, &CancellationToken::new()).await
         } else {
+            network.refresh_system_proxy()?;
             probe_with_retry(&network, &url, &build_headers(headers)?, &CancellationToken::new()).await
         }
     }
@@ -1418,7 +1419,7 @@ impl std::ops::Deref for RunNetwork {
     }
 }
 impl RunNetwork {
-    async fn for_task(network: NetworkRuntime, shared: &TaskShared) -> Result<Self> {
+    async fn for_task(mut network: NetworkRuntime, shared: &TaskShared) -> Result<Self> {
         // 代理账号可能要从系统凭据库异步读取，锁不能跨 await 持有。
         let options = shared.ftp_options.lock().unwrap().clone();
         let ftp = match options {
@@ -1426,7 +1427,10 @@ impl RunNetwork {
                 let credentials = shared.ftp_credentials.lock().unwrap().clone();
                 Some(ftp::Runtime::new(&shared.url, &options, credentials, &network).await?)
             }
-            None => None,
+            None => {
+                network.refresh_system_proxy()?;
+                None
+            }
         };
         Ok(Self { network, ftp })
     }
@@ -1536,7 +1540,9 @@ async fn run_task(
     target: RunTarget,
 ) -> Result<()> {
     let id = shared.id;
-    let RunTarget { file: target, info, staging: sync_download } = target;
+    let RunTarget { file: target, mut info, staging: sync_download } = target;
+    // 对外部预探测结果也采用相同约束，不能把总长未知的第一个 206 当成完整文件。
+    info.resumable &= info.size.is_some();
     // 调用方进入探测时已经发过状态事件，这里只确认运行没有被暂停或接管。
     if !shared.set_run_status(generation, TaskStatus::Probing) {
         return Err(Error::Cancelled);
@@ -1704,7 +1710,14 @@ async fn run_task(
         let round = cancel.child_token();
         let mut set = JoinSet::new();
         for _ in 0..workers {
-            set.spawn(worker(inner.clone(), shared.clone(), file.clone(), round.clone(), network.clone()));
+            set.spawn(worker(
+                inner.clone(),
+                shared.clone(),
+                file.clone(),
+                round.clone(),
+                network.clone(),
+                range_fallback_used,
+            ));
         }
         let ticker = inner.handle.spawn(speed_ticker(inner.clone(), shared.clone(), round.clone()));
 
@@ -1738,24 +1751,15 @@ async fn run_task(
             break result;
         }
         workers = 1;
-        if weak_restart {
-            shared.weak_validators.store(WEAK_IGNORED, Ordering::Relaxed);
-            tracing::info!(task = id.0, "各区段响应的修改时间或弱 ETag 不一致，改用单连接从头下载");
-        } else {
-            // 探测时答应了 Range，下载区段时却整体返回 200（多见于动态脚本和部分代理）：
-            // 丢弃已写的片段，改成不带 Range 的单连接从头下载一次。
+        if range_fallback {
+            // 403 也可能是链接过期。等完整 GET 通过校验后再丢弃旧片段，失败时仍可换链续传。
             range_fallback_used = true;
             tracing::info!(task = id.0, "服务器未按 Range 返回区段，改用单连接整体下载");
-            shared.resumable.store(false, Ordering::Relaxed);
+            continue;
         }
-        *shared.segments.lock().unwrap() = match info.size {
-            Some(size) => SegmentMap::single_known(size),
-            None => SegmentMap::single_unknown(),
-        };
-        shared.downloaded.store(0, Ordering::Relaxed);
-        if let Some(store) = &inner.store {
-            store.save_task(&record_of(shared))?;
-        }
+        shared.weak_validators.store(WEAK_IGNORED, Ordering::Relaxed);
+        tracing::info!(task = id.0, "各区段响应的修改时间或弱 ETag 不一致，改用单连接从头下载");
+        reset_to_single(inner, shared)?;
     };
 
     result?;
@@ -1773,20 +1777,38 @@ async fn run_task(
     Ok(())
 }
 
+fn reset_to_single(inner: &Inner, shared: &TaskShared) -> Result<()> {
+    *shared.segments.lock().unwrap() = match shared.total() {
+        Some(size) => SegmentMap::single_known(size),
+        None => SegmentMap::single_unknown(),
+    };
+    shared.downloaded.store(0, Ordering::Relaxed);
+    if let Some(store) = &inner.store {
+        store.save_task(&record_of(shared))?;
+    }
+    Ok(())
+}
+
 async fn worker(
     inner: Arc<Inner>,
     shared: Arc<TaskShared>,
     file: Arc<File>,
     cancel: CancellationToken,
     network: Arc<RunNetwork>,
+    restart_full: bool,
 ) -> Result<()> {
     loop {
-        let idx = shared.segments.lock().unwrap().next_work();
-        let Some(idx) = idx else { return Ok(()) };
+        let idx = if restart_full {
+            0
+        } else {
+            let Some(idx) = shared.segments.lock().unwrap().next_work() else { return Ok(()) };
+            idx
+        };
 
         let mut attempt = 0u32;
         loop {
-            match download_segment(&inner, &shared, &file, idx, &cancel, &network).await {
+            match download_segment(&inner, &shared, &file, idx, &cancel, &network, restart_full).await {
+                Ok(()) if restart_full => return Ok(()),
                 Ok(()) => break,
                 Err(_) if cancel.is_cancelled() => return Err(Error::Cancelled),
                 Err(Error::RangeNotSupported) => return Err(Error::RangeNotSupported),
@@ -1811,12 +1833,15 @@ async fn download_segment(
     idx: usize,
     cancel: &CancellationToken,
     network: &RunNetwork,
+    restart_full: bool,
 ) -> Result<()> {
     if let Some(ftp) = &network.ftp {
         return ftp::download(inner, shared, file, idx, cancel, ftp).await;
     }
-    let resumable = shared.resumable.load(Ordering::Relaxed);
-    let (start, end) = {
+    let resumable = !restart_full && shared.resumable.load(Ordering::Relaxed);
+    let (start, end) = if restart_full {
+        (0, shared.total().unwrap_or(u64::MAX))
+    } else {
         let mut map = shared.segments.lock().unwrap();
         let s = &mut map.segments[idx];
         if !resumable && s.pos > 0 {
@@ -1852,8 +1877,14 @@ async fn download_segment(
         _ = cancel.cancelled() => return Err(Error::Cancelled),
     };
     let status = resp.status();
+    if resumable && crate::probe::range_rejected(status) {
+        return Err(Error::RangeNotSupported);
+    }
     if !status.is_success() {
         return Err(crate::network::status_error(status, resp.headers()));
+    }
+    if let Some(name) = crate::probe::unexpected_html(&shared.url, crate::probe::mime_type(resp.headers()).as_deref()) {
+        return Err(Error::HtmlInsteadOfFile(name));
     }
     let sync_pending = sync_probe.is_some() && shared.sync_state.lock().unwrap().pending;
     if let Some(info) = &sync_probe {
@@ -1866,14 +1897,19 @@ async fn download_segment(
             probe.last_modified = None;
         }
     }
-    // 要求了 Range 却拿到 200：从 0 开始的区段可以当整段用，其他位置则无法续传
-    if resumable && status != StatusCode::PARTIAL_CONTENT && start != 0 {
+    // 要求了 Range 却拿到 200：只有原本就请求整个文件时才可直接使用。
+    if resumable && status != StatusCode::PARTIAL_CONTENT && (start != 0 || shared.total() != Some(end)) {
         return Err(Error::RangeNotSupported);
     }
-    if !sync_pending {
-        check_segment_response(shared, &resp, start, resumable)?;
+    let response_end = if sync_pending { None } else { check_segment_response(shared, &resp, start, end, resumable)? };
+    if restart_full {
+        shared.resumable.store(false, Ordering::Relaxed);
+        reset_to_single(inner, shared)?;
+        shared.segments.lock().unwrap().segments[idx].state = SegmentState::Active;
     }
 
+    let expected_end = response_end.or_else(|| shared.total());
+    let verify_eof = resp.content_length().is_none();
     let mut pos = start;
     loop {
         let chunk = tokio::select! {
@@ -1881,6 +1917,23 @@ async fn download_segment(
             _ = cancel.cancelled() => return Err(Error::Cancelled),
         };
         let Some(chunk) = chunk else { break };
+        if let Some(limit) = expected_end {
+            let remaining = limit.saturating_sub(pos);
+            let overrun = || if response_end.is_some() { Error::RangeMismatch } else { remote_changed(shared) };
+            if chunk.len() as u64 > remaining {
+                return Err(overrun());
+            }
+            if verify_eof && chunk.len() as u64 == remaining {
+                // 无 Content-Length 时，确认正文确实结束后才写最后一块，否则断点会把截短的文件记为已完成。
+                let extra = tokio::select! {
+                    c = resp.chunk() => c?,
+                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                };
+                if extra.is_some() {
+                    return Err(overrun());
+                }
+            }
+        }
 
         write_chunk(inner, shared, file, idx, &chunk, &mut pos, cancel).await?;
         let reached_end = {
@@ -1888,7 +1941,7 @@ async fn download_segment(
             let seg = map.segments[idx];
             seg.end != u64::MAX && pos >= seg.end
         };
-        if reached_end {
+        if reached_end || (verify_eof && expected_end == Some(pos)) {
             break;
         }
     }
@@ -1904,9 +1957,20 @@ async fn download_segment(
     if seg.is_done() {
         seg.state = SegmentState::Done;
         Ok(())
+    } else if response_end == Some(pos) && pos > start {
+        // CDN 可能限制每个响应的字节数。完整收到了声明的这一段，剩余范围是新工作，不计作失败重试。
+        seg.state = SegmentState::Pending;
+        Ok(())
     } else {
         Err(Error::ShortRead)
     }
+}
+
+fn remote_changed(shared: &TaskShared) -> Error {
+    shared.entity_changed.store(true, Ordering::Relaxed);
+    // 重启后内存标记不在了：让下一次探测必须以强 ETag 和大小重新证明旧片段可用。
+    shared.source_changed.store(true, Ordering::Relaxed);
+    Error::RemoteChanged
 }
 
 /// 写入前确认这个响应就是所请求的那一段、且来自本次运行认定的那一份远端文件。
@@ -1915,29 +1979,25 @@ fn check_segment_response(
     shared: &TaskShared,
     response: &crate::network::NetworkResponse,
     start: u64,
+    end: u64,
     ranged: bool,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     let headers = response.headers();
     let partial = response.status() == StatusCode::PARTIAL_CONTENT;
-    if partial {
-        // 206 必须说明自己是哪一段；没有请求 Range 却返回 206，或起点不是请求的位置，都不能写入。
+    let response_end = if partial {
+        // 验证请求发出时的边界，后续动态切分只影响本连接实际写入的字节数。
         match crate::probe::content_range_bounds(headers) {
-            Some((first, _)) if ranged && first == start => {}
+            Some((first, last)) if ranged && first == start && last < end => Some(last + 1),
             _ => return Err(Error::RangeMismatch),
         }
-    }
-    let changed = || {
-        shared.entity_changed.store(true, Ordering::Relaxed);
-        // 重启后内存标记不在了：让下一次探测必须以强 ETag 和大小重新证明旧片段可用。
-        shared.source_changed.store(true, Ordering::Relaxed);
-        Error::RemoteChanged
+    } else {
+        None
     };
-    let response_total =
-        if partial { crate::probe::content_range_total(headers) } else { response.content_length() };
+    let response_total = if partial { crate::probe::content_range_total(headers) } else { response.content_length() };
     if let (Some(expected), Some(actual)) = (shared.total(), response_total)
         && expected != actual
     {
-        return Err(changed());
+        return Err(remote_changed(shared));
     }
     let actual = EntityValidators::of(headers);
     let mut entity = shared.entity.lock().unwrap();
@@ -1946,15 +2006,15 @@ fn check_segment_response(
         // 这一个响应从第 0 字节起提供整个文件，文件里没有别的响应写入的数据。发请求之后区段
         // 可能已被别的连接切走一半，所以在这里（持有 entity 锁）才判断：切分发生在对方发请求之前，
         // 对方的响应要么已经让区段表多出一段，要么稍后拿这里采纳的验证器来比对。
-        let whole_file = start == 0 && shared.segments.lock().unwrap().segments.len() == 1;
+        let whole_file = start == 0 && (!ranged || shared.segments.lock().unwrap().segments.len() == 1);
         if !whole_file {
             if change == EntityChange::Strong {
-                return Err(changed());
+                return Err(remote_changed(shared));
             }
             if (change == EntityChange::Modified && modified_when_served(headers))
                 || shared.weak_validators.load(Ordering::Relaxed) == WEAK_IGNORED
             {
-                return Ok(());
+                return Ok(response_end);
             }
             // 这个响应不写入；已写的片段都与探测结果一致，暂停后仍可续传，所以不动换源标记。
             shared.weak_validators.store(WEAK_MISMATCH, Ordering::Relaxed);
@@ -1964,7 +2024,7 @@ fn check_segment_response(
         *shared.etag.lock().unwrap() = actual.etag.clone();
         *entity = actual;
     }
-    Ok(())
+    Ok(response_end)
 }
 
 /// 协议共享的实际写入计费路径；等待期间不提前持久化尚未写入的字节。

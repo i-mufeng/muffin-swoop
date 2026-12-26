@@ -10,10 +10,8 @@ type StorageListener = (changes: Record<string, { oldValue?: unknown; newValue?:
 let listeners: StorageListener[] = [];
 let stored: Record<string, unknown>;
 let session: Record<string, unknown>;
-let local: Record<string, unknown>;
 const chromeMock = {
   storage: {
-    local: { get: vi.fn(async () => ({ ...local })), set: vi.fn(async (patch: Record<string, unknown>) => { Object.assign(local, patch); }) },
     sync: { get: vi.fn(async () => ({ ...stored })), set: vi.fn(async (patch: Record<string, unknown>) => {
       const changes = Object.fromEntries(Object.entries(patch).map(([key, newValue]) => [key, { oldValue: stored[key], newValue }]));
       Object.assign(stored, patch);
@@ -42,11 +40,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   listeners = [];
   stored = { ...DEFAULT_SETTINGS };
-  local = { bridgePairing: { port: 51230, token: "paired" } };
   session = { connection: "offline", unseenFailure: false };
   vi.stubGlobal("chrome", chromeMock);
   vi.stubGlobal("browser", undefined);
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ app: "swoop", protocol: 2, paired: true })));
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ app: "swoop", protocol: 2 })));
 });
 
 describe("扩展双语", () => {
@@ -78,20 +75,18 @@ describe("扩展双语", () => {
       expect(value.match(/\{\w+\}/g)?.sort() ?? []).toEqual(key.match(/\{\w+\}/g)?.sort() ?? []);
     }
   });
-  it("验证后仅在本机保存令牌，换端口不沿用旧令牌", async () => {
-    local = {};
+  it("设置页直接连接默认端口，修改端口保存后自动重新检测", async () => {
     loadDocument("options");
     await import("./options");
-    await vi.waitFor(() => expect(get<HTMLInputElement>("port").value).toBe("51230"));
-    get<HTMLInputElement>("pair-token").value = "  new-token  ";
-    get("save").click();
-    await vi.waitFor(() => expect(local.bridgePairing).toEqual({ port: 51230, token: "new-token" }));
-    expect(JSON.stringify(stored)).not.toContain("new-token");
-    expect(get<HTMLInputElement>("pair-token").value).toBe("");
+    await vi.waitFor(() => expect(get("test-result").textContent).toBe("✓ 已连接"));
+    expect(document.querySelector('input[type="password"]')).toBeNull();
     get<HTMLInputElement>("port").value = "51999";
-    get("test").click();
-    await vi.waitFor(() => expect(get("test-result").textContent).toContain("配对"));
-    expect(new Headers(vi.mocked(fetch).mock.lastCall?.[1]?.headers).has("Authorization")).toBe(false);
+    get<HTMLInputElement>("port").dispatchEvent(new Event("input"));
+    expect(get("test-result").textContent).toBe("");
+    get("save").click();
+    await vi.waitFor(() => expect(get("test-result").textContent).toBe("✓ 已连接"));
+    expect(stored.port).toBe(51999);
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(["http://127.0.0.1:51230/ping", "http://127.0.0.1:51999/ping"]);
   });
   it("设置页面真实 change/click 保存语言，校验与连接结果双语，保存失败不改变存储", async () => {
     loadDocument("options");

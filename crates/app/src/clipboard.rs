@@ -50,8 +50,8 @@ impl ClipboardWatcher {
     }
 }
 
-/// 从任意文本里挑出 HTTP(S)/FTP(S) 链接：允许和中文/标点紧挨着，遇到空白、引号、括号或非 ASCII 字符即结束，
-/// 再剥掉结尾的句读符号；按出现顺序去重，凑够 `max` 个就停。整段文本只扫一遍（在界面线程上跑，复制大段日志也不卡）。
+/// 从任意文本里挑出 HTTP(S)/FTP(S) 链接，按出现顺序去重，凑够 `max` 个就停。
+/// 整段文本只扫一遍（在界面线程上跑，复制大段日志也不卡）。
 pub fn extract_urls(text: &str, max: usize) -> Vec<String> {
     const SCHEMES: [&[u8]; 4] = [b"https", b"http", b"ftps", b"ftp"];
     let bytes = text.as_bytes();
@@ -71,23 +71,36 @@ pub fn extract_urls(text: &str, max: usize) -> Vec<String> {
             continue;
         };
         let start = colon - scheme.len();
-        let body = &text[from..];
-        let end = body
-            .char_indices()
-            .find(|(_, c)| {
-                c.is_whitespace()
-                    || !c.is_ascii()
-                    || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '`')
-            })
-            .map(|(i, _)| i)
-            .unwrap_or(body.len());
-        let url = text[start..from + end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        from += end;
+        // 匹配完整协议名，不能把 sftp:// 等链接截成 ftp://。
+        if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || matches!(bytes[start - 1], b'+' | b'-' | b'.')) {
+            continue;
+        }
+        from += url_body_len(&text[from..]);
+        let url = text[start..from].trim_end_matches(['.', ',', ';', ':', '!', '?']);
         if url.len() > scheme.len() + 6 && seen.insert(url) && crate::instance::download_url(url).is_ok() {
             out.push(url.to_string());
         }
     }
     out
+}
+
+/// 保留中文路径、IPv6 地址和文件名中的成对括号。没有对应左括号的右括号属于外层文本或 Markdown。
+fn url_body_len(body: &str) -> usize {
+    let mut closing = Vec::new();
+    for (i, c) in body.char_indices() {
+        match c {
+            '(' => closing.push(')'),
+            '[' => closing.push(']'),
+            '（' => closing.push('）'),
+            '【' => closing.push('】'),
+            ')' | ']' | '）' | '】' if closing.pop() != Some(c) => return i,
+            '"' | '\'' | '<' | '>' | '{' | '}' | '`' | '“' | '”' | '‘' | '’' | '《' | '》' | '「' | '」' | '，'
+            | '。' | '、' | '；' | '：' | '！' | '？' | '…' => return i,
+            _ if c.is_whitespace() || c.is_control() => return i,
+            _ => {}
+        }
+    }
+    body.len()
 }
 
 #[cfg(test)]
@@ -109,12 +122,36 @@ mod tests {
     }
 
     #[test]
+    fn matches_whole_schemes_without_rewriting_unsupported_links() {
+        assert!(all("sftp://x.io/a SFTPS://x.io/b x1https://x.io/c").is_empty());
+        assert!(all("git+https://x.io/a custom-ftp://x.io/b x.http://x.io/c").is_empty());
+        assert_eq!(all("sftp://x.io/a 镜像HTTPS://x.io/b.iso (FtP://x.io/c)"), ["HTTPS://x.io/b.iso", "FtP://x.io/c"]);
+    }
+
+    #[test]
     fn handles_cjk_adjacent_and_trailing_punctuation() {
         assert_eq!(all("链接：https://a.com/x.zip，谢谢"), vec!["https://a.com/x.zip"]);
         assert_eq!(all("see https://a.com/x.zip."), vec!["https://a.com/x.zip"]);
         assert_eq!(all("HTTPS://A.com/P%E6%96%87.iso?x=1&y=2"), vec!["HTTPS://A.com/P%E6%96%87.iso?x=1&y=2"]);
         assert_eq!(all("a https://x.io/1\nhttps://x.io/2\n"), vec!["https://x.io/1", "https://x.io/2"]);
         assert_eq!(all("https://x.io/a?next=ftp://y.io/b"), vec!["https://x.io/a?next=ftp://y.io/b"]);
+    }
+
+    #[test]
+    fn preserves_unicode_paths_and_balanced_brackets_inside_markdown() {
+        let url = "https://x.io/镜像/系统(版本(1))[x64].iso?语言=简体中文";
+        let ftp = "ftp://x.io/资料（修订）.zip";
+        let text = format!("下载：[镜像]({url})，备份“{ftp}”。重复：<{url}>");
+        assert_eq!(all(&text), [url, ftp]);
+        assert_eq!(extract_urls(&text, 1), [url]);
+    }
+
+    #[test]
+    fn preserves_ipv6_addresses_and_strips_outer_punctuation() {
+        let first = "https://[2001:db8::1]:8443/release(2).iso";
+        let second = "http://[::1]/a.bin";
+        assert_eq!(all(&format!("【{first}】 ([{second}])!")), [first, second]);
+        assert_eq!(all(&format!("[{first}]({first})、（{second}）")), [first, second]);
     }
 
     #[test]

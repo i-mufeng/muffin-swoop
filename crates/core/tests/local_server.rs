@@ -351,7 +351,8 @@ fn overwrite_checks_sha256_before_replacing_original() {
             loop {
                 if let Event::Failed(task, reason) = events.recv().await.unwrap() {
                     assert_eq!(task, id);
-                    assert!(reason.contains(saved.to_str().unwrap()), "{reason}");
+                    // 快照里的保留路径已在上面按文件核对。Windows 的规范路径带有界面省略的 `\\?\` 前缀。
+                    assert_eq!(&reason, message);
                     break;
                 }
             }

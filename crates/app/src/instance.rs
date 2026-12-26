@@ -628,6 +628,10 @@ impl Command {
 
 pub fn network_url(value: &str) -> Result<(), String> {
     let parsed = url::Url::parse(value).map_err(|_| swoop_i18n::tr!("需要有效的 HTTP(S) 链接"))?;
+    validate_http_url(&parsed)
+}
+
+fn validate_http_url(parsed: &url::Url) -> Result<(), String> {
     if !matches!(parsed.scheme(), "http" | "https")
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
@@ -639,13 +643,16 @@ pub fn network_url(value: &str) -> Result<(), String> {
 }
 
 pub fn download_url(value: &str) -> Result<(), String> {
-    let parsed = url::Url::parse(value).map_err(|_| swoop_i18n::tr!("需要有效的 HTTP(S)/FTP(S) 链接"))?;
-    if matches!(parsed.scheme(), "ftp" | "ftps") {
-        swoop_core::FtpTaskOptions::for_url(value)
-            .map_err(|_| swoop_i18n::tr!("FTP 链接无效，请在桌面登录栏填写用户名密码").to_string())?;
-        Ok(())
-    } else {
-        network_url(value)
+    let invalid = swoop_i18n::tr!("需要有效的 HTTP(S)/FTP(S) 链接");
+    let parsed = url::Url::parse(value).map_err(|_| invalid)?;
+    match parsed.scheme() {
+        "http" | "https" => validate_http_url(&parsed),
+        "ftp" | "ftps" => {
+            swoop_core::FtpTaskOptions::for_url(value)
+                .map_err(|_| swoop_i18n::tr!("FTP 链接无效，请在桌面登录栏填写用户名密码").to_string())?;
+            Ok(())
+        }
+        _ => Err(invalid.into()),
     }
 }
 
@@ -1379,6 +1386,17 @@ mod tests {
                 accept_next(&stop, || async { Err(io::Error::from(io::ErrorKind::ConnectionAborted)) }).await;
             assert!(stopped.is_none());
         });
+    }
+
+    #[test]
+    fn unsupported_download_schemes_report_all_supported_protocols() {
+        for url in ["sftp://files.test/a.iso", "magnet:?xt=example", "file:///a.iso"] {
+            assert_eq!(download_url(url).unwrap_err(), swoop_i18n::tr!("需要有效的 HTTP(S)/FTP(S) 链接"));
+        }
+        for scheme in ["http", "https", "ftp", "ftps"] {
+            download_url(&format!("{scheme}://files.test/a.iso")).unwrap();
+            assert!(download_url(&format!("{scheme}://user:secret@files.test/a.iso")).is_err());
+        }
     }
 
     #[test]

@@ -1,10 +1,10 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ping, handoffTimeout, sendRefresh, sendTask } from "./api";
+import { connectionIssue, ping, handoffTimeout, refreshCandidates, sendRefresh, sendTask } from "./api";
 
 const protocol = JSON.parse(readFileSync(new URL("../test-fixtures/bridge-protocol.json", import.meta.url), "utf8"));
 
-const bridge = { status: "connected", port: 51230, token: "paired-token", mediaHandoff: true, mediaCookies: false, askWaitSecs: 0, refreshPending: false } as const;
+const bridge = { status: "connected", port: 51230, mediaHandoff: true, mediaCookies: false, askWaitSecs: 0, refreshPending: false } as const;
 
 afterEach(() => vi.unstubAllGlobals());
 describe("桥接响应", () => {
@@ -39,34 +39,38 @@ describe("桥接响应", () => {
   });
 });
 
-describe("桥接配对", () => {
-  it("缺少令牌、令牌被重置与旧桌面均不算已配对，忽略响应中的令牌", async () => {
+describe("桥接连接与交接", () => {
+  it("只需端口即可探测、提交任务、查询候选和刷新地址，全程不带认证头且禁止重定向", async () => {
+    const match = { id: 12, filename: "Report.zip", size: 42, referrer: protocol.refresh_request.source_page };
     const fetcher = vi.fn()
-      .mockResolvedValueOnce(Response.json({ app: "swoop", protocol: 2, paired: true, token: "fake" }))
-      .mockResolvedValueOnce(Response.json({ app: "swoop", protocol: 2, paired: false }))
-      .mockResolvedValueOnce(Response.json({ app: "swoop", media_handoff: true }))
-      .mockRejectedValueOnce(new TypeError("offline"));
+      .mockResolvedValueOnce(Response.json({ app: "swoop", protocol: 2, media_handoff: true }))
+      .mockResolvedValueOnce(Response.json(protocol.responses.accepted.body))
+      .mockResolvedValueOnce(Response.json({ candidates: [match] }))
+      .mockResolvedValueOnce(Response.json({ id: match.id }));
     vi.stubGlobal("fetch", fetcher);
-    expect((await ping(51230, "")).status).toBe("unpaired");
-    expect(new Headers(fetcher.mock.calls[0]![1].headers).has("Authorization")).toBe(false);
-    expect((await ping(51230, "revoked")).status).toBe("unpaired");
-    expect((await ping(51230, "old")).status).toBe("legacy");
-    expect((await ping(51230, "")).status).toBe("offline");
-  });
-  it("探测与提交使用相同 Bearer，禁止重定向，重置后的 401 提示重新配对", async () => {
-    const fetcher = vi.fn()
-      .mockResolvedValueOnce(Response.json({ app: "swoop", protocol: 2, paired: true, media_handoff: true }))
-      .mockResolvedValueOnce(Response.json({ code: "pairing_required" }, { status: 401 }));
-    vi.stubGlobal("fetch", fetcher);
-    const probe = await ping(bridge.port, bridge.token);
+    const probe = await ping(bridge.port);
     expect(probe).toEqual(bridge);
-    if (probe.status !== "connected") throw new Error("expected pairing");
-    expect(await sendTask(probe, { url: "https://example.org/file", headers: [] })).toMatchObject({ ok: false, error: expect.stringContaining("配对") });
+    if (probe.status !== "connected") throw new Error("expected connection");
+    expect((await sendTask(probe, protocol.requests.auto)).ok).toBe(true);
+    expect(await refreshCandidates(probe)).toEqual([match]);
+    expect((await sendRefresh(probe, protocol.refresh_request, match, 11_000)).ok).toBe(true);
     for (const [, init] of fetcher.mock.calls) {
       expect(init.redirect).toBe("error");
-      expect(new Headers(init.headers).get("Authorization")).toBe("Bearer paired-token");
+      expect(init.credentials).toBe("omit");
+      expect(new Headers(init.headers).has("Authorization")).toBe(false);
     }
-    expect(fetcher.mock.calls[1]![1].body).not.toContain("paired-token");
+  });
+  it("旧版桌面拒绝交接时提示升级", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "unauthorized" }, { status: 401 })));
+    expect(await sendTask(bridge, protocol.requests.auto)).toEqual({ ok: false, error: connectionIssue.legacy });
+    await expect(refreshCandidates(bridge)).rejects.toThrow(connectionIssue.legacy);
+  });
+  it("兼容未声明协议号的 0.8.x 桌面，显式声明的陌生协议仍不提交", async () => {
+    const oldDesktop = { app: "swoop", version: "0.8.2", media_handoff: true };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json(oldDesktop))
+      .mockResolvedValueOnce(Response.json({ ...oldDesktop, protocol: 99 })));
+    expect(await ping(bridge.port)).toEqual(bridge);
+    expect(await ping(bridge.port)).toEqual({ status: "legacy" });
   });
   it("按共享协议夹具解析每种响应", async () => {
     const { accepted, handed_to_dialog, declined, rejected } = protocol.responses;
@@ -87,14 +91,14 @@ describe("桥接配对", () => {
   it("按 /ping 能力决定等待时长，旧桌面与异常值按不支持处理", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json(protocol.ping))
       .mockResolvedValueOnce(Response.json({ app: "swoop" }))
-      .mockResolvedValueOnce(Response.json({ app: "swoop", protocol: 2, paired: true, ask_wait_secs: 1e9, media_cookies: "yes" }))
+      .mockResolvedValueOnce(Response.json({ app: "swoop", protocol: 2, ask_wait_secs: 1e9, media_cookies: "yes" }))
       .mockResolvedValueOnce(Response.json({ app: "other", media_handoff: true })));
-    const current = await ping(bridge.port, bridge.token);
+    const current = await ping(bridge.port);
     expect(current).toEqual({ ...bridge, mediaCookies: true, askWaitSecs: protocol.ping.ask_wait_secs });
-    if (current.status !== "connected") throw new Error("expected pairing");
-    expect(await ping(bridge.port, bridge.token)).toEqual({ status: "legacy" });
-    expect(await ping(bridge.port, bridge.token)).toEqual({ ...bridge, mediaHandoff: false });
-    expect(await ping(bridge.port, bridge.token)).toEqual({ status: "offline" });
+    if (current.status !== "connected") throw new Error("expected connection");
+    expect(await ping(bridge.port)).toEqual({ status: "legacy" });
+    expect(await ping(bridge.port)).toEqual({ ...bridge, mediaHandoff: false });
+    expect(await ping(bridge.port)).toEqual({ status: "offline" });
     const waiting = { url: "https://x/a", headers: [] as [string, string][], await_user: true };
     expect(handoffTimeout(waiting, current)).toBe(15_000 + protocol.ping.ask_wait_secs * 1000);
     expect(handoffTimeout({ ...waiting, await_user: undefined }, current)).toBe(15_000);

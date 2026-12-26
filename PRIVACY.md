@@ -1,6 +1,6 @@
 # Swoop Privacy Statement
 
-**Updated December 12, 2026**
+**Updated December 27, 2026**
 
 This statement covers the Swoop desktop download manager and its optional Chromium and Firefox extensions.
 
@@ -26,13 +26,13 @@ Swoop keeps tasks, progress, preferences, queues and schedules in a local databa
 - Media task records can include a full manifest URL, permitted request headers and the output path. Site capture settings can include the start URL and recent project directories.
 - While the desktop app is running, `.swoop-control/locator.json` in the data directory contains its local control port and a temporary access token. The app removes this file on normal exit.
 - When you choose to save a site or proxy password through the credential settings, Swoop uses Windows Credential Manager or macOS Keychain. The database stores a reference to that entry.
-- The database also holds the browser pairing token and any configured aria2 RPC secret. The extension keeps its pairing token and port together in local browser storage. The port, language and download rules may also sync through your browser account. The pairing token stays local.
+- The database also holds any configured aria2 RPC secret. Extension preferences such as port, language and download rules may sync through your browser account.
 - The extension temporarily keeps link and media candidates, page policies and handoff results in the browser session. It matches recent link clicks to downloads for up to 60 seconds to identify the source page and respect Alt/Option-click.
 
 ### 4. Network activity
 
 - **Downloads and site capture.** The remote server and any configured proxy receive the requests needed to retrieve content. Depending on your settings and the source of a task, requests may include a user agent, referrer, cookies, authentication or custom headers. The source page saved for link refresh is separate from the HTTP referrer. Refreshing a link opens that page in your browser.
-- **Browser extension.** The extension reads link clicks and response metadata locally. When you ask for links on a page it reads the link targets and labels. It sends eligible downloads and relevant request information to the paired desktop app over `127.0.0.1`. While you request a refresh, a paired extension can retrieve the waiting file's name, size and source page. A replacement requires your confirmation.
+- **Browser extension.** The extension reads link clicks and response metadata locally. When you ask for links on a page it reads the link targets and labels. It sends eligible downloads and relevant request information to the desktop app over `127.0.0.1`. The browser bridge requires no key. While it is enabled, other local programs and extensions can also submit downloads and read the file name, size and full source page URL of tasks awaiting a link refresh. Replacing a link requires your confirmation.
 - **Local control.** The CLI and optional aria2 RPC service use loopback connections. RPC is off by default. When enabled without a secret, other local programs can query and control tasks, including viewing URLs and file paths.
 - **Updates.** Manual checks and optional automatic checks contact the built-in update sources. Automatic checks are off by default. The Microsoft Store edition uses the Store for updates.
 
@@ -53,7 +53,7 @@ Swoop does not use tracking cookies. With browser permission, the extension read
 ### 8. Security
 
 - The desktop updater verifies signed update information and checks the package hash before installation.
-- Anyone who can read your database or its backups may be able to use stored session data and tokens. Keep those files private. Reset a browser pairing token in **Settings → Integrations** to revoke old pairings. Configure a separate RPC secret if you use that service.
+- Anyone who can read your database or its backups may be able to use stored session data and credentials. Keep those files private. You can turn off the browser bridge in **Settings → Integrations**. Configure a separate RPC secret if you use that service.
 
 ### 9. Children's privacy
 
@@ -87,13 +87,13 @@ Swoop 不向开发者发送下载记录或浏览器活动。应用不包含遥�
 - 媒体任务记录可能包含完整清单地址、允许保存的请求头及输出路径。站点抓取设置可能包含起始网址及最近使用的项目目录。
 - 桌面端运行时，数据目录的 `.swoop-control/locator.json` 保存本机控制端口和临时访问令牌。应用正常退出时会移除该文件。
 - 在凭据设置中主动保存的站点或代理密码由 Windows 凭据管理器或 macOS 钥匙串保管，数据库保存对应引用。
-- 数据库还保存浏览器配对令牌和已配置的 aria2 RPC 密钥。扩展把配对令牌和端口一起保存在浏览器本地存储中。端口、语言、接管规则等偏好可能随浏览器账号同步。配对令牌仅保存在本机。
+- 数据库还保存已配置的 aria2 RPC 密钥。扩展的端口、语言、接管规则等偏好可能随浏览器账号同步。
 - 扩展在浏览器会话中暂存链接和媒体候选、页面来源策略及交接结果。为识别来源页和响应 Alt/Option 点击，扩展会匹配最近 60 秒内的链接点击与下载事件。
 
 ### 4. 网络活动
 
 - **下载与站点抓取**会访问目标服务器，按设置使用代理。请求可能携带浏览器标识、来源、Cookie、认证信息和自定义请求头。为刷新保存的来源页与实际发送的 HTTP Referer 分开处理。发起刷新会用浏览器打开来源页。
-- **浏览器扩展**在本地读取链接点击与响应元数据。你请求列出本页链接时，扩展会读取链接地址与文字。符合条件的下载及相关请求信息通过 `127.0.0.1` 交给已配对的桌面端。发起刷新后，已配对的扩展可以取得等待刷新的文件名、大小和来源页。替换地址需要你确认。
+- **浏览器扩展**在本地读取链接点击与响应元数据。你请求列出本页链接时，扩展会读取链接地址与文字。符合条件的下载及相关请求信息通过 `127.0.0.1` 交给桌面端。浏览器桥接无需密钥。开启后，其他本机程序和扩展也能提交下载，并读取待刷新任务的文件名、大小和完整来源页 URL。替换地址需要你确认。
 - **本机控制**使用回环连接。aria2 RPC 服务默认关闭。若启用并留空密钥，其他本机程序也能查询和控制任务，包括查看下载地址和文件路径。
 - **软件更新**在手动检查或开启自动检查后访问内置更新源。自动检查默认关闭。Microsoft Store 版通过商店更新。
 
@@ -114,7 +114,7 @@ Swoop 不使用追踪 Cookie。扩展在获得浏览器授权后读取相关站�
 ### 8. 安全性
 
 - 桌面更新器会验证更新清单的签名，并在安装前核对更新包哈希。
-- 能够读取数据库或其备份的程序和人员可能取得会话信息和令牌，请妥善保管这些文件。在「设置 → 集成」重置配对令牌可撤销之前的配对。启用 RPC 时建议另设独立密钥。
+- 能够读取数据库或其备份的程序和人员可能取得会话信息和凭据，请妥善保管这些文件。你可以在「设置 → 集成」关闭浏览器集成。启用 RPC 时建议另设独立密钥。
 
 ### 9. 儿童隐私
 

@@ -114,7 +114,7 @@ npm run typecheck
 npm run build
 ```
 
-Chromium 系浏览器在扩展管理页加载 `extension/dist/`。Firefox 在 `about:debugging` 临时加载 `extension/dist-firefox/manifest.json`，单独验证。桌面桥接端口与扩展设置必须一致，默认 `51230`。在 Swoop 的「设置 → 集成」复制配对令牌，粘贴到扩展设置并保存，检查连接状态。
+Chromium 系浏览器在扩展管理页加载 `extension/dist/`。Firefox 在 `about:debugging` 临时加载 `extension/dist-firefox/manifest.json`，单独验证。桌面桥接端口与扩展设置必须一致，默认 `51230`。在 Swoop 的「设置 → 集成」开启浏览器集成，确认扩展自动连接。
 
 ### 隔离进程验收
 
@@ -126,7 +126,7 @@ python3 scripts/smoke-desktop.py target/debug/swoop --with-cli-actions
 python3 scripts/smoke-ftp-desktop.py target/debug/swoop
 ```
 
-脚本以临时数据库启动真实应用，使用本机 HTTP 和 FTP 服务，结果默认写到 `target/iteration-validation/`。第一组检查配对前拒绝、超时不建任务、来源页持久化、CLI 提交 SHA-256、RPC 独立鉴权及下载落盘。第二组覆盖 FTP 任务、队列和同名文件保护。脚本不操作原生界面。浏览器侧的独立复测见[扩展验证记录](browser-extension.md#8-验证记录)。
+脚本以临时数据库启动真实应用，使用本机 HTTP 和 FTP 服务，结果默认写到 `target/iteration-validation/`。第一组检查无需密钥即可提交、超时不建任务、来源页持久化、CLI 提交 SHA-256、RPC 独立鉴权及下载落盘。第二组覆盖 FTP 任务、队列和同名文件保护。脚本不操作原生界面。浏览器侧的独立复测见[扩展验证记录](browser-extension.md#8-验证记录)。
 
 ## CI
 
@@ -156,7 +156,7 @@ Windows job 设置明确的本机 Cargo target 和静态 CRT 参数，构建、�
 | 后台通知 | 将通知时机设为“仅后台”，失焦/最小化/隐藏时分别完成、制造失败；观察实际系统横幅与身份名称。前台不应出现后台模式通知；完成/失败独立开关生效；暂停、删除、恢复历史任务不冒出旧通知。 |
 | 通知权限受限 | 点“测试通知”，允许通知后检查横幅；再关闭系统权限或开启勿扰，下载不能卡住。API 返回成功但没显示横幅不算展示通过；记录系统原因与用户可见结果。 |
 | 暂停与断点续传 | 对支持 Range 的本地受控 HTTP 文件下载、暂停、继续；完整退出并重启后再次继续。记录 Range/ETag 请求、已完成字节与 SHA-256；资源变化应安全重下，不拼接新旧内容。 |
-| 浏览器桥接下载 | 在各平台 Chrome/Edge 下载本地受控文件，桌面接管后仅有一份下载。需要 Cookie/Referer 的受控资源也应成功，日志不展示凭据。桥接关闭、端口不一致或桌面未运行时，浏览器应继续下载。重置桌面配对令牌后，扩展应提示重新配对，浏览器可继续下载。保存新令牌后应能再次接管。 |
+| 浏览器桥接下载 | 在各平台 Chrome/Edge 下载本地受控文件，桌面接管后仅有一份下载。需要 Cookie/Referer 的受控资源也应成功，日志不展示凭据。桥接关闭、端口不一致或桌面未运行时，浏览器应继续下载。重新开启桥接、恢复相同端口后，扩展应能自动连接并再次接管。 |
 | 隐藏时桥接确认 | 设置“弹出确认”、关闭窗口到托盘，再从扩展发起下载；应唤回窗口并显示预填任务，确认后只有一份下载。 |
 | 完整退出与再次启动 | 从托盘菜单退出（macOS 另测 ⌘Q），进程、端口与托盘资源均释放；再次启动能读取历史任务，不出现数据库锁或幽灵图标。 |
 

@@ -21,15 +21,12 @@ function render(settings: Settings, state: RuntimeState): void {
   if (!settings.enabled) {
     $("status").textContent = t("已关闭接管");
     $("status-sub").textContent = t("开启后可提交下载");
-  } else if (state.connection === "unpaired" || state.connection === "legacy") {
-    $("status").textContent = t("尚未配对");
-    $("status-sub").textContent = t(connectionIssue[state.connection]);
   } else if (state.connection === "connected") {
     $("status").textContent = t("已连接 Swoop");
     $("status-sub").textContent = `127.0.0.1:${settings.port}`;
   } else {
     $("status").textContent = t("未连接 Swoop");
-    $("status-sub").textContent = t("请先启动 Swoop；未连接时下载照常由浏览器完成");
+    $("status-sub").textContent = t(state.connection === "legacy" ? connectionIssue.legacy : "请先启动 Swoop；未连接时下载照常由浏览器完成");
   }
 
   $<HTMLButtonElement>("collect-page").disabled = !settings.enabled;

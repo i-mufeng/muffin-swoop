@@ -14,6 +14,8 @@ swoop-i18n = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 reqwest = { workspace = true }
+# 识别 reqwest 错误链中的证书校验和 TLS 握手错误，不记录带有签名的 URL。
+rustls = { version = "0.23", default-features = false }
 # 与 reqwest 共用同一个系统代理解析器，供 libcurl 认证通道和 FTP 使用
 hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 url = { workspace = true }

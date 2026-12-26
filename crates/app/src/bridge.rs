@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue, ORIGIN, WWW_AUTHENTICATE};
+use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue, ORIGIN};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -21,8 +21,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use swoop_core::{
-    AddOptions, BrowserDownload, Engine, LinkRefreshTarget, MAIN_QUEUE_ID, ProbeInfo, Store, TaskId, TaskSnapshot,
-    TaskStatus,
+    AddOptions, BrowserDownload, Engine, LinkRefreshTarget, MAIN_QUEUE_ID, ProbeInfo, TaskId, TaskSnapshot, TaskStatus,
 };
 
 use crate::aria2_rpc::protocol::{Action, AddUri, Backend, Download};
@@ -31,7 +30,6 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_PORT: u16 = 51230;
-const PAIRING_KEY: &str = "bridge_pairing_token";
 const MAX_BODY: usize = 64 * 1024;
 /// 接管前的探测上限；扩展那边在等，超时就让浏览器自己下
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -207,7 +205,7 @@ struct Shared {
     mode: Mutex<BridgeMode>,
     dir: Mutex<PathBuf>,
     categories: Mutex<crate::categories::Categories>,
-    pairing: Mutex<Pairing>,
+    last_ping: Mutex<Option<SystemTime>>,
     refresh: Mutex<HashMap<TaskId, RefreshEntry>>,
     /// 连接桌面事件与异步请求的编号
     next_token: AtomicU64,
@@ -216,34 +214,6 @@ struct Shared {
     events: mpsc::Sender<BridgeEvent>,
     /// 有新事件时唤醒 UI（egui 空闲时不会自己重绘）
     wake: Box<dyn Fn() + Send + Sync>,
-}
-
-#[derive(Default)]
-struct Pairing {
-    token: Option<String>,
-    last_ping: Option<SystemTime>,
-    /// 相同令牌下已通过鉴权、仍在等待的交接请求。
-    revoked: CancellationToken,
-}
-
-impl Pairing {
-    fn accepts(&self, authorization: Option<&str>) -> bool {
-        let Some(expected) = self.token.as_deref() else { return false };
-        let Some(actual) = authorization.and_then(|v| v.strip_prefix("Bearer ")) else { return false };
-        actual.len() == expected.len() && actual.bytes().zip(expected.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
-    }
-
-    fn replace_token(&mut self, token: String) {
-        self.revoked.cancel();
-        *self = Self { token: Some(token), ..Default::default() };
-    }
-
-    fn reset(&mut self, store: &Store) -> anyhow::Result<()> {
-        let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        store.set_setting(PAIRING_KEY, &token)?;
-        self.replace_token(token);
-        Ok(())
-    }
 }
 
 impl Shared {
@@ -336,7 +306,6 @@ impl AskReply {
 struct PendingAsk<'a> {
     shared: &'a Shared,
     stopped: &'a CancellationToken,
-    revoked: &'a CancellationToken,
     token: u64,
     settled: bool,
 }
@@ -345,14 +314,13 @@ impl<'a> PendingAsk<'a> {
     fn begin(
         shared: &'a Shared,
         stopped: &'a CancellationToken,
-        revoked: &'a CancellationToken,
         url: &str,
         headers: &[(String, String)],
         source: BrowserDownload,
     ) -> Self {
         let token = shared.next_token.fetch_add(1, Ordering::Relaxed);
         shared.emit(BridgeEvent::AskPending { token, url: url.to_string(), headers: headers.to_vec(), source });
-        Self { shared, stopped, revoked, token, settled: false }
+        Self { shared, stopped, token, settled: false }
     }
 
     /// 把探测结果交给对话框。带 `reply` 时还在等用户决定，之后由 `settle` / `withdraw` 收尾
@@ -378,8 +346,6 @@ impl Drop for PendingAsk<'_> {
         if !self.settled {
             let reason = if self.stopped.is_cancelled() {
                 swoop_i18n::tr!("浏览器集成已关闭")
-            } else if self.revoked.is_cancelled() {
-                swoop_i18n::tr!("配对令牌已重置")
             } else {
                 swoop_i18n::tr!("浏览器已断开连接")
             };
@@ -414,7 +380,7 @@ impl Bridge {
             mode: Mutex::new(mode),
             dir: Mutex::new(dir),
             categories: Mutex::new(crate::categories::Categories::default()),
-            pairing: Mutex::default(),
+            last_ping: Mutex::default(),
             refresh: Mutex::default(),
             next_token: AtomicU64::new(1),
             ask_wait: ASK_WAIT,
@@ -445,6 +411,7 @@ impl Bridge {
     pub fn stop(&mut self) {
         if let Some(r) = self.running.take() {
             r.cancel.cancel();
+            *self.shared.last_ping.lock().unwrap() = None;
             self.shared.refresh.lock().unwrap().clear();
             tracing::info!(port = r.port, "浏览器桥接已停止");
         }
@@ -468,32 +435,6 @@ impl Bridge {
 
     pub fn set_categories(&self, categories: crate::categories::Categories) {
         *self.shared.categories.lock().unwrap() = categories;
-    }
-
-    pub fn load_pairing_token(&self, store: &Store) -> anyhow::Result<()> {
-        let mut pairing = self.shared.pairing.lock().unwrap();
-        let token = store.get_setting(PAIRING_KEY)?;
-        if let Some(token) = token.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
-            if pairing.token.as_ref() != Some(&token) {
-                pairing.replace_token(token);
-                self.shared.refresh.lock().unwrap().clear();
-            }
-        } else {
-            pairing.reset(store)?;
-            self.shared.refresh.lock().unwrap().clear();
-        }
-        Ok(())
-    }
-
-    pub fn pairing_token(&self) -> Option<String> {
-        self.shared.pairing.lock().unwrap().token.clone()
-    }
-
-    pub fn reset_pairing_token(&self, store: &Store) -> anyhow::Result<()> {
-        let mut pairing = self.shared.pairing.lock().unwrap();
-        pairing.reset(store)?;
-        self.shared.refresh.lock().unwrap().clear();
-        Ok(())
     }
 
     pub fn arm_refresh(&self, id: TaskId) -> Result<String, String> {
@@ -535,9 +476,9 @@ impl Bridge {
         approval.token == token && approval.decision.take().is_some_and(|decision| decision.send(accepted).is_ok())
     }
 
-    /// 最近一次配对成功的扩展心跳
+    /// 当前端口最近一次收到的心跳
     pub fn last_ping(&self) -> Option<SystemTime> {
-        self.shared.pairing.lock().unwrap().last_ping
+        *self.shared.last_ping.lock().unwrap()
     }
 
     pub fn try_recv(&self) -> Option<BridgeEvent> {
@@ -674,12 +615,8 @@ async fn handle(
     }
     let resp = match (req.method(), req.uri().path()) {
         (&Method::GET, "/ping") => {
-            let mut pairing = shared.pairing.lock().unwrap();
-            let paired = pairing.accepts(header(AUTHORIZATION));
-            if paired {
-                pairing.last_ping = Some(SystemTime::now());
-            }
-            let refresh_pending = paired && !shared.refresh_entries().is_empty();
+            *shared.last_ping.lock().unwrap() = Some(SystemTime::now());
+            let refresh_pending = !shared.refresh_entries().is_empty();
             reply(
                 StatusCode::OK,
                 json!({
@@ -689,36 +626,20 @@ async fn handle(
                     "media_cookies": true,
                     "ask_wait_secs": shared.ask_wait.as_secs(),
                     "protocol": 2,
-                    "paired": paired,
                     "refresh_pending": refresh_pending,
                 }),
             )
         }
-        // 关闭集成、切换端口或撤销配对时，同时中止请求体读取、探测和等待用户确认。
-        (&Method::POST, "/tasks") => {
-            let revoked = {
-                let pairing = shared.pairing.lock().unwrap();
-                if !pairing.accepts(header(AUTHORIZATION)) {
-                    return Ok(pairing_required());
-                }
-                pairing.revoked.clone()
-            };
-            tokio::select! {
-                biased;
-                _ = stopped.cancelled() => error(StatusCode::SERVICE_UNAVAILABLE, swoop_i18n::tr!("浏览器集成已关闭")),
-                _ = revoked.cancelled() => pairing_required(),
-                resp = post_task(&shared, &stopped, &revoked, req) => resp,
-            }
-        }
+        // 关闭集成或切换端口时，同时中止请求体读取、探测和等待用户确认。
+        (&Method::POST, "/tasks") => tokio::select! {
+            biased;
+            _ = stopped.cancelled() => error(StatusCode::SERVICE_UNAVAILABLE, swoop_i18n::tr!("浏览器集成已关闭")),
+            resp = post_task(&shared, &stopped, req) => resp,
+        },
         (&Method::GET, "/refresh") => {
-            let pairing = shared.pairing.lock().unwrap();
-            if pairing.accepts(header(AUTHORIZATION)) {
-                let entries = shared.refresh_entries();
-                let candidates: Vec<_> = entries.values().map(|entry| &entry.candidate).collect();
-                reply(StatusCode::OK, json!({ "candidates": candidates }))
-            } else {
-                pairing_required()
-            }
+            let entries = shared.refresh_entries();
+            let candidates: Vec<_> = entries.values().map(|entry| &entry.candidate).collect();
+            reply(StatusCode::OK, json!({ "candidates": candidates }))
         }
         (&Method::POST, "/refresh") => tokio::select! {
             _ = stopped.cancelled() => error(StatusCode::SERVICE_UNAVAILABLE, swoop_i18n::tr!("浏览器集成已关闭")),
@@ -906,10 +827,6 @@ fn add_referrer(headers: &mut Vec<(String, String)>, referrer: Option<String>) {
 }
 
 async fn post_refresh(shared: &Shared, cancel: &CancellationToken, req: Request<Incoming>) -> Response<Full<Bytes>> {
-    let authorization = req.headers().get(AUTHORIZATION).and_then(|value| value.to_str().ok()).map(str::to_owned);
-    if !shared.pairing.lock().unwrap().accepts(authorization.as_deref()) {
-        return pairing_required();
-    }
     let task: RefreshRequest = match read_json(req).await {
         Ok(task) => task,
         Err((status, reason)) => return error(status, &reason),
@@ -927,10 +844,6 @@ async fn post_refresh(shared: &Shared, cancel: &CancellationToken, req: Request<
 
     let stale = || error(StatusCode::CONFLICT, swoop_i18n::tr!("刷新地址请求已失效"));
     let (mut pending, decision) = {
-        let pairing = shared.pairing.lock().unwrap();
-        if !pairing.accepts(authorization.as_deref()) {
-            return pairing_required();
-        }
         let mut entries = shared.refresh_entries();
         if !entries.contains_key(&task.id) || cancel.is_cancelled() {
             return stale();
@@ -984,15 +897,14 @@ async fn post_refresh(shared: &Shared, cancel: &CancellationToken, req: Request<
         }
     }
 
-    // 在更新前再核对配对与本次确认，防止令牌重置、取消或服务重启后使用旧请求。
+    // 在更新前再核对本次确认，防止取消或服务重启后使用旧请求。
     let updated = {
-        let pairing = shared.pairing.lock().unwrap();
         let entries = shared.refresh.lock().unwrap();
         let entry = entries
             .get(&task.id)
             .filter(|entry| entry.approval.as_ref().is_some_and(|approval| approval.token == pending.token));
         let Some(entry) = entry else { return stale() };
-        if !pairing.accepts(authorization.as_deref()) || cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return stale();
         }
         shared.engine.refresh_task_url(&entry.target, &url, headers)
@@ -1019,12 +931,7 @@ fn handoff_expired(pending: Option<PendingAsk<'_>>) -> Response<Full<Bytes>> {
     error(StatusCode::CONFLICT, reason)
 }
 
-async fn post_task(
-    shared: &Shared,
-    stopped: &CancellationToken,
-    revoked: &CancellationToken,
-    req: Request<Incoming>,
-) -> Response<Full<Bytes>> {
+async fn post_task(shared: &Shared, stopped: &CancellationToken, req: Request<Incoming>) -> Response<Full<Bytes>> {
     let received = Instant::now();
     let task: TaskRequest = match read_json(req).await {
         Ok(task) => task,
@@ -1081,7 +988,7 @@ async fn post_task(
             BridgeMode::Silent => None,
         };
         let pending = (mode == BridgeMode::Ask && matches!(early, None | Some(Ok(Ok(_)))))
-            .then(|| PendingAsk::begin(shared, stopped, revoked, &task.url, &headers, source.clone()));
+            .then(|| PendingAsk::begin(shared, stopped, &task.url, &headers, source.clone()));
         let probed = match early {
             Some(probed) => probed,
             None => probe.await,
@@ -1206,15 +1113,6 @@ fn reply(status: StatusCode, body: serde_json::Value) -> Response<Full<Bytes>> {
         .expect(swoop_i18n::tr!("静态响应头"))
 }
 
-fn pairing_required() -> Response<Full<Bytes>> {
-    let mut response = reply(
-        StatusCode::UNAUTHORIZED,
-        json!({ "code": "pairing_required", "error": swoop_i18n::tr!("请更新浏览器扩展，并在扩展设置中粘贴 Swoop 配对令牌") }),
-    );
-    response.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
-}
-
 fn error(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
     reply(status, json!({ "error": msg }))
 }
@@ -1333,12 +1231,11 @@ mod tests {
         rt: tokio::runtime::Runtime,
         engine: Arc<Engine>,
         bridge: Bridge,
-        store: Store,
         base: String,
         dir: tempfile::TempDir,
     }
 
-    // 桥接与下载夹具都只访问回环地址，避免把测试令牌和 Cookie 交给系统代理。
+    // 桥接与下载夹具都只访问回环地址，避免把 Cookie 交给系统代理。
     fn local_client() -> reqwest::Client {
         reqwest::Client::builder().no_proxy().build().unwrap()
     }
@@ -1356,10 +1253,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut bridge = Bridge::new(rt.handle().clone(), engine.clone(), mode, dir.path().to_path_buf(), || {});
         Arc::get_mut(&mut bridge.shared).unwrap().ask_wait = ask_wait;
-        let store = Store::in_memory().unwrap();
-        bridge.load_pairing_token(&store).unwrap();
         let port = bridge.start(0).unwrap();
-        Fixture { rt, engine, bridge, store, base: format!("http://127.0.0.1:{port}"), dir }
+        Fixture { rt, engine, bridge, base: format!("http://127.0.0.1:{port}"), dir }
     }
 
     fn execute(f: &Fixture, request: reqwest::RequestBuilder) -> (u16, serde_json::Value) {
@@ -1378,7 +1273,6 @@ mod tests {
     fn post(f: &Fixture, body: serde_json::Value, origin: Option<&str>) -> (u16, serde_json::Value) {
         let mut req = local_client()
             .post(format!("{}/tasks", f.base))
-            .bearer_auth(f.bridge.pairing_token().unwrap())
             .header("content-type", "application/json")
             .body(body.to_string());
         if let Some(o) = origin {
@@ -1388,90 +1282,33 @@ mod tests {
     }
 
     #[test]
-    fn ping_is_public_but_only_a_paired_extension_records_a_heartbeat() {
-        let f = fixture(BridgeMode::Silent);
-        let token = f.bridge.pairing_token().unwrap();
+    fn ping_records_heartbeat_without_credentials_until_restart() {
+        let mut f = fixture(BridgeMode::Silent);
         let client = local_client();
-        for (auth, paired) in [(None, false), (Some("wrong"), false), (Some(token.as_str()), true)] {
-            let mut request = client.get(format!("{}/ping", f.base));
-            if let Some(auth) = auth {
-                request = request.bearer_auth(auth);
-            }
-            let (status, body) = execute(&f, request);
-            assert_eq!(status, 200);
-            assert!(!body.to_string().contains(&token));
-            assert_eq!(body["app"], "swoop");
-            assert_eq!(body["media_handoff"], true);
-            assert_eq!(body["protocol"], 2);
-            assert_eq!(body["paired"], paired);
-            assert_eq!(f.bridge.last_ping().is_some(), paired);
-            if paired {
-                for (key, value) in protocol()["ping"].as_object().unwrap() {
-                    assert_eq!(&body[key], value, "/ping 的 {key} 与协议夹具不一致");
-                }
-            }
-        }
-        f.bridge.reset_pairing_token(&f.store).unwrap();
+        let ping = || client.get(format!("{}/ping", f.base));
+        assert_eq!(execute(&f, ping().header(ORIGIN, "https://example.test")).0, 403);
+        assert!(f.bridge.last_ping().is_none());
+
+        let (status, body) = execute(&f, ping().header(ORIGIN, "chrome-extension://abc"));
+        assert_eq!(status, 200);
+        assert!(f.bridge.last_ping().is_some());
+        let mut expected = protocol()["ping"].clone();
+        expected["version"] = json!(env!("CARGO_PKG_VERSION"));
+        assert_eq!(body, expected);
+
+        f.bridge.start(0).unwrap();
         assert!(f.bridge.last_ping().is_none());
     }
 
     #[test]
-    fn failed_reset_preserves_the_active_and_persisted_token() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("settings.db");
-        let store = Store::open(&db).unwrap();
-        let mut pairing = Pairing::default();
-        pairing.reset(&store).unwrap();
-        let original = pairing.token.clone().unwrap();
-        let revoked = pairing.revoked.clone();
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER deny_reset BEFORE UPDATE ON settings BEGIN SELECT RAISE(ABORT,'denied'); END",
-            )
-            .unwrap();
-        assert!(pairing.reset(&store).is_err());
-        assert!(!revoked.is_cancelled());
-        assert_eq!(store.get_setting(PAIRING_KEY).unwrap().as_deref(), Some(original.as_str()));
-        assert!(pairing.accepts(Some(&format!("Bearer {original}"))));
-    }
-
-    #[test]
-    fn tasks_require_pairing_with_or_without_extension_origin_and_reset_revokes_previous_token() {
+    fn tasks_accept_extension_and_local_requests_without_credentials() {
         let f = fixture(BridgeMode::Ask);
-        let original = f.bridge.pairing_token().unwrap();
-        f.bridge.load_pairing_token(&f.store).unwrap();
-        assert_eq!(f.bridge.pairing_token().as_deref(), Some(original.as_str()));
-        f.bridge.reset_pairing_token(&f.store).unwrap();
-        let current = f.bridge.pairing_token().unwrap();
-        assert_ne!(current, original);
-        f.bridge.load_pairing_token(&f.store).unwrap();
-        assert_eq!(f.bridge.pairing_token(), Some(current.clone()));
-        let client = local_client();
         let task = json!({ "url": "https://example.test/demo.m3u8", "media": "hls" });
         for origin in [None, Some("chrome-extension://abc"), Some("moz-extension://abc")] {
-            for credential in [None, Some("wrong"), Some(original.as_str())] {
-                let mut request = client
-                    .post(format!("{}/tasks", f.base))
-                    .header("content-type", "application/json")
-                    .body(task.to_string());
-                if let Some(s) = origin {
-                    request = request.header("Origin", s);
-                }
-                if let Some(s) = credential {
-                    request = request.bearer_auth(s);
-                }
-                let (status, body) = execute(&f, request);
-                assert_eq!(status, 401);
-                assert_eq!(body["code"], "pairing_required");
-                assert_eq!(body["error"], swoop_i18n::tr!("请更新浏览器扩展，并在扩展设置中粘贴 Swoop 配对令牌"));
-            }
+            let (status, body) = post(&f, task.clone(), origin);
+            assert_eq!(status, 200, "{body}");
+            assert!(matches!(f.bridge.try_recv(), Some(BridgeEvent::Media { .. })));
         }
-        assert!(f.bridge.try_recv().is_none());
-        assert!(f.engine.snapshot().is_empty());
-        let (status, _) = post(&f, task, None);
-        assert_eq!(status, 200, "新令牌可立即交接媒体");
-        assert!(matches!(f.bridge.try_recv(), Some(BridgeEvent::Media { .. })));
     }
 
     const REFRESH_PAGE: &str = "https://example.test/downloads?id=1";
@@ -1524,7 +1361,6 @@ mod tests {
     fn refresh_request(f: &Fixture, body: &serde_json::Value) -> reqwest::RequestBuilder {
         local_client()
             .post(format!("{}/refresh", f.base))
-            .bearer_auth(f.bridge.pairing_token().unwrap())
             .header(CONTENT_TYPE, "application/json")
             .body(body.to_string())
     }
@@ -1541,37 +1377,23 @@ mod tests {
     }
 
     #[test]
-    fn refresh_endpoints_require_pairing_and_do_not_expose_candidates_to_web_pages() {
+    fn refresh_is_visible_to_extensions_but_rejects_web_origins() {
         let f = fixture(BridgeMode::Silent);
         let client = local_client();
         let (id, _) = failed_browser_task(&f);
-        let old = f.bridge.pairing_token().unwrap();
-        f.bridge.reset_pairing_token(&f.store).unwrap();
         assert_eq!(f.bridge.arm_refresh(id).unwrap(), REFRESH_PAGE);
         for method in [Method::GET, Method::POST] {
-            for authorization in [None, Some("wrong"), Some(old.as_str())] {
-                let mut req = client.request(method.clone(), format!("{}/refresh", f.base));
-                if let Some(authorization) = authorization {
-                    req = req.bearer_auth(authorization);
-                }
-                let (status, response) = execute(&f, req);
-                assert_eq!(status, 401);
-                assert_eq!(response["code"], "pairing_required");
-            }
+            let request = client.request(method, format!("{}/refresh", f.base)).header(ORIGIN, "https://evil.example");
+            let (status, response) = execute(&f, request);
+            assert_eq!(status, 403);
+            assert!(response.get("candidates").is_none());
         }
-        let (status, _) = execute(
-            &f,
-            client
-                .get(format!("{}/refresh", f.base))
-                .bearer_auth(f.bridge.pairing_token().unwrap())
-                .header(ORIGIN, "https://evil.example"),
-        );
-        assert_eq!(status, 403);
-        let (_, ping) = execute(&f, client.get(format!("{}/ping", f.base)));
-        assert_ne!(ping["refresh_pending"], true);
-        let (_, ping) =
-            execute(&f, client.get(format!("{}/ping", f.base)).bearer_auth(f.bridge.pairing_token().unwrap()));
+        let extension_get = |path| client.get(format!("{}{path}", f.base)).header(ORIGIN, "moz-extension://abc");
+        let (_, ping) = execute(&f, extension_get("/ping"));
         assert_eq!(ping["refresh_pending"], true);
+        let (status, response) = execute(&f, extension_get("/refresh"));
+        assert_eq!(status, 200);
+        assert_eq!(response["candidates"][0]["id"], id.0);
         assert!(f.bridge.try_recv().is_none());
     }
 
@@ -1582,7 +1404,7 @@ mod tests {
         let client = local_client();
         let url = "https://example.test/tokenized/report.pdf?token=new";
         let body = refresh_body(id, url);
-        let get = || client.get(format!("{}/refresh", f.base)).bearer_auth(f.bridge.pairing_token().unwrap());
+        let get = || client.get(format!("{}/refresh", f.base));
         assert_eq!(execute(&f, get()), (200, json!({"candidates": []})));
         assert_eq!(execute(&f, refresh_request(&f, &body)).0, 409);
         assert_eq!(f.bridge.arm_refresh(id).unwrap(), REFRESH_PAGE);
@@ -1621,8 +1443,7 @@ mod tests {
         let (id, _) = failed_browser_task(&f);
         let (another, _) = failed_browser_task(&f);
         f.bridge.arm_refresh(id).unwrap();
-        let candidates =
-            local_client().get(format!("{}/refresh", f.base)).bearer_auth(f.bridge.pairing_token().unwrap());
+        let candidates = local_client().get(format!("{}/refresh", f.base));
         let (status, response) = execute(&f, candidates);
         assert_eq!(status, 200);
         assert_eq!(response["candidates"].as_array().unwrap().len(), 1);
@@ -1706,27 +1527,26 @@ mod tests {
     }
 
     #[test]
-    fn refresh_disconnect_reset_and_stop_withdraw_pending_confirmation() {
+    fn refresh_disconnect_and_stop_withdraw_pending_confirmation() {
         let mut f = fixture(BridgeMode::Silent);
         let (id, original) = failed_browser_task(&f);
         let body = refresh_body(id, "https://example.test/new/report.pdf").to_string();
-        for reason in ["disconnect", "reset", "stop"] {
+        for reason in ["disconnect", "stop"] {
             f.bridge.arm_refresh(id).unwrap();
             let mut stream = std::net::TcpStream::connect(f.base.trim_start_matches("http://")).unwrap();
             write!(
                 stream,
-                "POST /refresh HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                "POST /refresh HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                 f.base.trim_start_matches("http://"),
-                f.bridge.pairing_token().unwrap(),
                 body.len(),
                 body,
-            ).unwrap();
+            )
+            .unwrap();
             let BridgeEvent::RefreshProposed { token, .. } = next_bridge_event(&f) else {
                 panic!("应请求用户确认地址");
             };
             match reason {
                 "disconnect" => stream.shutdown(std::net::Shutdown::Both).unwrap(),
-                "reset" => f.bridge.reset_pairing_token(&f.store).unwrap(),
                 "stop" => f.bridge.stop(),
                 _ => unreachable!(),
             }
@@ -1823,14 +1643,12 @@ mod tests {
         url: &str,
     ) -> (std::thread::JoinHandle<(u16, serde_json::Value)>, u64, ProbeInfo, Option<AskReply>) {
         let base = f.base.clone();
-        let pairing_token = f.bridge.pairing_token().unwrap();
         let body = json!({ "url": url, "headers": [["Cookie", "token=1"]], "await_user": true });
         let waiting = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async {
                 let resp = local_client()
                     .post(format!("{base}/tasks"))
-                    .bearer_auth(pairing_token)
                     .header("content-type", "application/json")
                     .body(body.to_string())
                     .send()
@@ -1951,19 +1769,15 @@ mod tests {
     fn handoff_budget_cannot_extend_the_dialog_limit() {
         let limit = Duration::from_millis(100);
         let f = fixture_with(BridgeMode::Ask, limit);
-        let request = local_client()
-            .post(format!("{}/tasks", f.base))
-            .bearer_auth(f.bridge.pairing_token().unwrap())
-            .header(CONTENT_TYPE, "application/json")
-            .body(
-                json!({
-                    "url": file_server(b"test"),
-                    "headers": [["Cookie", "token=1"]],
-                    "await_user": true,
-                    "handoff_timeout_ms": 1_500,
-                })
-                .to_string(),
-            );
+        let request = local_client().post(format!("{}/tasks", f.base)).header(CONTENT_TYPE, "application/json").body(
+            json!({
+                "url": file_server(b"test"),
+                "headers": [["Cookie", "token=1"]],
+                "await_user": true,
+                "handoff_timeout_ms": 1_500,
+            })
+            .to_string(),
+        );
         let result = f.rt.spawn(async move { request.send().await.unwrap() });
         assert!(matches!(next_bridge_event(&f), BridgeEvent::AskPending { .. }));
         let BridgeEvent::Ask { reply: Some(reply), .. } = next_bridge_event(&f) else {
@@ -2038,24 +1852,6 @@ mod tests {
         assert!(!reply.waiting());
         assert!(!reply.accept(TaskId(1)));
         assert!(matches!(f.bridge.try_recv(), Some(BridgeEvent::AskWithdrawn { token: t, .. }) if t == token));
-        assert!(f.engine.snapshot().is_empty());
-    }
-
-    #[test]
-    fn reset_withdraws_a_pending_ask_and_invalidates_its_reply() {
-        let f = fixture(BridgeMode::Ask);
-        let (waiting, token, _, reply) = post_awaiting(&f, &file_server(b"test"));
-        let reply = reply.unwrap();
-        f.bridge.reset_pairing_token(&f.store).unwrap();
-        assert!(matches!(
-            next_bridge_event(&f),
-            BridgeEvent::AskWithdrawn { token: t, reason }
-            if t == token && reason == swoop_i18n::tr!("配对令牌已重置")
-        ));
-        let (status, body) = waiting.join().unwrap();
-        assert_eq!(status, 401);
-        assert_eq!(body["code"], "pairing_required");
-        assert!(!reply.waiting());
         assert!(f.engine.snapshot().is_empty());
     }
 
@@ -2196,7 +1992,7 @@ mod tests {
             mode: Mutex::new(BridgeMode::Ask),
             dir: Mutex::new(PathBuf::new()),
             categories: Mutex::new(crate::categories::Categories::default()),
-            pairing: Mutex::default(),
+            last_ping: Mutex::default(),
             refresh: Mutex::default(),
             next_token: AtomicU64::new(7),
             ask_wait: ASK_WAIT,
@@ -2204,14 +2000,7 @@ mod tests {
             wake: Box::new(|| {}),
         };
         let running = CancellationToken::new();
-        drop(PendingAsk::begin(
-            &shared,
-            &running,
-            &running,
-            "https://example.test/a.zip",
-            &[],
-            BrowserDownload::default(),
-        ));
+        drop(PendingAsk::begin(&shared, &running, "https://example.test/a.zip", &[], BrowserDownload::default()));
         assert!(matches!(rx.try_recv(), Ok(BridgeEvent::AskPending { token: 7, .. })));
         assert!(matches!(rx.try_recv(), Ok(BridgeEvent::AskWithdrawn { token: 7, .. })));
         assert!(rx.try_recv().is_err());
@@ -2443,7 +2232,6 @@ mod tests {
             let client = local_client();
             let text_plain = client
                 .post(format!("{}/tasks", f.base))
-                .bearer_auth(f.bridge.pairing_token().unwrap())
                 .header("content-type", "text/plain")
                 .body(r#"{"url":"http://a/b"}"#)
                 .send()
@@ -2453,7 +2241,6 @@ mod tests {
             assert_eq!(text_plain, 415);
             let huge = client
                 .post(format!("{}/tasks", f.base))
-                .bearer_auth(f.bridge.pairing_token().unwrap())
                 .header("content-type", "application/json")
                 .body(vec![b' '; MAX_BODY + 1])
                 .send()

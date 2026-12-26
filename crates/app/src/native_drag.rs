@@ -214,7 +214,7 @@ fn drop_urls(text: &str) -> Option<String> {
         {
             return None;
         }
-        let literal = url.to_string().replace('{', "%7B").replace('}', "%7D");
+        let literal = crate::batch::normalized_url(line, url).ok()?.replace('{', "%7B").replace('}', "%7D");
         if !urls.contains(&literal) {
             urls.push(literal);
         }
@@ -270,6 +270,16 @@ mod tests {
         assert!(!files(&[]).droppable());
         assert!(!DropPayload::Files(vec![PathBuf::from("a.txt"); 1001]).droppable());
     }
+    #[test]
+    fn native_urls_keep_ftp_ports_and_literal_braces_through_batch_parsing() {
+        let input = "FTP://ONE.TEST:21/{1..2}.zip\nftp://one.test:21/{1..2}.zip\nhttps://ONE.TEST:443/get?q={a..z}";
+        let dropped = drop_urls(input).unwrap();
+        assert_eq!(dropped, "ftp://one.test:21/%7B1..2%7D.zip\nhttps://one.test/get?q=%7Ba..z%7D");
+        assert_eq!(crate::batch::parse(&dropped, 2).unwrap().join("\n"), dropped);
+        assert!(drop_urls("ftp://@one.test:21/file").is_none());
+        assert!(drop_urls("ftp://user:password@one.test:21/file").is_none());
+    }
+
     #[test]
     fn native_urls_are_literal_bounded_and_do_not_import_credentials() {
         assert_eq!(

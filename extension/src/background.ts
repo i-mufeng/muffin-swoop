@@ -4,15 +4,15 @@ import { browser, isFirefox } from "./browser";
 // 交接协议（docs/browser-extension.md §3）：先拿住浏览器下载（Chromium 不确定文件名，Firefox 暂停），
 // Swoop 确认接手（200）才取消；其它任何情况都放行浏览器下载，用户无感。
 
-import { connectionIssue, ping, refreshCandidates, sendRefresh, sendTask, type BridgeStatus, type PairedBridge, type HandoffResult, type TaskBody } from "./api";
+import { connectionIssue, ping, refreshCandidates, sendRefresh, sendTask, type BridgeStatus, type ConnectedBridge, type HandoffResult, type TaskBody } from "./api";
 import { badgeFor } from "./badge";
 import { clearExpiredClicks, consumeBypass, recordClick } from "./bypass";
 import { cookieHeader, mediaCookies, type CookieScope } from "./cookies";
-import { BYPASS_LIFETIME, downloadResponseSize, knownSize, matchesBypass, matchRefreshCandidate, shouldIntercept, shouldOpenWelcome, manualDownloadBlock, sourcePage, type BypassClick } from "./rules";
+import { BYPASS_LIFETIME, downloadResponseSize, knownSize, matchesBypass, matchRefreshCandidate, shouldIntercept, shouldOpenWelcome, manualDownloadBlock, sourcePage, type BypassClick, type RefreshCandidate } from "./rules";
 import { loadPageBatch, openPageLinks, savePageResult } from "./page-tasks";
 import { clearPagePolicy, recordPagePolicy } from "./page-policy";
 import { contextHeaders, safeReferrer, redirectTarget, RedirectLog } from "./request-context";
-import { loadSettings, loadState, pairingToken, saveState, type LastResult } from "./settings";
+import { loadSettings, loadState, saveState, type LastResult } from "./settings";
 import { MediaCatalog } from "./media-catalog";
 import { translate } from "./i18n";
 
@@ -86,7 +86,7 @@ async function refreshBadge(): Promise<void> {
 
 async function heartbeat(): Promise<BridgeStatus> {
   const settings = await loadSettings();
-  const connection = settings.enabled ? (await ping(settings.port, await pairingToken(settings.port))).status : "offline";
+  const connection = settings.enabled ? (await ping(settings.port)).status : "offline";
   await saveState({ connection });
   await refreshBadge();
   await mediaCatalog.cleanup().catch(() => {});
@@ -125,7 +125,7 @@ browser.alarms.onAlarm.addListener((alarm) => {
 });
 // 设置页改了端口/开关：立刻重新探测
 browser.storage.onChanged.addListener((changes, area) => {
-  if (area === "sync" || (area === "local" && changes.bridgePairing)) void heartbeat();
+  if (area === "sync") void heartbeat();
   if (area === "sync" && changes.language) {
     void refreshMenus().catch((error: unknown) => console.warn("Swoop context menu refresh failed", error));
   }
@@ -208,21 +208,20 @@ async function record(url: string, result: HandoffResult, fellBack: boolean): Pr
     ? { ok: true, url, fileName: result.fileName, size: result.size, fellBack: false, at: Date.now() }
     : { ok: false, url, error: result.error, fellBack, at: Date.now() };
   await saveState({ lastResult, unseenFailure: !result.ok,
-    ...(result.ok ? { connection: "connected" } : result.error === connectionIssue.unpaired ? { connection: "unpaired" } : {}),
+    ...(result.ok ? { connection: "connected" } : result.error === connectionIssue.legacy ? { connection: "legacy" } : {}),
   });
   await refreshBadge();
 }
 
 /** 过滤并确认 Swoop 在线；返回 undefined 表示这次下载不碰。 */
-async function readyToTake(item: chrome.downloads.DownloadItem, deadline?: number): Promise<PairedBridge | undefined> {
+async function readyToTake(item: chrome.downloads.DownloadItem, deadline?: number): Promise<ConnectedBridge | undefined> {
   const settings = await loadSettings();
   if (!shouldIntercept(item, settings).take) return undefined;
   if (await consumeBypass(item)) return undefined;
   // Swoop 没开就完全不碰这次下载
-  const token = await pairingToken(settings.port);
   const probeMs = deadline === undefined ? 800 : Math.min(800, deadline - performance.now());
   if (probeMs <= 0) return undefined;
-  const bridge = await ping(settings.port, token, probeMs);
+  const bridge = await ping(settings.port, probeMs);
   if (bridge.status !== "connected") {
     await saveState({ connection: bridge.status });
     await refreshBadge();
@@ -274,36 +273,66 @@ async function waitForPartialData(id: number): Promise<chrome.downloads.Download
   return progressed;
 }
 
-async function submitAutomatic(bridge: PairedBridge, body: TaskBody, deadline?: number, firefox?: { id: number; ranges: boolean }): Promise<HandoffResult> {
-  if (!bridge.refreshPending) return sendTask(bridge, body, deadline);
+// 事件里的 filename 是建议名。重新查询得到的 filename 是实际目标路径，有值时 Chromium 已自行放行。
+function waitingForFilename(current: chrome.downloads.DownloadItem | undefined): boolean {
+  return current?.state === "in_progress" && !current.paused && !current.filename;
+}
+
+async function submitAutomatic(bridge: ConnectedBridge, body: TaskBody, id: number, deadline?: number,
+  firefoxRanges?: boolean): Promise<HandoffResult | undefined> {
   const timeoutError = { ok: false, error: "Swoop 响应超时，请先检查任务列表再重试" } as const;
   try {
-    const lookupMs = deadline === undefined ? 1500 : Math.min(1500, deadline - performance.now());
-    if (lookupMs <= 0) return timeoutError;
-    const candidates = await refreshCandidates(bridge, lookupMs);
-    if (!candidates.length) return { ok: false, error: "刷新地址请求已失效" };
-    const match = matchRefreshCandidate(candidates, body.filename, body.size, body.source_page);
-    if (match === "ambiguous") return { ok: false, error: "有多个待刷新的任务符合本次下载，请在 Swoop 中只保留一个待刷新任务" };
-    if (match === "incomplete") return { ok: false, error: "缺少文件名、大小或来源页，无法确认要刷新的任务" };
+    let match: RefreshCandidate | undefined;
+    if (bridge.refreshPending) {
+      const lookupMs = deadline === undefined ? 1500 : Math.min(1500, deadline - performance.now());
+      if (lookupMs <= 0) return timeoutError;
+      const candidates = await refreshCandidates(bridge, lookupMs);
+      if (!candidates.length) return { ok: false, error: "刷新地址请求已失效" };
+      const found = matchRefreshCandidate(candidates, body.filename, body.size, body.source_page);
+      if (found === "ambiguous") return { ok: false, error: "有多个待刷新的任务符合本次下载，请在 Swoop 中只保留一个待刷新任务" };
+      if (found === "incomplete") return { ok: false, error: "缺少文件名、大小或来源页，无法确认要刷新的任务" };
+      match = found;
+    }
+    // 设置、Cookie 和候选查询期间，浏览器可能已经完成或取消下载。最后一次异步查询后再计算提交预算。
+    if (deadline !== undefined) {
+      if (performance.now() >= deadline) return;
+      const [current] = await browser.downloads.search({ id }).catch(() => []);
+      if (!waitingForFilename(current)) return;
+    }
     const remaining = deadline === undefined ? 15_000 : deadline - performance.now();
     if (remaining <= 0 || (match && remaining < REFRESH_MIN_BUDGET_MS)) return timeoutError;
-    if (firefox) {
-      if (match && !firefox.ranges) {
+    if (firefoxRanges !== undefined) {
+      if (match && !firefoxRanges) {
         return { ok: false, error: "浏览器无法在确认期间暂停并恢复此下载" };
       }
-      try { await browser.downloads.pause(firefox.id); }
+      try { await browser.downloads.pause(id); }
       catch { return { ok: false, error: "浏览器无法在确认期间暂停并恢复此下载" }; }
     }
     const result = match ? await sendRefresh(bridge, body, match, remaining) : await sendTask(bridge, body, deadline);
-    if (firefox && !result.ok) await browser.downloads.resume(firefox.id).catch(() => {});
+    if (firefoxRanges !== undefined && !result.ok) await browser.downloads.resume(id).catch(() => {});
     return result;
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : "无法连接 Swoop" };
   }
 }
 
+// cancel() 对已完成的下载也会正常返回。只清理确认已取消的记录，绝不删除已经保存的文件。
+async function cancelChromiumDownload(id: number, deadline: number): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await browser.downloads.cancel(id).catch(() => {});
+    const [current] = await browser.downloads.search({ id });
+    if (!current) return true;
+    if (current.state === "interrupted") {
+      if (current.error === "USER_CANCELED") await browser.downloads.erase({ id }).catch(() => {});
+      return true;
+    }
+    if (!waitingForFilename(current) || performance.now() >= deadline) break;
+  }
+  return false;
+}
+
 /** 提交给 Swoop；接手成功就取消并抹掉浏览器下载，返回 true。 */
-async function handOff(item: chrome.downloads.DownloadItem, bridge: PairedBridge, deadline?: number, holdFirefox = false): Promise<boolean> {
+async function handOff(item: chrome.downloads.DownloadItem, bridge: ConnectedBridge, deadline?: number, holdFirefox = false): Promise<boolean> {
   if (holdFirefox && (!(item.bytesReceived > 0) || downloadContext(item, false).awaitingHeaders)) {
     const progressed = await waitForPartialData(item.id);
     if (!progressed) return false;
@@ -325,25 +354,34 @@ async function handOff(item: chrome.downloads.DownloadItem, bridge: PairedBridge
   body.source_page = context.page;
   body.filename = item.filename?.split(/[\\/]/).pop() || undefined;
   if (bridge.askWaitSecs > 0) body.await_user = true;
-  const firefox = holdFirefox ? { id: item.id, ranges: context.ranges || item.canResume } : undefined;
-  const submitted = submitAutomatic(bridge, body, deadline, firefox);
+  const firefoxRanges = holdFirefox ? context.ranges || !!item.canResume : undefined;
+  const submitted = submitAutomatic(bridge, body, item.id, deadline, firefoxRanges);
   const result = await (deadline === undefined ? keepingAlive(submitted) : submitted);
+  if (!result) return false;
 
   if (result.ok) {
-    // 事件循环繁忙时，成功响应可能先于已到期的定时器被处理。此时绝不能再取消浏览器下载。
-    if (deadline !== undefined && performance.now() >= deadline) return false;
-    await browser.downloads.cancel(item.id).catch(() => {});
-    await browser.downloads.erase({ id: item.id }).catch(() => {});
+    if (deadline !== undefined) {
+      // 事件循环繁忙时，成功响应可能先于已到期的定时器被处理。此时绝不能再取消浏览器下载。
+      if (performance.now() >= deadline) return false;
+      if (!await cancelChromiumDownload(item.id, deadline).catch(() => false)) {
+        await record(url, { ok: false, error: "Swoop 已接收任务，但无法确认浏览器已取消下载，请检查是否重复" }, false).catch(() => {});
+        return true;
+      }
+    } else {
+      await browser.downloads.cancel(item.id).catch(() => {});
+      await browser.downloads.erase({ id: item.id }).catch(() => {});
+    }
   }
   await record(url, result, true).catch(() => {});
   return result.ok;
 }
 
-// Chromium：浏览器要等文件名确定后才把下载交给下载面板 / 另存为对话框。
-// 在这里拿住回调交给 Swoop，接手成功就直接取消、不 suggest，Edge / Chrome 的下载面板不会弹出；
-// 失败再 suggest 放行，浏览器照常下载。此阶段下载不会完成，所以不需要 pause。
+// Chromium 的计时早于扩展收到回调。用下载开始时间扣除唤醒、排队等耗时，之后用单调时钟计时。
 async function onDeterminingFilename(item: chrome.downloads.DownloadItem): Promise<boolean> {
-  const deadline = performance.now() + FILENAME_BUDGET_MS;
+  const started = Date.parse(item.startTime);
+  const age = Number.isFinite(started) ? Math.max(0, Date.now() - started) : 0;
+  if (age >= FILENAME_BUDGET_MS) return false;
+  const deadline = performance.now() + FILENAME_BUDGET_MS - age;
   const bridge = await readyToTake(item, deadline);
   return bridge !== undefined && handOff(item, bridge, deadline);
 }
@@ -396,7 +434,7 @@ async function submitManual({ url, referrer, incognito, tabId, pageUrl, referrer
   if (/^ftps?:$/.test(new URL(url).protocol) && !/^https?:\/\//i.test(referrer ?? "")) {
     return { ok: false, error: "请在普通网页上使用此功能" };
   }
-  const bridge = await ping(settings.port, await pairingToken(settings.port));
+  const bridge = await ping(settings.port);
   if (bridge.status !== "connected") {
     await saveState({ connection: bridge.status });
     return { ok: false, error: connectionIssue[bridge.status] };

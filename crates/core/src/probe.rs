@@ -7,6 +7,7 @@ use reqwest::{Client, StatusCode};
 use url::Url;
 
 use crate::error::{Error, Result};
+use crate::network::NetworkResponse;
 use crate::util::sanitize_file_name;
 
 #[derive(Clone, Debug)]
@@ -51,22 +52,43 @@ pub fn build_headers(pairs: &[(String, String)]) -> Result<HeaderMap> {
 /// `headers` 会附加到请求上，其中的 User-Agent 覆盖 client 默认值。
 /// client 必须关闭自动重定向，才能由这里逐跳执行敏感头过滤；通常使用 Engine::probe_url。
 pub async fn probe(client: &Client, url: &Url, headers: &HeaderMap) -> Result<ProbeInfo> {
-    let mut request_headers = headers.clone();
-    request_headers.insert(header::RANGE, header::HeaderValue::from_static("bytes=0-0"));
-    let mut resp = crate::network::get_following_redirects(client, url, &request_headers).await?;
-    if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
-        resp = crate::network::get_following_redirects(client, url, headers).await?;
-    }
-    probe_info(resp.status(), resp.headers(), resp.url().clone())
+    probe_with(headers, |h| async move {
+        crate::network::get_following_redirects(client, url, &h).await.map(NetworkResponse::Http)
+    })
+    .await
 }
 
-pub(crate) async fn probe_network(network: &crate::network::NetworkRuntime, url: &Url, headers: &HeaderMap) -> Result<ProbeInfo> {
+pub(crate) async fn probe_network(
+    network: &crate::network::NetworkRuntime,
+    url: &Url,
+    headers: &HeaderMap,
+) -> Result<ProbeInfo> {
+    probe_with(headers, |h| async move { network.get(url, &h).await }).await
+}
+
+/// 有些网关拒绝带 Range 的 GET。认证、限流和临时服务错误仍由原来的处理路径负责。
+pub(crate) fn range_rejected(status: StatusCode) -> bool {
+    matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::RANGE_NOT_SATISFIABLE)
+}
+
+async fn probe_with<F: Future<Output = Result<NetworkResponse>>>(
+    headers: &HeaderMap,
+    get: impl Fn(HeaderMap) -> F,
+) -> Result<ProbeInfo> {
     let mut request_headers = headers.clone();
     request_headers.insert(header::RANGE, header::HeaderValue::from_static("bytes=0-0"));
-    let mut resp = network.get(url, &request_headers).await?;
-    if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
-        // 空文件没有第 0 个字节，`bytes=0-0` 无法满足；不带 Range 再问一次才知道文件本身是否可取。
-        resp = network.get(url, headers).await?;
+    let mut resp = get(request_headers).await?;
+    // 缺失总长时，无法区分服务端限制的第一段和完整文件。也不能把片段长度当成总长。
+    let unusable = resp.status() == StatusCode::PARTIAL_CONTENT
+        && (content_range_bounds(resp.headers()) != Some((0, 0)) || content_range_total(resp.headers()).is_none());
+    if range_rejected(resp.status()) || unusable {
+        drop(resp);
+        let mut plain = headers.clone();
+        plain.remove(header::RANGE);
+        resp = get(plain).await?;
+        if resp.status() == StatusCode::PARTIAL_CONTENT {
+            return Err(Error::RangeMismatch);
+        }
     }
     probe_info(resp.status(), resp.headers(), resp.url().clone())
 }
@@ -87,19 +109,15 @@ fn probe_info(status: StatusCode, headers: &HeaderMap, final_url: Url) -> Result
     let file_name = file_name_from(headers, &final_url);
     let etag = header_string(headers, header::ETAG);
     let last_modified = header_string(headers, header::LAST_MODIFIED);
-    let content_type = header_string(headers, header::CONTENT_TYPE)
-        .and_then(|v| v.split(';').next().map(|m| m.trim().to_ascii_lowercase()))
-        .filter(|m| !m.is_empty());
+    let content_type = mime_type(headers);
 
-    Ok(ProbeInfo {
-        final_url,
-        file_name,
-        size,
-        resumable,
-        etag,
-        last_modified,
-        content_type,
-    })
+    Ok(ProbeInfo { final_url, file_name, size, resumable, etag, last_modified, content_type })
+}
+
+pub(crate) fn mime_type(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let mime = value.split(';').next()?.trim();
+    (!mime.is_empty()).then(|| mime.to_ascii_lowercase())
 }
 
 fn header_string(h: &HeaderMap, name: header::HeaderName) -> Option<String> {
@@ -117,24 +135,34 @@ fn content_length(h: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
-/// `Content-Range: bytes 0-0/12345` → 12345；`*` → None
-pub fn content_range_total(h: &HeaderMap) -> Option<u64> {
-    let v = h.get(header::CONTENT_RANGE)?.to_str().ok()?;
-    let total = v.rsplit('/').next()?.trim();
-    total.parse().ok()
-}
-
-/// `Content-Range: bytes 100-199/12345` → (100, 199)；`bytes */12345` 等没有具体范围的写法 → None
-pub(crate) fn content_range_bounds(h: &HeaderMap) -> Option<(u64, u64)> {
+fn byte_range(h: &HeaderMap) -> Option<(&str, &str)> {
     let v = h.get(header::CONTENT_RANGE)?.to_str().ok()?.trim();
     let (unit, rest) = v.split_once(' ')?;
     if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
-    let (range, _total) = rest.trim().split_once('/')?;
-    let (first, last) = range.trim().split_once('-')?;
-    let (first, last) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
-    (first <= last).then_some((first, last))
+    let (range, total) = rest.split_once('/')?;
+    Some((range.trim(), total.trim()))
+}
+
+/// `Content-Range: bytes 0-0/12345` → 12345；`*` → None
+pub fn content_range_total(h: &HeaderMap) -> Option<u64> {
+    byte_range(h)?.1.parse().ok()
+}
+
+/// `Content-Range: bytes 100-199/12345` → (100, 199)；`bytes */12345` 等没有具体范围的写法 → None
+pub(crate) fn content_range_bounds(h: &HeaderMap) -> Option<(u64, u64)> {
+    let (range, total) = byte_range(h)?;
+    let (first, last) = range.split_once('-')?;
+    let (first, last) = (first.trim().parse::<u64>().ok()?, last.trim().parse::<u64>().ok()?);
+    let end = last.checked_add(1)?;
+    if first > last || (total != "*" && last >= total.parse::<u64>().ok()?) {
+        return None;
+    }
+    if content_length(h).is_some_and(|length| length != end - first) {
+        return None;
+    }
+    Some((first, last))
 }
 
 /// 文件名优先级：Content-Disposition filename* > filename > URL（见 [`file_name_from_url`]）> "download"。
@@ -146,11 +174,7 @@ pub fn file_name_from(h: &HeaderMap, url: &Url) -> String {
         .or_else(|| file_name_from_url(url))
         .map(|name| sanitize_file_name(&name))
         .unwrap_or_else(|| "download".to_string());
-    let mime = h
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .map(|m| m.trim().to_ascii_lowercase());
+    let mime = mime_type(h);
     match mime.as_deref().and_then(extension_for_mime) {
         Some(ext) => fix_extension(name, ext),
         None => name,
@@ -201,7 +225,11 @@ fn file_name_from_query(url: &Url) -> Option<String> {
 /// 链接本身指向一个文件（如 `jdk.zip`），响应却是网页：多半被跳到了登录页、验证页或过期提示页。
 /// 返回链接里的文件名，用于提示。`.php` 这类脚本链接和本来就是网页的链接不判断。
 pub fn html_instead_of_file(requested: &Url, info: &ProbeInfo) -> Option<String> {
-    if !matches!(info.content_type.as_deref(), Some("text/html" | "application/xhtml+xml")) {
+    unexpected_html(requested, info.content_type.as_deref())
+}
+
+pub(crate) fn unexpected_html(requested: &Url, mime: Option<&str>) -> Option<String> {
+    if !matches!(mime, Some("text/html" | "application/xhtml+xml")) {
         return None;
     }
     let name = file_name_from_url(requested)?;
@@ -384,6 +412,7 @@ fn extension_for_mime(mime: &str) -> Option<&'static str> {
         "application/x-bittorrent" => "torrent",
         "application/vnd.android.package-archive" => "apk",
         "application/x-apple-diskimage" => "dmg",
+        "application/x-iso9660-image" => "iso",
         "application/x-msdownload" | "application/x-msdos-program" => "exe",
         "application/x-msi" => "msi",
         "application/json" => "json",
@@ -460,6 +489,7 @@ mod tests {
             ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "export.xlsx"),
             ("application/msword", "export.doc"),
             ("application/epub+zip", "export.epub"),
+            ("application/x-iso9660-image", "export.iso"),
             ("video/x-msvideo", "export.avi"),
             ("audio/aac", "export.aac"),
             ("image/heic", "export.heic"),

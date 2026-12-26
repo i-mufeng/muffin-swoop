@@ -61,9 +61,10 @@ pub(crate) fn failure_message(error: &swoop_ftp::Error) -> String {
 
 impl FtpTaskOptions {
     pub fn for_url(value: &str) -> Result<Self> {
-        let _ = FtpRequest::new(value)?;
+        let request = FtpRequest::new(value)?;
         let url = Url::parse(value)?;
         Ok(Self {
+            default_port_written: request.default_port_written(),
             tls: if url.scheme() == "ftps" {
                 FtpTlsMode::Implicit
             } else {

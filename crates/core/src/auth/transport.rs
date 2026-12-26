@@ -109,6 +109,13 @@ impl Diagnosis {
     }
 }
 
+// libcurl reports HTTP/2 and HTTP/3 without a reason phrase, e.g. "HTTP/2 206\r\n".
+// Parse only the code so a non-UTF-8 HTTP/1.1 reason phrase is harmless too.
+fn response_status(line: &[u8]) -> Option<StatusCode> {
+    let code = line.split(u8::is_ascii_whitespace).filter(|part| !part.is_empty()).nth(1)?;
+    StatusCode::from_bytes(code).ok()
+}
+
 impl Handler for Receiver {
     fn debug(&mut self, kind: curl::easy::InfoType, data: &[u8]) {
         // Only libcurl's own text is classified. Header and body traces carry
@@ -127,13 +134,7 @@ impl Handler for Receiver {
         if data.starts_with(b"HTTP/") {
             self.headers.clear();
             self.header_bytes = 0;
-            let Some(status) = data
-                .split(|b| *b == b' ')
-                .nth(1)
-                .and_then(|s| std::str::from_utf8(s).ok())
-                .and_then(|s| s.parse::<u16>().ok())
-                .and_then(|s| StatusCode::from_u16(s).ok())
-            else {
+            let Some(status) = response_status(data) else {
                 return false;
             };
             self.status = status;
@@ -418,6 +419,16 @@ fn handshake_message(peer: &str, status: Option<u32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_status_accepts_lines_without_a_reason_phrase() {
+        assert_eq!(response_status(b"HTTP/2 206\r\n"), Some(StatusCode::PARTIAL_CONTENT));
+        assert_eq!(response_status(b"HTTP/3 200\r\n"), Some(StatusCode::OK));
+        assert_eq!(response_status(b"HTTP/1.1 401\r\n"), Some(StatusCode::UNAUTHORIZED));
+        assert_eq!(response_status(b"HTTP/1.1  407 \xff\r\n"), Some(StatusCode::PROXY_AUTHENTICATION_REQUIRED));
+        assert_eq!(response_status(b"HTTP/2\r\n"), None);
+        assert_eq!(response_status(b"HTTP/2 20x\r\n"), None);
+    }
 
     #[test]
     fn libcurl_text_is_classified_without_keeping_it() {

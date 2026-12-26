@@ -3,11 +3,10 @@ import { connectionIssue, ping } from "./api";
 import { $ } from "./dom";
 import { localizeDocument, normalizeLanguage, translate, type Language } from "./i18n";
 import { parseDomainList, parseExtensionList } from "./rules";
-import { loadSettings, normalizeSettings, pairingToken, savePairing, saveSettings } from "./settings";
+import { loadSettings, normalizeSettings, saveSettings } from "./settings";
 
 const language = $<HTMLSelectElement>("language");
 const port = $<HTMLInputElement>("port");
-const tokenInput = $<HTMLInputElement>("pair-token");
 const excluded = $<HTMLTextAreaElement>("excluded");
 const includeExtensions = $<HTMLInputElement>("include-extensions");
 const excludeExtensions = $<HTMLInputElement>("exclude-extensions");
@@ -31,12 +30,10 @@ async function testConnection(): Promise<void> {
   } else {
     connection = "连接中…";
     renderLanguage();
-    const token = tokenInput.value.trim() || await pairingToken(p);
-    const { status } = await ping(p, token);
+    const { status } = await ping(p);
     if (revision !== checkRevision) return;
     connection = {
       connected: "✓ 已连接",
-      unpaired: token ? "令牌无效，请从 Swoop 重新复制" : "尚未配对",
       legacy: connectionIssue.legacy,
       offline: "✗ 连不上：Swoop 未运行或端口不一致",
     }[status];
@@ -110,16 +107,6 @@ $("save").addEventListener("click", async () => {
   const button = $<HTMLButtonElement>("save");
   button.disabled = true;
   try {
-    const token = tokenInput.value.trim();
-    if (token) {
-      const bridge = await ping(p, token);
-      if (bridge.status !== "connected") {
-        say(bridge.status === "unpaired" ? "令牌无效，请从 Swoop 重新复制" : connectionIssue[bridge.status], "err");
-        return;
-      }
-      await savePairing(p, token);
-      tokenInput.value = "";
-    }
     await saveSettings({ language: s.language, port: s.port, excludedDomains: s.excludedDomains, minSizeMB: s.minSizeMB,
       includedExtensions: s.includedExtensions, excludedExtensions: s.excludedExtensions,
       batchConcurrency: s.batchConcurrency, maxPageLinks: s.maxPageLinks, detectMedia: s.detectMedia,
@@ -131,12 +118,10 @@ $("save").addEventListener("click", async () => {
 });
 
 $("test").addEventListener("click", () => { void testConnection().catch(() => say("无法读取扩展设置", "err")); });
-for (const input of [port, tokenInput]) {
-  input.addEventListener("input", () => {
-    checkRevision++;
-    connection = "";
-    renderLanguage();
-  });
-}
+port.addEventListener("input", () => {
+  checkRevision++;
+  connection = "";
+  renderLanguage();
+});
 
 void load().catch(() => say("无法读取扩展设置", "err"));

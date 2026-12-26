@@ -20,7 +20,7 @@
 
 为使已登录站点的下载继续有效，扩展会把下载 URL 和相关站点的 Cookie 等请求信息交给本机 Swoop。
 
-需要在同一台设备上安装并运行 [Swoop 桌面端](https://github.com/i-mufeng/muffin-swoop/releases)。首次使用请从桌面「设置 → 集成」复制配对令牌，粘贴到扩展设置并保存。
+需要在同一台设备上安装并运行 [Swoop 桌面端](https://github.com/i-mufeng/muffin-swoop/releases)。开启桌面端的浏览器集成后，两端端口一致即可自动连接，无需密钥。
 
 ### English
 
@@ -38,7 +38,7 @@ Manage browser downloads with the Swoop desktop app. Eligible HTTP(S) downloads 
 
 To keep downloads working on sites where you are signed in, the extension sends the download URL and relevant request information, including site cookies, to the local Swoop app.
 
-Requires the [Swoop desktop app](https://github.com/i-mufeng/muffin-swoop/releases) running on the same device. To pair, copy the token from Settings → Integrations in the desktop app and save it in the extension settings.
+Requires the [Swoop desktop app](https://github.com/i-mufeng/muffin-swoop/releases) running on the same device. Enable browser integration in the desktop app. The extension connects automatically when both ports match. No key is required.
 
 ## Firefox Add-ons（AMO）
 
@@ -56,7 +56,7 @@ Swoop 把符合规则的 HTTP(S) 下载交给同一台设备上的 Swoop 桌面�
 
 交接时，扩展会把下载 URL 和相关请求信息发给本机桌面端。请求信息可能含来源页和目标站点的 Cookie，用于保持站点登录状态。
 
-需要 Firefox 140 或更新的桌面版，以及已启动的 [Swoop 桌面端](https://github.com/i-mufeng/muffin-swoop/releases)。首次使用请从桌面「设置 → 集成」复制配对令牌，粘贴到扩展设置并保存。
+需要 Firefox 140 或更新的桌面版，以及已启动的 [Swoop 桌面端](https://github.com/i-mufeng/muffin-swoop/releases)。开启桌面端的浏览器集成后，两端端口一致即可自动连接，无需密钥。
 
 ### English
 
@@ -70,7 +70,7 @@ Swoop hands eligible HTTP(S) downloads to the Swoop desktop app on the same devi
 
 The extension sends the download URL and relevant request information to the local app. This may include the referring page and cookies for the download site to preserve your signed-in session.
 
-Requires Firefox 140 or later for desktop and the [Swoop desktop app](https://github.com/i-mufeng/muffin-swoop/releases) running on the same device. To pair, copy the token from Settings → Integrations in the desktop app and save it in the extension settings.
+Requires Firefox 140 or later for desktop and the [Swoop desktop app](https://github.com/i-mufeng/muffin-swoop/releases) running on the same device. Enable browser integration in the desktop app. The extension connects automatically when both ports match. No key is required.
 
 ## 单一用途与权限理由
 
@@ -83,7 +83,7 @@ Requires Firefox 140 or later for desktop and the [Swoop desktop app](https://gi
 | `downloads` | 识别浏览器发起的下载，在桌面端成功接手后取消该下载并清除对应的浏览器记录。交接失败时放行，Firefox 会恢复为交接而暂停的下载。 | Detect browser downloads, then cancel and clear the corresponding entry once the desktop app accepts the handoff. If the handoff fails, let the browser continue or resume the paused download in Firefox. |
 | `cookies` | 提交 HTTP(S) 下载时，读取匹配目标 URL 的 Cookie，交给本机桌面端保持站点登录。浏览器下载跨源重定向时，可另外传递目标源的 Cookie，供该源请求使用。 | When handing off an HTTP(S) download, read cookies that match the target URL so the local app can preserve the website session. A cross-origin browser download redirect can carry cookies scoped to the redirect destination. |
 | `contextMenus` | 添加右键入口，用于发送链接或媒体、打开本页链接选择列表。 | Add context menu actions to send a link or media item and to open the current page's link picker. |
-| `storage` | 在浏览器本地保存配对令牌，通过浏览器的同步存储保存偏好，在会话存储中暂存连接状态、交接结果、本页链接和媒体候选。 | Keep the pairing token in local storage, save preferences in sync storage and keep connection status, handoff results, page links, and detected media in browser session storage. |
+| `storage` | 通过浏览器的同步存储保存偏好，在会话存储中暂存连接状态、交接结果、本页链接和媒体候选。 | Save preferences in sync storage and keep connection status, handoff results, page links, and detected media in browser session storage. |
 | `alarms` | 定期检查本机 Swoop 是否在线，更新工具栏连接状态并清理过期的媒体候选。 | Periodically check whether the local Swoop app is available, update the toolbar status, and clear expired media entries. |
 | `activeTab` | 响应用户在工具栏或右键菜单选择「下载本页链接」的操作，定位当前标签页。 | Access the current tab when the user opens the page link picker from the toolbar or context menu. |
 | `scripting` | 用户打开本页链接入口时，在当前页主文档运行随扩展打包的链接提取函数，读取链接供用户筛选。 | Run the packaged link extractor in the current page's main document when the user opens the link picker. |
@@ -95,15 +95,15 @@ Chrome 的远程代码字段选否。执行的代码随扩展打包，媒体检�
 
 ## 隐私披露
 
-隐私政策 URL 使用项目公开的 [PRIVACY.md](https://github.com/i-mufeng/muffin-swoop/blob/main/PRIVACY.md)。送审前核对公开版本已包含配对、链接点击、来源页、Cookie 与本地存储说明。Chrome 要求披露在本机处理的用户数据，按实际用途覆盖身份验证信息（Cookie）、网页浏览活动（URL、来源页）和网站内容（用户选取的链接及响应元数据）。同时核对开发者后台的其他数据类别，并在公开政策中明确遵守 Chrome Web Store User Data Policy 的 Limited Use 要求。 [Chrome 用户数据常见问题](https://developer.chrome.com/docs/webstore/program-policies/user-data-faq) · [Chrome Web Store 政策](https://developer.chrome.com/docs/webstore/program-policies/policies)
+隐私政策 URL 使用项目公开的 [PRIVACY.md](https://github.com/i-mufeng/muffin-swoop/blob/main/PRIVACY.md)。送审前核对公开版本已包含本机桥接、链接点击、来源页、Cookie 与本地存储说明。Chrome 要求披露在本机处理的用户数据，按实际用途覆盖身份验证信息（Cookie）、网页浏览活动（URL、来源页）和网站内容（用户选取的链接及响应元数据）。同时核对开发者后台的其他数据类别，并在公开政策中明确遵守 Chrome Web Store User Data Policy 的 Limited Use 要求。 [Chrome 用户数据常见问题](https://developer.chrome.com/docs/webstore/program-policies/user-data-faq) · [Chrome Web Store 政策](https://developer.chrome.com/docs/webstore/program-policies/policies)
 
 **简体中文**
 
-扩展通过本机回环地址 `127.0.0.1` 将下载交给 Swoop 桌面端。交接时会发送下载 URL，并视下载类型附带来源页、浏览器 User-Agent、文件类型、大小和相关站点的 Cookie。桌面端使用这些数据请求目标站点，任务记录可能在本机保留来源页、请求头和 Cookie，以便续传和刷新过期地址。配对令牌在本机保存。网页媒体检测和链接选择在浏览器内运行，候选和交接结果暂存在浏览器会话中。扩展偏好可按浏览器账号的同步设置在设备间同步。Swoop 开发者不会收到这些数据。扩展没有广告、追踪或遥测。
+扩展通过本机回环地址 `127.0.0.1` 将下载交给 Swoop 桌面端。交接时会发送下载 URL，并视下载类型附带来源页、浏览器 User-Agent、文件类型、大小和相关站点的 Cookie。桌面端使用这些数据请求目标站点，任务记录可能在本机保留来源页、请求头和 Cookie，以便续传和刷新过期地址。桥接无需密钥，其他本机程序和扩展也能提交下载，并读取待刷新任务的文件名、大小和完整来源页 URL。网页媒体检测和链接选择在浏览器内运行，候选和交接结果暂存在浏览器会话中。扩展偏好可按浏览器账号的同步设置在设备间同步。Swoop 开发者不会收到这些数据。扩展没有广告、追踪或遥测。
 
 **English**
 
-The extension hands downloads to the Swoop desktop app over the loopback address `127.0.0.1`. A handoff includes the download URL and may include the referring page, browser user agent, file type and size, and relevant website cookies. The desktop app uses this information to request the download. Local task records may retain source pages, request headers and cookies to resume downloads and refresh expired links. Pairing tokens stay on the device. Media detection and link selection run in the browser. Detected items and handoff results are kept in browser session storage. Preferences may sync across devices according to your browser account settings. The Swoop developers do not receive this data. The extension has no ads, tracking, or telemetry.
+The extension hands downloads to the Swoop desktop app over the loopback address `127.0.0.1`. A handoff includes the download URL and may include the referring page, browser user agent, file type and size, and relevant website cookies. The desktop app uses this information to request the download. Local task records may retain source pages, request headers and cookies to resume downloads and refresh expired links. The bridge requires no key. Other local programs and extensions can also submit downloads and read the file name, size and full source page URL of tasks awaiting a link refresh. Media detection and link selection run in the browser. Detected items and handoff results are kept in browser session storage. Preferences may sync across devices according to your browser account settings. The Swoop developers do not receive this data. The extension has no ads, tracking, or telemetry.
 
 ### 送审前核对
 

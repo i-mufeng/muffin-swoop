@@ -192,15 +192,26 @@ impl NetworkRuntime {
     }
     pub fn new(policy: NetworkPolicy, user_agent: &str) -> Result<Self> {
         policy.validate()?;
+        let client = Self::build_client(&policy, user_agent)?;
+        Ok(Self { policy, client, auth: crate::auth::AuthRuntime::default(), user_agent: user_agent.to_owned() })
+    }
+
+    /// reqwest 在构建客户端时读取系统代理。仅在独立探测或任务启动时刷新运行快照，
+    /// 让分段、重试和重定向继续共用同一个客户端及连接池。
+    pub(crate) fn refresh_system_proxy(&mut self) -> Result<()> {
+        if self.policy.use_system_proxy && self.policy.proxy.is_none() {
+            self.client = Self::build_client(&self.policy, &self.user_agent)?;
+        }
+        Ok(())
+    }
+
+    fn build_client(policy: &NetworkPolicy, user_agent: &str) -> Result<Client> {
         let mut builder = download_client_builder()
             .user_agent(user_agent)
             .connect_timeout(Duration::from_secs(policy.connect_timeout_secs))
             .read_timeout(Duration::from_secs(policy.read_timeout_secs))
             .redirect(reqwest::redirect::Policy::none())
-            .referer(false)
-            // 多连接分段靠的是多条独立的 TCP 连接。协商到 HTTP/2 时，同一站点的全部请求会被
-            // 复用进一条连接，分段只剩名义上的并发；与 IDM、aria2 一样固定使用 HTTP/1.1。
-            .http1_only();
+            .referer(false);
         if let Some(seconds) = policy.request_timeout_secs {
             builder = builder.timeout(Duration::from_secs(seconds));
         }
@@ -211,12 +222,7 @@ impl NetworkRuntime {
         } else if !policy.use_system_proxy {
             builder = builder.no_proxy();
         }
-        Ok(Self {
-            policy,
-            client: builder.build()?,
-            auth: crate::auth::AuthRuntime::default(),
-            user_agent: user_agent.to_owned(),
-        })
+        Ok(builder.build()?)
     }
 }
 
@@ -320,6 +326,31 @@ fn cross_origin_headers(headers: &HeaderMap) -> HeaderMap {
     safe
 }
 
+/// 一些站点直接把 UTF-8 文件名写进 Location。交给 URL 解析器编码路径，保留已转义的签名参数。
+fn redirect_target(current: &Url, location: &header::HeaderValue, authenticated: bool) -> Result<Url> {
+    let invalid = || Error::InvalidNetwork(swoop_i18n::tr!("重定向地址无效").into());
+    let location = std::str::from_utf8(location.as_bytes()).map_err(|_| invalid())?;
+    if location.trim().is_empty() || location.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let next = current.join(location)?;
+    let http = matches!(next.scheme(), "http" | "https");
+    let credentials = !next.username().is_empty() || next.password().is_some();
+    if authenticated && (!http || credentials) {
+        return Err(Error::Authentication(swoop_i18n::tr!("认证请求拒绝含凭据或非 HTTP 的重定向").into()));
+    }
+    if !http {
+        return Err(Error::UnsupportedScheme(next.scheme().into()));
+    }
+    if credentials {
+        return Err(invalid());
+    }
+    if authenticated && current.scheme() == "https" && next.scheme() == "http" {
+        return Err(Error::Authentication(swoop_i18n::tr!("认证请求拒绝 HTTPS 降级重定向").into()));
+    }
+    Ok(next)
+}
+
 pub(crate) async fn get_following_redirects(
     client: &Client,
     url: &Url,
@@ -345,11 +376,7 @@ pub(crate) async fn get_following_redirects(
         if hop == 10 {
             return Err(Error::InvalidNetwork(swoop_i18n::tr!("重定向次数超过 10 次").into()));
         }
-        let next = current
-            .join(location.to_str().map_err(|_| Error::InvalidNetwork(swoop_i18n::tr!("重定向地址无效").into()))?)?;
-        if !matches!(next.scheme(), "http" | "https") {
-            return Err(Error::UnsupportedScheme(next.scheme().into()));
-        }
+        let next = redirect_target(&current, location, false)?;
         if current.origin() != next.origin() {
             headers = cross_origin_headers(&headers);
         }
@@ -454,15 +481,7 @@ impl NetworkRuntime {
             if hop == 10 {
                 return Err(Error::InvalidNetwork(swoop_i18n::tr!("重定向次数超过 10 次").into()));
             }
-            let next = current.join(
-                location.to_str().map_err(|_| Error::InvalidNetwork(swoop_i18n::tr!("重定向地址无效").into()))?,
-            )?;
-            if !matches!(next.scheme(), "http" | "https") || !next.username().is_empty() || next.password().is_some() {
-                return Err(Error::Authentication(swoop_i18n::tr!("认证请求拒绝含凭据或非 HTTP 的重定向").into()));
-            }
-            if current.scheme() == "https" && next.scheme() == "http" {
-                return Err(Error::Authentication(swoop_i18n::tr!("认证请求拒绝 HTTPS 降级重定向").into()));
-            }
+            let next = redirect_target(&current, location, true)?;
             if current.origin() != next.origin() {
                 auth_allowed = false;
                 headers = cross_origin_headers(&headers);
@@ -509,11 +528,8 @@ mod tests {
         assert!(retryable(&throttled(1)));
     }
 
-    /// 服务端优先选 h2；下载客户端若在 ALPN 里提供了 h2，就会协商成 h2。
-    #[tokio::test]
-    async fn download_client_never_negotiates_http2() {
+    fn test_tls_acceptor() -> tokio_rustls::TlsAcceptor {
         use std::sync::Arc;
-        use tokio::io::AsyncWriteExt;
         use tokio_rustls::rustls::{
             ServerConfig,
             crypto::aws_lc_rs,
@@ -533,13 +549,41 @@ mod tests {
             .with_single_cert(certs, key)
             .unwrap();
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+    }
+
+    #[tokio::test]
+    async fn certificate_errors_explain_the_failure_without_exposing_the_download_url() {
+        let acceptor = test_tls_acceptor();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            assert!(acceptor.accept(tcp).await.is_err());
+        });
+        let client = download_client_builder().no_proxy().build().unwrap();
+        let url = format!("https://127.0.0.1:{port}/private.iso?token=secret");
+        let error = client.get(url).send().await.unwrap_err();
+        let message = Error::Request(error).to_string();
+        assert!(message.contains("证书") || message.contains("certificate"), "{message}");
+        assert!(!message.contains("private") && !message.contains("secret"));
+        server.await.unwrap();
+    }
+
+    /// 服务端优先选 h2；下载客户端若在 ALPN 里提供了 h2，就会协商成 h2。
+    #[tokio::test]
+    async fn download_client_never_negotiates_http2() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let acceptor = test_tls_acceptor();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut tls = acceptor.accept(tcp).await.unwrap();
             let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+            // Windows 在请求仍未读完时关闭连接会触发 TCP 重置。
+            let mut lines = BufReader::new(&mut tls).lines();
+            while lines.next_line().await.unwrap().is_some_and(|line| !line.is_empty()) {}
             tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
             tls.shutdown().await.unwrap();
             alpn
@@ -549,6 +593,24 @@ mod tests {
         let response = client.get(format!("https://localhost:{port}/")).send().await.unwrap();
         assert_eq!(response.version(), reqwest::Version::HTTP_11);
         assert_eq!(server.await.unwrap().as_deref(), Some(&b"http/1.1"[..]));
+    }
+
+    #[test]
+    fn redirects_accept_utf8_without_relaxing_origin_or_credential_rules() {
+        let current = Url::parse("https://origin.example/files/start").unwrap();
+        let target =
+            |value: &[u8], auth| redirect_target(&current, &header::HeaderValue::from_bytes(value).unwrap(), auth);
+        for auth in [false, true] {
+            let next = target("镜像.iso?sig=a%2Fb+c".as_bytes(), auth).unwrap();
+            assert_eq!(next.as_str(), "https://origin.example/files/%E9%95%9C%E5%83%8F.iso?sig=a%2Fb+c");
+            let cdn = target("//cdn.example/镜像.iso".as_bytes(), auth).unwrap();
+            assert_ne!(current.origin(), cdn.origin());
+            assert!(target(b"//user:password@cdn.example/file", auth).is_err());
+            assert!(target(b"ftp://cdn.example/file", auth).is_err());
+            assert!(target(b"/invalid-\xff", auth).is_err());
+            assert!(target(b"/invalid\tname", auth).is_err());
+        }
+        assert!(matches!(target(b"http://cdn.example/file", true), Err(Error::Authentication(_))));
     }
 
     #[test]

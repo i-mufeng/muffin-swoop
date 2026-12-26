@@ -40,22 +40,20 @@ export type HandoffResult = { ok: true; fileName: string; size: number | null }
 /** 桌面探测上限 10 秒，再留出连接与排队的余量 */
 const PROBE_BUDGET_MS = 15_000;
 const REPLY_MARGIN_MS = 500;
-export type BridgeStatus = "connected" | "unpaired" | "legacy" | "offline";
-export interface PairedBridge {
+export type BridgeStatus = "connected" | "legacy" | "offline";
+export interface ConnectedBridge {
   status: "connected";
   port: number;
-  token: string;
   mediaHandoff: boolean;
   mediaCookies: boolean;
   /** 询问模式最多等用户多少秒；0 表示桌面不支持等待 */
   askWaitSecs: number;
   refreshPending: boolean;
 }
-type Probe = PairedBridge | { status: Exclude<BridgeStatus, "connected"> };
+type Probe = ConnectedBridge | { status: Exclude<BridgeStatus, "connected"> };
 
 export const connectionIssue = {
-  unpaired: "请在扩展设置中粘贴 Swoop 配对令牌",
-  legacy: "请更新 Swoop 桌面端以启用配对",
+  legacy: "请更新 Swoop 桌面端后重试",
   offline: "Swoop 未运行，请先启动 Swoop",
 };
 
@@ -88,24 +86,24 @@ async function fetchWithTimeout(url: string, init: RequestInit, ms: number): Pro
 }
 
 /** 等用户确认时，超时要比桌面那边的等待上限更长，否则浏览器会先放行、和 Swoop 重复下载 */
-export function handoffTimeout(body: TaskBody, info: PairedBridge): number {
+export function handoffTimeout(body: TaskBody, info: ConnectedBridge): number {
   if (body.handoff_timeout_ms !== undefined) return body.handoff_timeout_ms + REPLY_MARGIN_MS;
   return body.await_user && info.askWaitSecs ? PROBE_BUDGET_MS + info.askWaitSecs * 1000 : PROBE_BUDGET_MS;
 }
 
-/** 已配对才返回可提交的端口与凭据，服务端响应不提供令牌。 */
-export async function ping(port: number, token: string, ms = 1500): Promise<Probe> {
+/** 交接前确认本机端口运行的是兼容的 Swoop，再按桌面声明的能力提交。 */
+export async function ping(port: number, ms = 1500): Promise<Probe> {
   try {
-    const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
-    const resp = await fetchWithTimeout(`${base(port)}/ping`, { headers }, ms);
+    const resp = await fetchWithTimeout(`${base(port)}/ping`, {}, ms);
     if (!resp.ok) return { status: "offline" };
     const body = resp.json;
     if (body.app !== "swoop") return { status: "offline" };
-    if (body.protocol !== 2) return { status: "legacy" };
-    if (!token || body.paired !== true) return { status: "unpaired" };
+    // 0.8.x 未声明协议版本。旧版协议 2 返回 paired:false 时会拒绝交接。
+    const v08 = body.protocol === undefined && typeof body.version === "string" && /^0\.8\.\d+$/.test(body.version);
+    if ((body.protocol !== 2 && !v08) || body.paired === false) return { status: "legacy" };
     const wait = body.ask_wait_secs;
     return {
-      status: "connected", port, token,
+      status: "connected", port,
       mediaHandoff: body.media_handoff === true,
       mediaCookies: body.media_cookies === true,
       askWaitSecs: typeof wait === "number" && Number.isInteger(wait) && wait > 0 && wait <= 600 ? wait : 0,
@@ -116,9 +114,9 @@ export async function ping(port: number, token: string, ms = 1500): Promise<Prob
   }
 }
 
-export async function refreshCandidates(bridge: PairedBridge, ms = 1500): Promise<RefreshCandidate[]> {
-  const resp = await fetchWithTimeout(`${base(bridge.port)}/refresh`, { headers: { Authorization: `Bearer ${bridge.token}` } }, ms);
-  if (resp.status === 401) throw new Error(connectionIssue.unpaired);
+export async function refreshCandidates(bridge: ConnectedBridge, ms = 1500): Promise<RefreshCandidate[]> {
+  const resp = await fetchWithTimeout(`${base(bridge.port)}/refresh`, {}, ms);
+  if (resp.status === 401) throw new Error(connectionIssue.legacy);
   if (!resp.ok) throw new Error(`Swoop 返回 HTTP ${resp.status}`);
   const { candidates } = resp.json;
   if (!Array.isArray(candidates) || !candidates.every((c) => c && Number.isSafeInteger(c.id) && c.id >= 0 &&
@@ -129,8 +127,8 @@ export async function refreshCandidates(bridge: PairedBridge, ms = 1500): Promis
   return candidates;
 }
 
-export async function sendTask(bridge: PairedBridge, body: TaskBody, deadline?: number): Promise<HandoffResult> {
-  // 配对、读取 Cookie、查询刷新候选消耗的时间都计入同一个文件名回调时限。
+export async function sendTask(bridge: ConnectedBridge, body: TaskBody, deadline?: number): Promise<HandoffResult> {
+  // 探测、读取 Cookie、查询刷新候选消耗的时间都计入同一个文件名回调时限。
   if (deadline !== undefined) {
     const budget = Math.floor(deadline - performance.now()) - REPLY_MARGIN_MS;
     if (budget <= 0) return { ok: false, error: "Swoop 响应超时，请先检查任务列表再重试", handedBack: true };
@@ -140,22 +138,22 @@ export async function sendTask(bridge: PairedBridge, body: TaskBody, deadline?: 
 }
 
 /** 用户在桌面确认且原任务已更新，才允许浏览器取消这次下载。 */
-export function sendRefresh(bridge: PairedBridge, body: TaskBody, match: RefreshCandidate, ms: number): Promise<HandoffResult> {
+export function sendRefresh(bridge: ConnectedBridge, body: TaskBody, match: RefreshCandidate, ms: number): Promise<HandoffResult> {
   return postDownload(bridge, body, ms, match);
 }
 
-async function postDownload(bridge: PairedBridge, body: TaskBody, ms: number, match?: RefreshCandidate): Promise<HandoffResult> {
+async function postDownload(bridge: ConnectedBridge, body: TaskBody, ms: number, match?: RefreshCandidate): Promise<HandoffResult> {
   try {
     const resp = await fetchWithTimeout(
       `${base(bridge.port)}/${match ? "refresh" : "tasks"}`,
-      { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${bridge.token}` },
+      { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(match ? {
           id: match.id, url: body.url, filename: match.filename, size: body.size, source_page: body.source_page,
           referrer: body.referrer, headers: body.headers, redirect_cookies: body.redirect_cookies,
         } : body) },
       ms,
     );
-    if (resp.status === 401) return { ok: false, error: connectionIssue.unpaired };
+    if (resp.status === 401) return { ok: false, error: connectionIssue.legacy };
     const json = resp.json;
     if (resp.ok) {
       if (match) return resp.status === 200 && json.id === match.id

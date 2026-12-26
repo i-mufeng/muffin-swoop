@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 use swoop_core::{
-    AuthSecret, Config, CredentialStorage, Engine, Error, HttpAuthScheme, NetworkPolicy, ProxyAuthRule,
-    ProxyAuthScheme, SiteAuthRule,
+    AddOptions, AuthSecret, Config, CredentialStorage, Engine, Error, HttpAuthScheme, NetworkPolicy, ProxyAuthRule,
+    ProxyAuthScheme, SiteAuthRule, TaskId, TaskStatus,
 };
 
 struct Server {
@@ -66,12 +67,44 @@ fn saved_for(endpoint: &str) -> Option<ProxyAuthRule> {
     Some(ProxyAuthRule::new(endpoint, ProxyAuthScheme::Basic, "user".into(), CredentialStorage::Session).unwrap())
 }
 
+async fn terminal(engine: &Engine, id: TaskId) -> TaskStatus {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let status = engine.snapshot_one(id).unwrap().status;
+            if matches!(status, TaskStatus::Completed | TaskStatus::Failed(_)) {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("download timed out")
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn authenticated_requests_follow_the_system_proxy_and_keep_saved_credentials_scoped_to_it() {
+async fn requests_follow_system_proxy_changes_and_keep_saved_credentials_scoped_to_it() {
     let server = Server::start();
     let proxy = server.endpoint("basic");
     let data = format!("{}/data", server.endpoint("origin"));
+    system_proxy(&server.endpoint("digest"), "unrelated.invalid");
     let engine = Engine::new(tokio::runtime::Handle::current(), Config { retries: 0, ..Default::default() });
+
+    // Switch proxies after construction without changing any engine settings. Both a standalone
+    // probe and a new download must visit the new endpoint and must not bypass a 407.
+    system_proxy(&proxy, "unrelated.invalid");
+    assert!(matches!(engine.probe_url(&data, &[]).await, Err(Error::Http(407))));
+    let dir = tempfile::tempdir().unwrap();
+    let id = engine.add(AddOptions { url: data.clone(), dir: dir.path().into(), ..Default::default() }).unwrap();
+    assert_eq!(terminal(&engine, id).await, TaskStatus::Failed(Error::Http(407).to_string()));
+    let attempts = server.through_proxy().await;
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.iter().all(|entry| entry["method"] == "basic" && entry["auth_scheme"] == ""));
+
+    // A resumed task also picks up the new exclusion list.
+    system_proxy(&proxy, "127.0.0.1");
+    engine.resume(id).unwrap();
+    assert_eq!(terminal(&engine, id).await, TaskStatus::Completed);
+    assert_eq!(server.through_proxy().await.len(), attempts.len());
 
     // Credentials saved for the proxy the system assigns are used on the libcurl transport.
     system_proxy(&proxy, "unrelated.invalid");

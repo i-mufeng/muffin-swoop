@@ -81,16 +81,6 @@ export async function saveSettings(patch: Partial<Settings>): Promise<void> {
   await browser.storage.sync.set(patch);
 }
 
-export async function pairingToken(port: number): Promise<string> {
-  const { bridgePairing } = await browser.storage.local.get<{ bridgePairing?: { port?: unknown; token?: unknown } }>("bridgePairing");
-  return bridgePairing?.port === port && typeof bridgePairing.token === "string" ? bridgePairing.token : "";
-}
-
-export async function savePairing(port: number, token: string): Promise<void> {
-  await browser.storage.local.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" });
-  await browser.storage.local.set({ bridgePairing: { port, token } });
-}
-
 /** 最近一次交接的结果，popup 里展示 */
 export interface LastResult {
   ok: boolean;

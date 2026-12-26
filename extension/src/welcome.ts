@@ -23,12 +23,11 @@ function render(): void {
   $("version").textContent = `v${browser.runtime.getManifest().version}`;
 
   $("connect").classList.toggle("ok", connection === "connected");
-  $("dot").className = `dot ${{ checking: "wait", connected: "on", offline: "err", unpaired: "wait", legacy: "err", disabled: "" }[connection]}`;
+  $("dot").className = `dot ${{ checking: "wait", connected: "on", offline: "err", legacy: "err", disabled: "" }[connection]}`;
   $("status").textContent = {
     checking: t("检测中…"),
     connected: t("✓ 已连接 Swoop，可以开始下载了"),
     offline: t("还没连上 Swoop"),
-    unpaired: t(connectionIssue.unpaired),
     legacy: t(connectionIssue.legacy),
     disabled: t("接管已关闭，请先在扩展弹窗中开启"),
   }[connection];
@@ -62,7 +61,7 @@ $<HTMLSelectElement>("language").addEventListener("change", (event) => {
 $("open-options").addEventListener("click", () => { void browser.runtime.openOptionsPage(); });
 $("retry").addEventListener("click", () => { void check(true); });
 browser.storage.onChanged.addListener((_changes, area) => {
-  if (area === "sync" || area === "local") void check(false);
+  if (area === "sync") void check(false);
 });
 // 用户切去启动 Swoop 再回来时立刻检测；后台标签页不轮询。
 document.addEventListener("visibilitychange", () => { if (!document.hidden) void check(false); });

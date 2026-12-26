@@ -12,7 +12,6 @@
     .hint { font-size: 12px; }
     textarea { width: 100%; min-height: 96px; resize: vertical; font-family: ui-monospace, Menlo, monospace; }
     input[type="number"] { width: 120px; }
-    #pair-token { width: 100%; }
     .actions { position: sticky; bottom: 8px; box-shadow: 0 3px 12px rgba(0, 0, 0, 0.09); }
     #msg.ok { color: var(--success); }
     #msg.err { color: var(--danger); }
@@ -32,10 +31,8 @@
 
     <div class="card field">
       <label for="port" data-i18n="端口">端口</label>
-      <input id="port" type="number" min="1024" max="65535">
-      <label for="pair-token" data-i18n="配对令牌">配对令牌</label>
-      <input id="pair-token" type="password" autocomplete="off" spellcheck="false" aria-describedby="pair-help">
-      <div id="pair-help" class="muted hint" data-i18n="从 Swoop「设置 → 集成」复制令牌，粘贴后保存。">从 Swoop「设置 → 集成」复制令牌，粘贴后保存。</div>
+      <input id="port" type="number" min="1024" max="65535" aria-describedby="port-help">
+      <div id="port-help" class="muted hint" data-i18n="与 Swoop「设置 → 集成」中的浏览器端口一致即可自动连接，默认 51230。">与 Swoop「设置 → 集成」中的浏览器端口一致即可自动连接，默认 51230。</div>
       <div class="row">
         <button id="test" data-i18n="测试连接">测试连接</button>
         <span id="test-result" class="muted hint" role="status"></span>

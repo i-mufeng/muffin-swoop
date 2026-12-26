@@ -2,7 +2,6 @@
   "ping": {
     "app": "swoop",
     "protocol": 2,
-    "paired": true,
     "refresh_pending": false,
     "media_handoff": true,
     "media_cookies": true,

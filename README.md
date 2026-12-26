@@ -72,12 +72,12 @@ Try this with a disposable file in an empty folder. Add a download with the same
 
 ### Browser integration
 
-For version 0.9.0, update both Swoop and the extension. In **Settings → Integrations**, copy the pairing token, paste it into the extension settings and save. Repeat for each browser profile. Resetting the token revokes previous pairings.
+Run Swoop on the same device and enable **Settings → Integrations → Browser integration**. The extension connects automatically when both ports match (default `51230`). No key is required.
 
 - **Chromium & Firefox extension (MV3)** hands off eligible downloads. Chromium waits at the filename step. Firefox pauses downloads after they start. The browser continues if Swoop cannot take over or you cancel the confirmation dialog. See [protocol & security](docs/browser-extension.md).
   Edge users can install it in one click from the [Edge Add-ons store](https://microsoftedge.microsoft.com/addons/detail/swoop/ecoapkmgaijhekboiplkojnpefddffkh); other Chromium-based browsers (360 Extreme/Secure, QQ, etc.) can drag the `.crx` from Releases onto the extensions page (360 Secure: `se://extensions/`; 360 Extreme: `chrome://myextensions/`).
 - **Passive media detection** records video/audio candidates on the page for you to pick; nothing downloads automatically.
-- A **pairing token** guards the local bridge; include/exclude takeover by file extension, Alt/Option-click leaves a download to the browser, and a task whose link expired (403/410) can be refreshed from the browser.
+- **Download rules** let you include or exclude file extensions. Alt/Option-click keeps a download in your browser. You can also refresh an expired link (403/410) from the browser.
 - **aria2-compatible RPC** (off by default, 127.0.0.1 only) lets tools that send downloads to aria2 hand them to Swoop instead. See [aria2 RPC](docs/aria2-rpc.md).
 - Right-click any link, image, or video to send it to Swoop; the popup lists all links on the current page.
 
@@ -173,7 +173,8 @@ The desktop app saves settings and tasks in a SQLite database (WAL) in the curre
 ## Privacy notes
 
 - Keep the data directory private. While the app is running, `.swoop-control/locator.json` contains the local control port and a temporary token.
-- For resume and link refresh, file tasks may store request headers (including cookies) and the source page URL in plaintext. The local database also contains the pairing token and any configured RPC secret. See [Privacy](PRIVACY.md).
+- The browser bridge listens only on `127.0.0.1`. While it is enabled, other local programs can submit downloads and read the file name, size and full source page URL of tasks awaiting a link refresh.
+- For resume and link refresh, file tasks may store request headers (including cookies) and the source page URL in plaintext. The local database also contains any configured RPC secret. See [Privacy](PRIVACY.md).
 - System notifications omit error details.
 - Passwords entered in site or proxy settings can stay in memory or be saved to the OS credential store. The database may retain the username and credential reference.
 

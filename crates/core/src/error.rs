@@ -1,5 +1,49 @@
 use thiserror::Error;
 
+/// 任务错误会持久化，且可能被写入日志。只按错误类型归类，不直接显示带凭据或签名的 URL。
+fn request_failure(error: &reqwest::Error) -> &'static str {
+    use std::error::Error as _;
+    use std::io::ErrorKind;
+    use swoop_i18n::tr;
+
+    if error.is_timeout() {
+        return if error.is_connect() { tr!("连接超时") } else { tr!("请求超时") };
+    }
+    if error.is_dns() {
+        return tr!("无法解析下载服务器或代理的域名");
+    }
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(tls) = cause.downcast_ref::<rustls::Error>() {
+            return match tls {
+                rustls::Error::InvalidCertificate(_) => tr!("HTTPS 证书验证失败，请检查系统时间和证书信任设置"),
+                _ => tr!("TLS 握手失败，服务器可能不支持所选的加密方式"),
+            };
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::ConnectionRefused => return tr!("连接被拒绝，请检查服务器端口和代理设置"),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe => {
+                    return tr!("网络连接中断，请检查网络和代理设置");
+                }
+                _ => {}
+            }
+            if let Some(inner) = io.get_ref() {
+                source = Some(inner);
+                continue;
+            }
+        }
+        source = cause.source();
+    }
+    if error.is_connect() {
+        tr!("无法连接下载服务器，请检查网络和代理设置")
+    } else if error.is_body() || error.is_decode() {
+        tr!("读取下载数据失败，请稍后重试")
+    } else {
+        tr!("HTTP 请求失败，请检查链接和代理设置")
+    }
+}
+
 fn disk_space_message(needed: u64, available: u64) -> String {
     let needed = needed.div_ceil(1 << 20);
     let available = available / (1 << 20);
@@ -22,7 +66,7 @@ pub enum Error {
     Http(u16),
     #[error("HTTP 状态码 {status}（服务器要求 {} 秒后重试）", .after.as_secs())]
     Throttled { status: u16, after: std::time::Duration },
-    #[error("请求失败: {0}")]
+    #[error("{}", request_failure(.0))]
     Request(#[from] reqwest::Error),
     #[error("IO 错误: {0}")]
     Io(#[from] std::io::Error),
@@ -34,7 +78,7 @@ pub enum Error {
     UnsupportedScheme(String),
     #[error("链接应是 {0}，服务器却返回了网页（可能需要登录、验证，或链接已失效）")]
     HtmlInsteadOfFile(String),
-    #[error("服务器不支持断点续传（Range 请求返回了 200）")]
+    #[error("服务器未接受分段下载请求")]
     RangeNotSupported,
     #[error("服务器返回的数据范围与请求的不一致，已停止写入")]
     RangeMismatch,

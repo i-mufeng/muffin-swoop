@@ -1,6 +1,6 @@
 # 浏览器扩展方案
 
-扩展通过本机桥接将下载交给 Swoop。桌面端和扩展都需升级至 0.9.0 或更高版本。首次使用时，打开桌面「设置 → 集成」，复制「配对令牌」，粘贴到扩展设置并保存。每个浏览器配置文件各配对一次。需要撤销访问时，在桌面同一位置点击「重置令牌」并确认，再为需要保留的浏览器填入新令牌。
+在同一台设备上运行 Swoop 并开启「设置 → 集成 → 浏览器集成」。扩展与桌面端的端口一致（默认 `51230`）即可自动连接，无需密钥。修改端口后记得同步修改扩展设置。
 
 Chromium 和 Firefox 都有独立构建。询问模式、分区 Cookie 和来源策略的测试范围见第 8 节。
 
@@ -40,7 +40,7 @@ Chrome MV3 已经移除普通扩展的阻塞式 `webRequest`，网络层拦截�
 Chromium：onDeterminingFilename(item, suggest)  —— 返回 true，异步拿住回调
 Firefox ：onCreated(item)
   ├─ 过滤：总开关 / 仅 http(s) / 域名、扩展名和大小规则 / Alt 点击
-  ├─ GET /ping 确认在线且已配对，读取询问时限和待刷新状态
+  ├─ GET /ping 确认桌面在线，读取询问时限和待刷新状态
   ├─ 有待刷新任务时，GET /refresh 检查匹配项
   ├─ Firefox 在交接前暂停下载，刷新匹配时先确认可恢复
   ├─ 命中刷新 → POST /refresh，等待用户确认更新原任务（最多 10 秒）
@@ -51,7 +51,11 @@ Firefox ：onCreated(item)
   └─ 4xx / 5xx / 网络错误 → suggest()（Chromium）/ downloads.resume（Firefox）（浏览器继续，用户无感）
 ```
 
-Chromium 的 [文件名回调最多等待 15 秒](https://github.com/chromium/chromium/blob/main/chrome/browser/extensions/api/downloads/downloads_api.cc#L965-L966)。扩展从收到事件起为自动交接留出 13.5 秒，包含读取设置、配对检查、Cookie 查询和匹配刷新候选的时间。接手成功时取消浏览器下载，否则调用 `suggest` 让浏览器继续。浏览器已放行后，迟到的成功回包不会再取消下载。其他扩展也监听该事件时可能互相影响。
+Chromium 的[文件名回调最多等待 15 秒](https://github.com/chromium/chromium/blob/main/chrome/browser/extensions/api/downloads/downloads_api.cc#L965-L966)，[浏览器先计时，再分发事件](https://github.com/chromium/chromium/blob/main/chrome/browser/extensions/api/downloads/downloads_api.cc#L1858-L1867)。扩展从下载开始时间 `startTime` 算起，最多给自动交接 13.5 秒。后台唤醒、事件排队、读取设置、连接检测、Cookie 查询和匹配刷新候选都占用这段时间。
+
+提交新任务或刷新地址前，扩展重新查询浏览器中的下载项。仅当下载仍在进行、未暂停且尚未确定保存路径时才提交。交接失败或时间不足时调用 `suggest` 让浏览器继续。已过期的成功回包不能再取消浏览器下载。
+
+桌面接手后，扩展调用 [`downloads.cancel`](https://developer.chrome.com/docs/extensions/reference/api/downloads#method-cancel) 并核对结果。若浏览器仍在等待文件名且时间充足，最多重试一次取消。只清理确认为 `USER_CANCELED` 的中断记录。若浏览器已保存文件，保留文件和下载记录，在扩展中提示用户检查是否重复。
 
 要点：
 
@@ -66,15 +70,15 @@ Chromium 的 [文件名回调最多等待 15 秒](https://github.com/chromium/ch
 - 询问模式的取消。桌面通过 `/ping` 声明 `ask_wait_secs` 时，自动接管发送 `await_user: true`。用户确认后桌面返回 200 和任务 ID。取消、关窗、删除草稿中的链接或等待超时均返回 409，浏览器继续下载。超时会撤下对应交接。同一链接的多次交接可分别撤回。若确认时所有等待方均已断开或超时，桌面会移除刚建的任务。
 - Chromium 普通交接在剩余时间中预留 500 毫秒接收结果，再把剩余毫秒数发给桌面。探测与询问共用这段时间。时间不足时不提交。窗口显示最早到期的倒计时。
 - Firefox 暂停下载后可等待桌面确认，询问上限为 120 秒。扩展请求另有 15 秒用于探测和回包，等待时每 20 秒调用一次扩展 API 保持事件页活跃。
-- 手动提交（右键、本页链接）没有浏览器下载可以恢复。已配对客户端省略 `await_user` 时，桌面在探测成功后立即返回 200。未配对的旧扩展无法提交。
+- 手动提交（右键、本页链接）没有浏览器下载可以恢复。省略 `await_user` 时，桌面在探测成功后立即返回 200。
 
 ### 刷新失效的下载地址
 
-HTTP(S) 下载因服务器返回 403 或 410 失败时，可在任务详情点击「从浏览器刷新地址」。Swoop 打开原来源页，在已配对、已开启接管的浏览器中重新点击同一个下载。桌面收到匹配项后，会显示原地址和新地址供用户确认。来源页、文件名或大小缺失时，可在下载属性中手动更新地址。
+HTTP(S) 下载因服务器返回 403 或 410 失败时，可在任务详情点击「从浏览器刷新地址」。Swoop 打开原来源页，在已开启接管的浏览器中重新点击同一个下载。桌面收到匹配项后，会显示原地址和新地址供用户确认。来源页、文件名或大小缺失时，可在下载属性中手动更新地址。
 
 扩展用浏览器提供的文件名、总大小和来源页匹配原任务。文件名取末级名称并精确比较，大小须为已知正数且相同，来源页比较规范化后的完整 HTTP(S) URL，保留路径和查询参数，移除片段。符合多个任务时交由浏览器下载，并提示先在 Swoop 中取消多余的等待项。信息不全且仍可能对应某个等待任务时，浏览器继续下载。没有匹配项时按普通接管规则处理。
 
-确认后，Swoop 将新地址和请求头用于原任务并重新排队。存在旧分段时，只有强 ETag 与已知大小都相符且服务器支持 Range 才续传，否则从头下载。遇到拒绝、超时、连接中断或待刷新任务已变化，浏览器继续下载。桌面取消或确认到期后，再次尝试前需重新发起刷新。Chromium 从下载事件开始最多保留 13.5 秒供刷新流程使用，给浏览器处理交接结果留出时间。Firefox 在下载仍在进行且已接收部分数据时，依据浏览器的可恢复状态、206 响应或 `Accept-Ranges: bytes` 判断能否暂停等待确认。无法可靠恢复时，原下载留在浏览器。
+确认后，Swoop 将新地址和请求头用于原任务并重新排队。存在旧分段时，只有强 ETag 与已知大小都相符且服务器支持 Range 才续传，否则从头下载。遇到拒绝、超时、连接中断或待刷新任务已变化，浏览器继续下载。桌面取消或确认到期后，再次尝试前需重新发起刷新。Chromium 刷新地址与普通交接共用从下载开始计算的 13.5 秒时限，剩余不足 11 秒时不提交刷新。Firefox 在下载仍在进行且已接收部分数据时，依据浏览器的可恢复状态、206 响应或 `Accept-Ranges: bytes` 判断能否暂停等待确认。无法可靠恢复时，原下载留在浏览器。
 
 ## 4. 本地 HTTP 接口
 
@@ -82,12 +86,14 @@ HTTP(S) 下载因服务器返回 403 或 410 失败时，可在任务详情点�
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/ping` | 返回 `{ "app": "swoop", "version": "…", "protocol": 2, "paired": false, "refresh_pending": false, "media_handoff": true, "media_cookies": true, "ask_wait_secs": 120 }`。携带有效令牌时 `paired` 为 `true`，桌面记录心跳。只有已配对且有任务等待刷新时 `refresh_pending` 才为 `true`。 |
-| `POST` | `/tasks` | 须配对，普通文件、FTP 和媒体共用此接口；200 返回 `{ "id": 12, "file_name": "...", "size": 1234 }`（询问模式不等用户时 `id` 为 `null`），4xx/5xx 返回 `{ "error": "..." }` |
-| `GET` | `/refresh` | 需要有效令牌。200 返回 `{ "candidates": [{ "id": 12, "filename": "file.zip", "size": 1234, "referrer": "https://example.com/page" }] }`。仅包含桌面已登记的待刷新任务，`referrer` 为完整来源页。 |
-| `POST` | `/refresh` | 需要有效令牌。提交与待刷新任务匹配的浏览器下载，请求等待桌面用户确认。更新原任务并重新排队后返回 200 `{ "id": 12 }`。 |
+| `GET` | `/ping` | 返回 `{ "app": "swoop", "version": "…", "protocol": 2, "refresh_pending": false, "media_handoff": true, "media_cookies": true, "ask_wait_secs": 120 }`。桌面记录心跳，有任务等待刷新时 `refresh_pending` 为 `true`。 |
+| `POST` | `/tasks` | 普通文件、FTP 和媒体共用此接口。200 返回 `{ "id": 12, "file_name": "...", "size": 1234 }`（询问模式不等用户时 `id` 为 `null`），4xx/5xx 返回 `{ "error": "..." }` |
+| `GET` | `/refresh` | 200 返回 `{ "candidates": [{ "id": 12, "filename": "file.zip", "size": 1234, "referrer": "https://example.com/page" }] }`。仅包含桌面已登记的待刷新任务，`referrer` 为完整来源页。 |
+| `POST` | `/refresh` | 提交与待刷新任务匹配的浏览器下载，请求等待桌面用户确认。更新原任务并重新排队后返回 200 `{ "id": 12 }`。 |
 
-令牌放在 HTTP 请求头 `Authorization: Bearer <令牌>`。公开探测只报告能力和配对状态，响应不含令牌。缺失、错误或已重置的令牌提交任务时返回 401 和 `{ "code": "pairing_required", "error": "…" }`，不解析任务，也不探测下载地址。旧扩展会在最近一次交接结果中看到升级和配对提示。新版扩展连接旧桌面时提示更新桌面端。
+以上接口均无需 `Authorization` 请求头。新版扩展支持协议 2，也能识别未声明协议版本的 0.8.x 桌面端。若旧测试版的 `/ping` 返回 `paired: false`，扩展会提示更新桌面端，并在读取 Cookie 前将自动下载交还浏览器。提交或查询刷新候选时收到 401 也会提示更新桌面端。
+
+`POST /tasks` 请求体示例
 
 ```json
 {
@@ -118,20 +124,22 @@ HTTP(S) 下载因服务器返回 403 或 410 失败时，可在任务详情点�
 - `media_cookies`（可选，仅与 `media` 同用）：`[{ "name", "value", "path", "secure", "expires"? }]`，`expires` 为 Unix 秒。桌面 `/ping` 声明 `media_cookies: true` 时，扩展把清单 URL 的 Cookie 以这个字段交出，`headers` 里不再带 `Cookie`；桌面转成只授予清单精确源的 `MediaSessionAuth`（按路径、Secure、过期时间逐请求核对，子域名不继承），只在内存里交给媒体窗口，不写数据库，用户改了媒体地址即作废，手动填写的“本次登录”优先。名称或值含 `;`、`,`、引号、空白、非 ASCII 等无法安全发送的字符的 Cookie 逐条丢弃，超过 64 条或总长 32 KB 的部分也丢弃，其余照常授予；浏览器照常发送这类 Cookie（例如同意横幅的 `cookieyes-consent`），不能因为它让整个清单交接失败。旧桌面没有这个能力时仍按 `Cookie` 头发送（旧桌面对带 Cookie 的清单返回 422）。
 - 发出带 `media` 的任务前，扩展必须确认 `/ping` 的 `media_handoff` 严格为 `true`；未声明的旧桌面仅提示更新，不能依靠旧服务忽略未知 JSON 字段的行为。
 
-刷新提交沿用常规下载的 `url`、`referrer`、`headers`、`redirect_cookies` 字段，并要求 `id`、`filename`、`size`、`source_page`。扩展在 `/ping` 明确返回 `refresh_pending: true` 时才读取候选，提交命中项后等待桌面确认。令牌校验失败返回 401，等待确认超时返回 408，用户取消、任务失效、另有确认进行或匹配存在歧义时返回 409，匹配信息或地址无效、更新失败时返回 422。确认成功表示重新入队，浏览器此时才取消自有下载。
+刷新提交沿用常规下载的 `url`、`referrer`、`headers`、`redirect_cookies` 字段，并要求 `id`、`filename`、`size`、`source_page`。扩展在 `/ping` 明确返回 `refresh_pending: true` 时才读取候选，提交命中项后等待桌面确认。等待确认超时返回 408，用户取消、任务失效、另有确认进行或匹配存在歧义时返回 409，匹配信息或地址无效、更新失败时返回 422。确认成功表示重新入队，浏览器此时才取消自有下载。
 
 **安全边界**
 
-- 只绑定回环地址。
-- `Host` 必须是 `127.0.0.1` / `localhost`（防 DNS rebinding）。
-- `Origin` 只允许缺省（本机脚本）和 `chrome-extension://` / `moz-extension://`；`http(s)://` 与 `null`（沙箱 iframe、file 页面）一律拒绝。网页无法伪造 Origin，Chrome 的 Private Network Access 也会拦网页访问 localhost。
+- 只绑定回环地址。开启后，其他本机程序和扩展也可以提交下载，查看待刷新任务的文件名、大小和完整来源页 URL。替换地址仍需在桌面确认。
+- `Host` 必须为 `127.0.0.1` 或 `localhost`，端口须与监听端口一致。
+- `Origin` 允许缺省（本机脚本），或以 `chrome-extension://`、`moz-extension://` 开头。网页的 `http(s)://` 来源和 `null` 来源均返回 403。
 - `POST /tasks` 与 `POST /refresh` 要求 `Content-Type: application/json`，网页的"简单请求"表单带不了这个类型。
-- 扩展把令牌与本机端口一同存入 `storage.local`，不随浏览器账号同步。修改桥接端口后需在扩展设置中为新端口填入令牌。即使请求来自扩展或没有 `Origin`，也须通过令牌校验。令牌独立于桌面 CLI 凭据，不属于任务的 `headers`。
+- 桌面 CLI 和 aria2 RPC 使用各自的控制端口和凭据设置，独立于浏览器桥接。
 - 请求体上限 64 KB。超时按请求计：请求头 10s（空闲的 keep-alive 连接也按它关闭）、请求体 10s、探测 10s、询问等待 `ask_wait_secs`、刷新确认 10s；不给整条连接设寿命，复用连接上的探测不会被半路截断。
 - 关闭集成或改端口时停止监听，进行中的请求回 503（等待中的对话框撤下这条链接），已打开的 keep-alive 连接随即关闭，不会再建任务。
 - 绑定失败时区分原因：端口被其它程序占用，或落在 Windows 保留的端口段里（Hyper-V、WSL、Docker 等会保留动态端口区的若干段，绑定返回权限不足）；两种情况都在提示里给出一个当前能绑定、位于动态端口区之下的端口，需要在桌面设置和扩展设置里同时改。
 
-**本机数据**：为支持续传与地址刷新，桌面将任务的 Cookie 请求头和来源页保存在用户数据目录的 `swoop.db` 中。配对令牌也保存在该库的设置表。能读取数据库或扩展本地存储的程序可以取得令牌。
+**本机数据**
+
+为支持续传与地址刷新，桌面将任务的 Cookie 请求头和来源页保存在用户数据目录的 `swoop.db` 中。扩展端口和接管规则等偏好可随浏览器账号同步。详见[隐私说明](../PRIVACY.md)。
 
 ## 5. 代码改动
 
@@ -147,8 +155,8 @@ HTTP(S) 下载因服务器返回 403 或 410 失败时，可在任务详情点�
 - `bridge.rs`：在 tokio runtime 上起 hyper 服务，持有 `Arc<Engine>` 和一个 `mpsc::Sender<BridgeEvent>`。事件：`Added`（静默模式已入队）、`AskPending`（询问模式先弹对话框）、`Ask { probe, reply }`（探测结果；`reply` 只在浏览器等用户决定时存在，丢弃即取消）、`AskWithdrawn`（探测失败、等待超时、浏览器断开或集成关闭时撤下链接）、`Media { source, auth }`（媒体清单与浏览器 Cookie）、`RefreshProposed` / `RefreshFinished`（刷新确认及收尾）。
 - `app.rs`：`poll_bridge()` 在 `logic` 里轮询。静默模式只弹卡片或吐司；询问模式把事件交给 `AddDialog`，提交时 `Engine::enqueue_browser_download` 复用探测并回答等待中的扩展。
 - 设置页的浏览器扫描、一键安装与引导都在后台线程执行（扫描要枚举卸载注册表，MSIX 仅在用户请求引导时导出扩展包；引导会解压扩展、打开浏览器扩展页和资源管理器），完成后唤醒界面。
-- 设置键有 `bridge_enabled`（默认开）、`bridge_port`（默认 51230）、`bridge_mode`（`silent` / `ask`，默认 `silent`）以及本机生成的 `bridge_pairing_token`。
-- 「设置 → 集成」可修改端口与接收模式、查看最近一次已配对扩展的心跳、复制或重置令牌。
+- 设置键有 `bridge_enabled`（默认开）、`bridge_port`（默认 51230）、`bridge_mode`（`silent` / `ask`，默认 `silent`）。
+- 「设置 → 集成」可修改端口与接收模式，查看最近一次心跳。
 - 端口被占用或被系统保留时吐司报错（附可用端口建议），不阻塞启动。
 
 ### 5.3 `extension/`
@@ -169,7 +177,7 @@ extension/
     ├── cookies.ts        # 按 store / 分区取 Cookie，拼 header 或给媒体结构化 Cookie
     ├── page-policy.ts    # 记录文档响应头 Referrer-Policy
     ├── popup.ts          # 总开关、连接状态、最近一次结果
-    ├── options.ts        # 端口与配对、域名与扩展名规则、大小阈值
+    ├── options.ts        # 端口、域名与扩展名规则、大小阈值
     ├── welcome.ts        # 欢迎页：连接检测、功能速览
     └── rules.test.ts
 ```
@@ -217,7 +225,7 @@ extension/
 
 | 情况 | 处理 |
 | --- | --- |
-| Swoop 未运行、未配对或令牌已重置 | 探测未通过即放行（Chromium `suggest` / Firefox 不 `pause`），浏览器正常下载 |
+| Swoop 未运行、浏览器集成关闭或端口不一致 | 探测未通过即放行（Chromium `suggest` / Firefox 不 `pause`），浏览器正常下载 |
 | 下载来自 POST 表单 | Swoop 用 GET 探测失败 → 4xx → 浏览器 `resume` |
 | 需要登录 | Cookie 已透传；仍 401 → 回退浏览器 |
 | 服务器不支持 Range | 探测成功（200 + 单连接）→ Swoop 单线程下载 |
@@ -235,7 +243,7 @@ extension/
 ## 7. 分阶段与验收
 
 1. **core：headers 透传**。`cargo test --workspace` 新增用例通过；现有 db 升级后 `headers` 列存在且旧任务可加载。
-2. **app：桥接服务和设置**。向 `/tasks` 提交有效下载时，缺少令牌返回 401，网页来源返回 403，配对后交接成功。重置令牌后旧凭据失效，重启桌面后新凭据仍然可用。
+2. **app：桥接服务和设置**。不带 `Authorization` 即可访问 `/ping`、向 `/tasks` 提交有效下载、查询和提交 `/refresh`。确认替换地址前，原任务不变。携带网页来源或错误 `Host` 的请求返回 403。
 3. **extension：Chromium 版**。开发者模式加载 `extension/dist/`；验收清单：
    - 页内打开 PDF 不触发任何事；在阅读器点保存 → Swoop 接管。
    - 普通 `attachment` 下载 → 浏览器下载栏闪一下后消失，Swoop 吐司出现。
@@ -246,7 +254,13 @@ extension/
 
 ## 8. 验证记录
 
-### 2026-12-12 · 0.9.0 集成版
+### 2026-12-27 · Windows 免密钥桥接
+
+- 37 项桌面桥接测试和 141 项扩展测试通过，覆盖无认证头的探测、下载提交、刷新候选查询和地址更新。桌面仍会拒绝网页来源，更新原任务地址仍需确认。
+- 在隔离环境中用 Chromium 156 加载 `extension/dist/`，与 Swoop 桌面进程联调。两端存有不同的旧令牌，仅设置相同端口就能连接。静默接管后，桌面保存了一个与样本逐字节一致的 524,288 字节文件，浏览器没有留下文件或下载记录。
+- [Chromium 扩展烟测](../scripts/smoke-chromium-extension.cjs)的模拟桌面会拒绝带有 `Authorization` 的请求。首次与编译并行运行时，交接成功后浏览器目录仍有文件。用临时扩展副本延迟文件名事件，等 Chromium 报告下载完成后再交给原处理器，复现了重复提交和误清历史。修复后该场景没有发出 `POST`，浏览器保留一份完整文件和对应记录。正常接管时浏览器进入 `interrupted`，409 和响应迟到时浏览器均能继续下载。
+
+### 2026-12-12 · 0.9.0 早期集成版（历史记录）
 
 - 扩展 13 个测试文件共 126 项通过。桥接覆盖未配对请求、重置令牌、探测和询问共用时限、超时撤回及迟到确认。对话框测试覆盖同一链接的不同请求头、来源页及分别撤回。
 - 在 macOS 上用 Chrome for Testing 153.0.8010.12 加载 `extension/dist`，从设置页配对运行中的本地桌面测试进程。静默模式仅桌面保存文件，询问超时仅浏览器保存文件。两份样本均为 524,288 字节且 SHA-256 一致。

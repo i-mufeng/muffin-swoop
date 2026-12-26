@@ -27,12 +27,9 @@ pub fn parse(input: &str, limit: usize) -> Result<Vec<String>, String> {
             if !matches!(url.scheme(), "http" | "https" | "ftp" | "ftps") || url.host_str().is_none() {
                 return Err(swoop_i18n::trf!("第 {} 行仅支持 HTTP(S)/FTP(S) 链接", line + 1));
             }
-            if matches!(url.scheme(), "ftp" | "ftps") {
-                swoop_core::FtpTaskOptions::for_url(&value)
-                    .map_err(|_| swoop_i18n::trf!("第 {} 行 FTP 链接无效；用户名密码请在登录栏填写", line + 1))?;
-            }
             url.set_fragment(None);
-            let value = url.to_string();
+            let value = normalized_url(&value, url)
+                .map_err(|_| swoop_i18n::trf!("第 {} 行 FTP 链接无效；用户名密码请在登录栏填写", line + 1))?;
             if seen.insert(value.clone()) {
                 total_bytes += value.len();
                 if total_bytes > 2 * 1024 * 1024 {
@@ -49,6 +46,14 @@ pub fn parse(input: &str, limit: usize) -> Result<Vec<String>, String> {
         return Err(swoop_i18n::tr!("请至少输入一个链接").into());
     }
     Ok(result)
+}
+
+/// 用原文校验 FTP 文件链接。Url 会省略默认端口，切换到隐式 TLS 时需要区分写明的 21 和缺省的 990。
+pub(crate) fn normalized_url(original: &str, url: url::Url) -> swoop_core::Result<String> {
+    if matches!(url.scheme(), "ftp" | "ftps") && swoop_core::FtpTaskOptions::for_url(original)?.default_port_written {
+        return Ok(format!("{}:21{}", &url[..url::Position::AfterHost], &url[url::Position::BeforePath..]));
+    }
+    Ok(url.into())
 }
 
 fn expand(value: &str, limit: usize, output: &mut Vec<String>, bytes: &mut usize, depth: usize) -> Result<(), String> {
@@ -148,6 +153,29 @@ mod tests {
             parse("ftp://one.test/{1..2}.zip\nftps://one.test/three.zip", 3).unwrap(),
             ["ftp://one.test/1.zip", "ftp://one.test/2.zip", "ftps://one.test/three.zip"]
         );
+    }
+
+    #[test]
+    fn preserves_explicit_ftp_port_through_normalization_and_reimport() {
+        let input = concat!(
+            "FTP://ONE.TEST:021/pub/{1..2}.zip\n",
+            "ftp://one.test:21/pub/1.zip\n",
+            "ftp://one.test/pub/1.zip\n",
+            "ftp://[::1]:21/pub/3.zip"
+        );
+        let urls = parse(input, 4).unwrap();
+        assert_eq!(
+            urls,
+            [
+                "ftp://one.test:21/pub/1.zip",
+                "ftp://one.test:21/pub/2.zip",
+                "ftp://one.test/pub/1.zip",
+                "ftp://[::1]:21/pub/3.zip",
+            ]
+        );
+        assert_eq!(parse(&urls.join("\n"), 4).unwrap(), urls);
+        assert!(parse("ftp://@one.test:21/file", 1).is_err());
+        assert!(parse("ftp://one.test:21/file#anchor", 1).is_err());
     }
 
     #[test]

@@ -91,7 +91,9 @@ impl FtpEditor {
 
     pub fn prepare(&self, value: &str) -> Result<(FtpTaskOptions, Option<FtpCredentials>), String> {
         let mut options = self.options.clone();
-        if url::Url::parse(value).is_ok_and(|url| url.scheme() == "ftps") {
+        let address = FtpTaskOptions::for_url(value).map_err(|e| e.to_string())?;
+        options.default_port_written = address.default_port_written;
+        if address.tls == FtpTlsMode::Implicit {
             options.tls = FtpTlsMode::Implicit;
         }
         let ca = pasted_path(&self.ca);
@@ -129,13 +131,16 @@ impl FtpEditor {
     pub fn validate_batch(&self, urls: &[String]) -> Result<(), String> {
         let mut origin = None;
         for value in urls.iter().filter(|u| is_ftp(u)) {
-            self.prepare(value)?;
+            let (options, _) = self.prepare(value)?;
             if !self.username.is_empty() {
                 let url = url::Url::parse(value).map_err(|_| swoop_i18n::tr!("FTP 链接无效"))?;
+                // 隐式 TLS 未写端口时连 990，明确写了 :21 时仍连 21。不能在两者之间复用登录信息。
+                let default_port =
+                    if options.tls == FtpTlsMode::Implicit && !options.default_port_written { 990 } else { 21 };
                 let current = (
-                    url.scheme().to_string(),
-                    url.host_str().unwrap_or_default().to_string(),
-                    url.port_or_known_default(),
+                    url.scheme().to_owned(),
+                    url.host_str().unwrap_or_default().to_owned(),
+                    url.port().unwrap_or(default_port),
                 );
                 if origin.as_ref().is_some_and(|previous| previous != &current) {
                     return Err(swoop_i18n::tr!("需要登录的 FTP 链接请按服务器和端口分别添加").into());
@@ -327,6 +332,11 @@ mod tests {
         assert!(editor.validate_batch(&["ftp://one.test/a".into(), "ftp://two.test/b".into()]).is_err());
         assert!(editor.validate_batch(&["ftp://one.test/a".into(), "ftp://one.test:22/b".into()]).is_err());
         assert_eq!(editor.prepare("ftps://one.test/a").unwrap().0.tls, FtpTlsMode::Implicit);
+        let explicit_port = ["ftp://one.test/a".into(), "ftp://one.test:21/b".into()];
+        assert!(editor.validate_batch(&explicit_port).is_ok());
+        editor.options.tls = FtpTlsMode::Implicit;
+        assert!(editor.validate_batch(&explicit_port).is_err());
+        assert!(editor.validate_batch(&["ftp://one.test/a".into(), "ftp://one.test:990/b".into()]).is_ok());
     }
     #[test]
     fn invalid_defaults_and_dialog_login_reset_are_safe() {

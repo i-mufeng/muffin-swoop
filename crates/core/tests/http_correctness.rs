@@ -204,6 +204,167 @@ fn accept_ranges_on_a_200_probe_reply_downloads_once_over_one_connection() {
 }
 
 #[test]
+fn servers_rejecting_ranges_at_probe_or_transfer_still_download_the_whole_file() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let data = Arc::new(body(256 * 1024 + 7, 91));
+    for status in ["400 Bad Request", "403 Forbidden", "416 Range Not Satisfiable"] {
+        for accepts_probe in [false, true] {
+            let served = data.clone();
+            let server = serve(move |range, _| match range {
+                Some((0, Some(0))) if accepts_probe => honest(&served, range),
+                Some(_) => Reply::new(status, vec![]),
+                None => honest(&served, None),
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let engine = engine(&rt, 4);
+            let id = add(&engine, &server, dir.path());
+            assert_eq!(settled(&engine, id), TaskStatus::Completed, "{status}, probe={accepts_probe}");
+            let task = engine.snapshot_one(id).unwrap();
+            assert!(!task.resumable);
+            assert_eq!(task.segments.len(), 1);
+            assert!(std::fs::read(task.path).unwrap() == *data);
+            let requests = server.requests.lock().unwrap();
+            assert_eq!(requests.iter().filter(|r| r.is_none()).count(), if accepts_probe { 1 } else { 2 });
+        }
+    }
+}
+
+#[test]
+fn an_expired_link_keeps_the_last_valid_piece_when_the_full_request_also_fails() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = serve(|range, _| match range {
+        Some((0, Some(0))) => honest(b"abcdef", range),
+        Some((0, _)) => honest(b"abcdef", Some((0, Some(2)))),
+        _ => Reply::new("403 Forbidden", vec![]),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::in_memory().unwrap());
+    let engine = stored_engine(&rt, 1, &store);
+    let id = add(&engine, &server, dir.path());
+    assert!(settled(&engine, id).is_expired_link());
+    assert_eq!(engine.snapshot_one(id).unwrap().downloaded, 3);
+    assert_eq!(store.load_tasks().unwrap()[0].segments.total_downloaded(), 3);
+    assert_eq!(
+        server.requests.lock().unwrap().as_slice(),
+        &[Some((0, Some(0))), Some((0, Some(5))), Some((3, Some(5))), None]
+    );
+}
+
+#[test]
+fn capped_ranges_make_progress_without_spending_retries() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let data = Arc::new(body(384 * 1024 + 7, 92));
+    let served = data.clone();
+    let server = serve(move |range, _| {
+        let (start, end) = range.expect("保持分段下载");
+        let last = (start + 8191).min(end.unwrap());
+        let mut reply = honest(&served, Some((start, Some(last))));
+        reply.chunked = start % 16384 == 0;
+        reply
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&rt, 3);
+    let mut policy = engine.network_policy();
+    policy.retries = 0;
+    engine.set_network_policy(policy).unwrap();
+    let id = add(&engine, &server, dir.path());
+    assert_eq!(settled(&engine, id), TaskStatus::Completed);
+    let task = engine.snapshot_one(id).unwrap();
+    assert!(task.resumable);
+    assert!(std::fs::read(task.path).unwrap() == *data);
+    assert!(server.requests.lock().unwrap().len() > 40);
+}
+
+#[test]
+fn an_unusable_partial_probe_never_publishes_only_the_first_piece() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for value in ["bytes 0-0/*", "bytes 0-0/0", "bytes 1-1/6", "bytes 0-1/6", "items 0-0/6", "0"] {
+        let server = serve(move |range, _| match range {
+            Some(_) => {
+                let piece = if value == "bytes 0-1/6" { b"ab".to_vec() } else { vec![1] };
+                Reply::new("206 Partial Content", piece).header(format!("Content-Range: {value}"))
+            }
+            None => Reply::new("200 OK", b"abcdef".to_vec()),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&rt, 2);
+        let id = add(&engine, &server, dir.path());
+        assert_eq!(settled(&engine, id), TaskStatus::Completed, "{value}");
+        let task = engine.snapshot_one(id).unwrap();
+        assert!(!task.resumable);
+        assert_eq!(std::fs::read(task.path).unwrap(), b"abcdef");
+    }
+}
+
+#[test]
+fn an_unrequested_partial_response_or_login_page_does_not_replace_the_file() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for html in [true, false] {
+        let server = serve(move |range, _| match range {
+            Some((0, Some(0))) => honest(b"abcdef", range),
+            Some(_) => Reply::new("403 Forbidden", vec![]),
+            None if html => Reply::new("200 OK", b"signIn".to_vec()).header("Content-Type: text/html; charset=utf-8"),
+            None => honest(b"abcdef", Some((0, Some(2)))),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&rt, 1);
+        let id = add(&engine, &server, dir.path());
+        let status = settled(&engine, id);
+        let reason = if html { "网页" } else { "数据范围" };
+        assert!(matches!(&status, TaskStatus::Failed(e) if e.contains(reason)), "{status:?}");
+        assert!(!engine.snapshot_one(id).unwrap().path.exists());
+    }
+}
+
+#[test]
+fn chunked_fallback_must_end_at_the_probed_size_even_on_a_chunk_boundary() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for size in [6, 16 * 1024] {
+        let server = serve(move |range, _| match range {
+            Some((0, Some(0))) => {
+                Reply::new("206 Partial Content", vec![1]).header(format!("Content-Range: bytes 0-0/{size}"))
+            }
+            Some(_) => Reply::new("416 Range Not Satisfiable", vec![]),
+            None => {
+                let mut reply = Reply::new("200 OK", vec![1; size + 2]);
+                reply.chunked = true;
+                reply
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&rt, 1);
+        let id = add(&engine, &server, dir.path());
+        let status = settled(&engine, id);
+        assert!(matches!(&status, TaskStatus::Failed(e) if e.contains("远端文件发生了变化")), "{status:?}");
+        let task = engine.snapshot_one(id).unwrap();
+        assert!(!task.path.exists());
+        assert!(task.downloaded < size as u64);
+    }
+}
+
+#[test]
+fn a_partial_response_cannot_write_beyond_its_declared_range() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for chunked in [false, true] {
+        let server = serve(move |range, _| match range {
+            Some((0, Some(0))) => honest(b"abcdef", range),
+            _ => {
+                let mut reply =
+                    Reply::new("206 Partial Content", b"abxxxx".to_vec()).header("Content-Range: bytes 0-1/6");
+                reply.chunked = chunked;
+                reply
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&rt, 1);
+        let id = add(&engine, &server, dir.path());
+        let status = settled(&engine, id);
+        assert!(matches!(&status, TaskStatus::Failed(e) if e.contains("数据范围")), "{status:?}");
+        assert!(!engine.snapshot_one(id).unwrap().path.exists());
+    }
+}
+
+#[test]
 fn ranges_honoured_only_by_the_probe_fall_back_to_one_full_download() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let data = Arc::new(body(512 * 1024 + 7, 2));

@@ -477,11 +477,12 @@ impl SwoopApp {
         });
 
         dialog::group(ui, &p, Some(swoop_i18n::tr!("浏览器")), |ui| {
-            dialog::row(
+            dialog::row_with(
                 ui,
                 &p,
                 swoop_i18n::tr!("浏览器集成"),
-                Some(swoop_i18n::tr!("接管浏览器扩展交来的下载")),
+                Some(swoop_i18n::tr!("扩展使用相同端口即可连接。本机其他程序也可提交下载。")),
+                0.8,
                 |ui| changes.bridge |= toggle(ui, &p, &mut self.bridge_enabled).changed(),
             );
             if self.bridge_enabled {
@@ -504,15 +505,6 @@ impl SwoopApp {
                     ui.add_space(4.0);
                     self.bridge_status_label(ui);
                 });
-                dialog::row(
-                    ui,
-                    &p,
-                    swoop_i18n::tr!("配对令牌"),
-                    Some(swoop_i18n::tr!("复制后粘贴到浏览器扩展设置")),
-                    |ui| {
-                        self.pairing_token_controls(ui);
-                    },
-                );
             }
         });
 
@@ -888,41 +880,6 @@ impl SwoopApp {
     pub(crate) fn open_settings_integration(&mut self, ctx: &egui::Context) {
         self.show_settings = true;
         ctx.data_mut(|d| d.insert_temp(tab_id(), Tab::Integration));
-    }
-
-    fn pairing_token_controls(&mut self, ui: &mut egui::Ui) {
-        let p = self.palette;
-        let label = swoop_i18n::tr!("复制配对令牌");
-        let copy = ui
-            .add_enabled_ui(self.bridge.port().is_some(), |ui| {
-                super::icon_button(ui, &p, egui_phosphor::regular::COPY, label)
-            })
-            .inner;
-        copy.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, copy.enabled(), label));
-        if copy.has_focus() && !copy.hovered() {
-            copy.show_tooltip_text(label);
-        }
-        if copy.clicked()
-            && let Some(token) = self.bridge.pairing_token()
-        {
-            ui.ctx().copy_text(token);
-            self.toasts.push_info(swoop_i18n::tr!("已复制配对令牌"), swoop_i18n::tr!("复制后粘贴到浏览器扩展设置"));
-        }
-        let reset = super::ghost_button(ui, &p, swoop_i18n::tr!("重置令牌"));
-        egui::Popup::menu(&reset).show(|ui| {
-            ui.label(swoop_i18n::tr!("重置后，所有浏览器都需要重新配对。"));
-            if super::danger_button(ui, &p, swoop_i18n::tr!("重置令牌")).clicked() {
-                match self.bridge.reset_pairing_token(&self.store) {
-                    Ok(()) => {
-                        self.apply_bridge();
-                        self.toasts
-                            .push_info(swoop_i18n::tr!("配对令牌已重置"), swoop_i18n::tr!("请将新令牌复制到扩展设置"));
-                    }
-                    Err(error) => self.toasts.push_error(swoop_i18n::tr!("重置配对令牌失败"), error.to_string()),
-                }
-                ui.close();
-            }
-        });
     }
 
     /// 端口后面的一行状态：运行情况 + 扩展最近一次心跳
